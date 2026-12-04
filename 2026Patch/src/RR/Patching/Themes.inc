@@ -524,8 +524,41 @@ namespace Themes {
         if (!apiReady) Log("[Theme] il2cpp API gates unavailable; themes disabled");
         return apiReady;
     }
+    // MethodInfo's code-pointer slot. This client's MethodInfo is not laid out with
+    // methodPointer at +0 (hooking +0 gave MH_ERROR_NOT_EXECUTABLE in duo 47433889362).
+    // Pick the slot whose value is executable GameAssembly code and differs across
+    // several void() methods; the invoker slot is shared by identical signatures.
+    static int codeSlot = -1;
+    static bool InGameCode(void* p) {
+        static uintptr_t lo = 0, hi = 0;
+        if (!lo) {
+            auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"GameAssembly.dll"));
+            if (!base) return false;
+            auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+            auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+            lo = base; hi = base + nt->OptionalHeader.SizeOfImage;
+        }
+        auto a = reinterpret_cast<uintptr_t>(p);
+        if (a < lo || a >= hi) return false;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(p, &mbi, sizeof(mbi))) return false;
+        return (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+    }
+    static void FindCodeSlot(void* const* mis, int n) {
+        for (int slot = 0; slot < 12 && codeSlot < 0; ++slot) {
+            bool ok = true;
+            for (int i = 0; i < n && ok; ++i) {
+                void* v = mis[i] ? reinterpret_cast<void* const*>(mis[i])[slot] : nullptr;
+                if (!v || !InGameCode(v)) ok = false;
+                for (int j = 0; j < i && ok; ++j)
+                    if (reinterpret_cast<void* const*>(mis[j])[slot] == v) ok = false;
+            }
+            if (ok) codeSlot = slot;
+        }
+        Log("[Theme] MethodInfo code slot=%d", codeSlot);
+    }
     static bool HookMethod(void* methodInfo, void* callback, void** original, const char* name) {
-        void* target = methodInfo ? *reinterpret_cast<void**>(methodInfo) : nullptr;
+        void* target = (methodInfo && codeSlot >= 0) ? reinterpret_cast<void**>(methodInfo)[codeSlot] : nullptr;
         if (!target) { Log("[Theme] %s not found", name); return false; }
         auto r = MH_CreateHook(target, callback, original);
         if (r == MH_OK) r = MH_EnableHook(target);
@@ -605,6 +638,11 @@ namespace Themes {
                 return;
             }
             Load();
+            {
+                void* probe[4] = {Method(cGraphic, "OnEnable", 0), Method(cTmpUgui, "OnEnable", 0),
+                                  Method(cButton, "Press", 0), Method(cCanvasRegistry, "PerformUpdate", 0)};
+                FindCodeSlot(probe, 4);
+            }
             bool hooks = HookMethod(Method(cGraphic, "OnEnable", 0), reinterpret_cast<void*>(GraphicOnEnable),
                                     reinterpret_cast<void**>(&graphicOnEnableOriginal), "Graphic.OnEnable") &&
                          HookMethod(Method(cTmpUgui, "OnEnable", 0), reinterpret_cast<void*>(TmpOnEnable),
