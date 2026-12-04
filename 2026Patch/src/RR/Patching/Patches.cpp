@@ -901,6 +901,24 @@ namespace RR::Patches {
                 const int status =
                     response ? *reinterpret_cast<int*>(response + RR::Offsets::HTTPResponse::StatusCode) : -1;
                 LogVerbose("[Response] status=%d", status);
+                // Endpoint inventory: log each distinct (status, host+path) once, with
+                // digits masked and the query dropped, so missing/failing RecNet calls
+                // can be diffed against the server routes without leaking account data.
+                {
+                    static std::mutex seenLock;
+                    static std::map<std::string, bool> seen;
+                    std::string key = url.substr(0, url.find('?'));
+                    const auto scheme = key.find("://");
+                    if (scheme != std::string::npos) key = key.substr(scheme + 3);
+                    for (auto& ch : key) {
+                        if (ch >= '0' && ch <= '9') ch = '#';
+                    }
+                    key = std::to_string(status) + " " + key;
+                    std::lock_guard<std::mutex> guard(seenLock);
+                    if (seen.size() < 2000 && seen.emplace(key, true).second) {
+                        Log("[Endpoint] %s", key.c_str());
+                    }
+                }
                 // 20260323.14 caches case detail and run category lists separately.
                 // Successful writes previously invalidated only the detail, leaving
                 // the run's old TestCases until the whole menu was reopened. Clear
