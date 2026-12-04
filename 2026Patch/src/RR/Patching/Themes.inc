@@ -66,8 +66,20 @@ namespace Themes {
     template <class T> static T& At(void* obj, int32_t off) {
         return *reinterpret_cast<T*>(reinterpret_cast<uintptr_t>(obj) + off);
     }
-    static const char* ClassName(void* klass) { return klass ? *reinterpret_cast<const char**>((uintptr_t)klass + 0x10) : ""; }
-    static const char* ClassNs(void* klass) { return klass ? *reinterpret_cast<const char**>((uintptr_t)klass + 0x18) : ""; }
+    // Il2CppClass/FieldInfo are not laid out like stock IL2CPP in this client (MethodInfo's
+    // code pointer is slot 11), so names and offsets go through the API table.
+    static const char* ClassName(void* klass) {
+        using Fn = const char* (*)(void*);
+        static Fn f = reinterpret_cast<Fn>(Api(112));
+        const char* r = (klass && f) ? f(klass) : nullptr;
+        return r ? r : "";
+    }
+    static const char* ClassNs(void* klass) {
+        using Fn = const char* (*)(void*);
+        static Fn f = reinterpret_cast<Fn>(Api(113));
+        const char* r = (klass && f) ? f(klass) : nullptr;
+        return r ? r : "";
+    }
     static bool Alive(void* obj) { return obj && fCachedPtr >= 0 && At<void*>(obj, fCachedPtr) != nullptr; }
 
     static void* Image(const char* assembly) {
@@ -76,7 +88,9 @@ namespace Themes {
     }
     static int32_t FieldOffset(void* klass, const char* name) {
         void* f = klass ? fieldFromName(klass, name) : nullptr;
-        return f ? *reinterpret_cast<int32_t*>((uintptr_t)f + 0x18) : -1;
+        using Fn = size_t (*)(void*);
+        static Fn off = reinterpret_cast<Fn>(Api(63));
+        return f ? (off ? int32_t(off(f)) : *reinterpret_cast<int32_t*>((uintptr_t)f + 0x18)) : -1;
     }
     // Non-generic method by name and parameter count (overload-safe for the calls used here).
     static void* Method(void* klass, const char* name, uint32_t argc) {
@@ -501,6 +515,7 @@ namespace Themes {
                 current = pick;
                 if (fromUser) Save();
                 RecolorAll();
+                Log("[Theme] recolour done");
                 RefreshSelection();
                 Log("[Theme] picked '%s'", Names[current]);
             } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[Theme] pick fault"); }
