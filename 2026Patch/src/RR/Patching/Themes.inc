@@ -57,6 +57,7 @@ namespace Themes {
     static void* pendingLabel = nullptr;   // a "Graphics Quality" label that just enabled
     static void* card = nullptr;           // our cloned card GameObject
     static std::vector<void*> options;     // option GameObjects
+    static void* mFindAll = nullptr;
     static int pendingPick = -1;
     static std::map<void*, std::pair<Color, Color>> tracked;  // graphic -> (original, applied)
     static bool inSetColor = false;
@@ -313,40 +314,42 @@ namespace Themes {
         int32_t none = 0;  // Selectable.Transition.None
         if (btn) Call(mSetTransition, btn, {&none});
     }
-    static void BuildCard(void* label) {
-        void* t = Transform(label);
-        void* srcCard = nullptr;
+    // Smallest ancestor (<= 8 up) of a "Graphics Quality" label that also holds "High":
+    // the game's own radio-option card.
+    static void* SourceCard(void* gqLabel) {
         int depth = 0;
-        for (void* a = TransformParent(t); a && depth < 8; a = TransformParent(a), ++depth)
-            if (LabelUnder(GameObjectOf(a), L"High")) { srcCard = a; break; }
-        if (!srcCard) { Log("[Theme] Graphics Quality card not found"); return; }
-        void* container = TransformParent(srcCard);
-        if (!container) return;
-        int32_t index = Unbox<int32_t>(Call(mGetSibling, srcCard, {}), 0);
-
+        for (void* a = TransformParent(Transform(gqLabel)); a && depth < 8; a = TransformParent(a), ++depth)
+            if (LabelUnder(GameObjectOf(a), L"High")) return a;
+        return nullptr;
+    }
+    // Clones the game's Graphics Quality card into `container` at `index`, titled `title`,
+    // with `n` options laid out `perRow` per row. Option GameObjects are named
+    // "FluxOpt<tag><i>" so Button.Press can route clicks. Returns the card GameObject.
+    static void* CloneOptionCard(void* srcCard, void* container, int32_t index, const char* marker, const char* title,
+                                 const char* const* names, int n, int perRow, char tag, std::vector<void*>& outOpts,
+                                 std::vector<void*>& outLabels, void** outTitle) {
+        outOpts.clear(); outLabels.clear();
         void* cardGo = Clone(GameObjectOf(srcCard));
-        if (!cardGo) { Log("[Theme] clone failed"); return; }
-        SetName(cardGo, "FluxThemesCard");
+        if (!cardGo) { Log("[FluxUi] clone failed"); return nullptr; }
+        SetName(cardGo, marker);
         void* cardT = Call(mGoTransform, cardGo, {});
         bool keepWorld = false, on = true;
         Call(mSetParent, cardT, {container, &keepWorld});
-        int32_t at = index + 1;
-        Call(mSetSibling, cardT, {&at});
+        Call(mSetSibling, cardT, {&index});
         Call(mSetActive, cardGo, {&on});
         StripGameBehaviours(cardGo);
-        SetText(LabelUnder(cardGo, L"Graphics Quality"), "Themes");
-
+        void* titleLabel = LabelUnder(cardGo, L"Graphics Quality");
+        SetText(titleLabel, title);
+        if (outTitle) *outTitle = titleLabel;
         void* low = LabelUnder(cardGo, L"Low");
         void* high = LabelUnder(cardGo, L"High");
-        if (!low || !high) { Log("[Theme] option labels not found"); return; }
-        // Row = smallest ancestor of Low that also holds High; template = Low's child of that row.
-        void* lowT = Transform(low), *highT = Transform(high), *row = nullptr;
+        if (!low || !high) { Log("[FluxUi] option labels not found"); return cardGo; }
+        void *lowT = Transform(low), *highT = Transform(high), *row = nullptr, *tmpl = nullptr;
         for (void* a = TransformParent(lowT); a; a = TransformParent(a))
             if (IsChildOf(highT, a)) { row = a; break; }
-        void* tmpl = nullptr;
         for (void* a = lowT; a; a = TransformParent(a))
             if (TransformParent(a) == row) { tmpl = a; break; }
-        if (!row || !tmpl) { Log("[Theme] option row not found"); return; }
+        if (!row || !tmpl) { Log("[FluxUi] option row not found"); return cardGo; }
         int32_t count = Unbox<int32_t>(Call(mChildCount, row, {}), 0);
         for (int32_t i = count - 1; i >= 0; --i) {
             void* ch = Call(mGetChild, row, {&i});
@@ -357,41 +360,59 @@ namespace Themes {
                 Call(mDestroy, nullptr, {chGo});
             }
         }
-        // 8 themes, 4 per row: a second row cloned from the first.
-        void* rowGo = GameObjectOf(row);
-        void* row2Go = Clone(rowGo);
-        void* row2 = row2Go ? Call(mGoTransform, row2Go, {}) : nullptr;
-        if (row2) {
-            void* rowParent = TransformParent(row);
-            Call(mSetParent, row2, {rowParent, &keepWorld});
-            int32_t ri = Unbox<int32_t>(Call(mGetSibling, row, {}), 0) + 1;
-            Call(mSetSibling, row2, {&ri});
+        int rows = (n + perRow - 1) / perRow;
+        std::vector<void*> rowList{row};
+        void* rowParent = TransformParent(row);
+        int32_t rowIndex = Unbox<int32_t>(Call(mGetSibling, row, {}), 0);
+        for (int r = 1; r < rows; ++r) {
+            void* extraGo = Clone(GameObjectOf(row));
+            void* extra = extraGo ? Call(mGoTransform, extraGo, {}) : nullptr;
+            if (!extra) break;
+            Call(mSetParent, extra, {rowParent, &keepWorld});
+            int32_t ri = rowIndex + r;
+            Call(mSetSibling, extra, {&ri});
+            rowList.push_back(extra);
         }
-        options.clear();
-        for (int i = 0; i < NameCount; ++i) {
-            void* parent = (i < 4 || !row2) ? row : row2;
+        for (int i = 0; i < n; ++i) {
+            size_t r = size_t(i / perRow);
+            if (r >= rowList.size()) break;
+            void* parent = rowList[r];
             void* opt;
-            if (i % 4 == 0) {
+            if (i % perRow == 0) {
                 int32_t zero = 0;
                 opt = GameObjectOf(Call(mGetChild, parent, {&zero}));
             } else {
                 opt = Clone(GameObjectOf(tmpl));
-                Call(mSetParent, Call(mGoTransform, opt, {}), {parent, &keepWorld});
+                if (opt) Call(mSetParent, Call(mGoTransform, opt, {}), {parent, &keepWorld});
             }
             if (!opt) continue;
             char name[32];
-            sprintf_s(name, "FluxThemeOpt%d", i);
+            sprintf_s(name, "FluxOpt%c%d", tag, i);
             SetName(opt, name);
             Call(mSetActive, opt, {&on});
             void* labels = ComponentsIn(opt, tTmpText);
-            if (ArrayLen(labels)) SetText(ArrayAt(labels, 0), Names[i]);
+            void* lbl = ArrayLen(labels) ? ArrayAt(labels, 0) : nullptr;
+            SetText(lbl, names[i]);
             MakeClickable(opt);
-            options.push_back(opt);
+            outOpts.push_back(opt);
+            outLabels.push_back(lbl);
         }
-        card = cardGo;
-        RefreshSelection();
-        Log("[Theme] built Themes card with %zu options", options.size());
+        Log("[FluxUi] built card '%s' with %zu options", title, outOpts.size());
+        return cardGo;
     }
+    static std::vector<void*> themeLabels;
+    static void BuildCard(void* label) {
+        void* srcCard = SourceCard(label);
+        if (!srcCard) { Log("[Theme] Graphics Quality card not found"); return; }
+        void* container = TransformParent(srcCard);
+        if (!container) return;
+        int32_t index = Unbox<int32_t>(Call(mGetSibling, srcCard, {}), 0) + 1;
+        card = CloneOptionCard(srcCard, container, index, "FluxThemesCard", "Themes", Names, NameCount, 4, 'T',
+                               options, themeLabels, nullptr);
+        RefreshSelection();
+    }
+
+#include "DevOnly.inc"
 
     // ---- hooks -------------------------------------------------------------------
     static void GraphicOnEnable(void* g, void* method) {
@@ -409,6 +430,7 @@ namespace Themes {
                 if (!card || !Alive(card)) {
                     if (StrEq(TmpText(t), L"Graphics Quality")) pendingLabel = t;
                 }
+                if (StrEq(TmpText(t), L"FPS Monitor")) DevOnly::OnFpsLabel(t);
                 if (current != 0 && fFontColor >= 0) {
                     Color c = At<Color>(t, fFontColor), m = Map(c, false, false);
                     if (!Same(c, m)) {
@@ -437,13 +459,19 @@ namespace Themes {
     }
     static void ButtonPress(void* button, void* method) {
         __try {
-            if (active && !options.empty()) {
+            if (active) {
                 void* go = GameObjectOf(button);
                 void* name = go ? Call(mGetName, go, {}) : nullptr;
-                if (StrStarts(name, L"FluxThemeOpt")) {
+                if (StrStarts(name, L"FluxOpt")) {
                     int32_t len = At<int32_t>(name, 0x10);
-                    wchar_t d = reinterpret_cast<wchar_t*>((uintptr_t)name + 0x14)[len - 1];
-                    if (d >= L'0' && d < L'0' + NameCount) pendingPick = d - L'0';
+                    const wchar_t* w = reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14);
+                    if (len >= 9) {
+                        wchar_t tag = w[7];
+                        int idx = 0;
+                        for (int32_t i = 8; i < len && w[i] >= L'0' && w[i] <= L'9'; ++i) idx = idx * 10 + (w[i] - L'0');
+                        if (tag == L'T') { if (idx < NameCount) pendingPick = idx; }
+                        else DevOnly::Click(char(tag), idx);
+                    }
                     return;  // our own option: no game action attached
                 }
             }
@@ -463,6 +491,7 @@ namespace Themes {
                 if (Alive(label) && (!card || !Alive(card))) BuildCard(label);
             } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[Theme] card build fault"); }
         }
+        __try { DevOnly::Pump(); } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[Owner] pump fault"); }
         if (pendingPick >= 0) {
             int pick = pendingPick;
             pendingPick = -1;

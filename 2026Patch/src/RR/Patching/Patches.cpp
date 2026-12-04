@@ -9,6 +9,8 @@
 #include <mutex>
 #include <intrin.h>
 #include <cmath>
+#include <winhttp.h>
+#pragma comment(lib, "winhttp.lib")
 #include <share.h>
 #include "../../Utils/DesktopCapture.h"
 #include "../../Utils/ScreenShareWire.h"
@@ -869,6 +871,7 @@ namespace RR::Patches {
                     if (RR::Config::ParseUrl(url, parsed)) {
                         LogVerbose("[HTTP] host=%s", parsed.host.c_str());
                     }
+                    Themes::DevOnly::Capture(request, url);
                 }
             }
         } catch (...) {
