@@ -1,0 +1,596 @@
+// Flux Rec themes for the 2026 client (included inside namespace RR::Patches,
+// after Gate/Api/classMethods/methodName/objectClass/stringNew are defined).
+//
+// Native port of the plugin-era FluxThemes/FluxUi design:
+//  - Settings > Visuals gets a "Themes" card right under Graphics Quality, cloned
+//    from the game's own Graphics Quality card (same look, same radio buttons).
+//  - Recolouring is EVENT-DRIVEN, never a per-frame scan: Graphic.OnEnable and
+//    TextMeshProUGUI.OnEnable remap the serialized colour as each graphic appears,
+//    Graphic.set_color remaps the game's own accent writes, and one
+//    FindObjectsOfType pass runs only when the player picks a theme.
+//  - Everything is resolved BY NAME through the il2cpp API in UnityPlayer's table
+//    (slot map read from the live, decrypted UnityPlayer of 20260323.14), so no
+//    hand-found UI RVAs are needed.
+//  - The pick is stored in %LOCALAPPDATA%\FluxRec\theme.txt.
+
+namespace Themes {
+    // ---- il2cpp API (UnityPlayer ApiTable slots, verified on 20260323.14) ----
+    static void* (*domainGet)() = nullptr;                                         // 19
+    static void* (*assemblyOpen)(void*, const char*) = nullptr;                    // 142
+    static void* (*assemblyImage)(void*) = nullptr;                                // 15
+    static void* (*classFromName)(void*, const char*, const char*) = nullptr;      // 104
+    static void* (*fieldFromName)(void*, const char*) = nullptr;                   // 86
+    static void* (*runtimeInvoke)(void*, void*, void**, void**) = nullptr;         // 125
+    static void* (*classType)(void*) = nullptr;                                    // 89
+    static void* (*typeObject)(void*) = nullptr;                                   // 116
+    static bool (*methodIsGeneric)(void*) = nullptr;
+    static uint32_t (*methodParamCount)(void*) = nullptr;
+
+    static bool apiReady = false;
+    static volatile LONG started = 0;
+    static bool active = false;
+
+    struct Color { float r, g, b, a; };
+
+    // classes
+    static void *cObject, *cComponent, *cGameObject, *cTransform, *cGraphic, *cImage, *cRawImage, *cTmpText,
+        *cTmpUgui, *cButton, *cSelectable, *cCanvasRegistry;
+    // fields (offsets)
+    static int32_t fCachedPtr = -1, fColor = -1, fSprite = -1, fFontColor = -1, fFontColor32 = -1, fText = -1;
+    // methods (MethodInfo*)
+    static void *mGetGameObject, *mGetTransform, *mGetParent, *mSetParent, *mGetSibling, *mSetSibling,
+        *mChildCount, *mGetChild, *mGoTransform, *mSetActive, *mSetName, *mGetName, *mClone, *mDestroy,
+        *mDestroyImmediate, *mGetComponents, *mAddComponent, *mTmpSetText, *mTmpSetColor, *mSetColor,
+        *mSetTransition, *mFindObjects;
+    static void *tGraphic, *tComponent, *tTmpText, *tButton;
+
+    // hooks
+    static void (*graphicOnEnableOriginal)(void*, void*) = nullptr;
+    static void (*tmpOnEnableOriginal)(void*, void*) = nullptr;
+    static void (*setColorOriginal)(void*, Color, void*) = nullptr;
+    static void (*buttonPressOriginal)(void*, void*) = nullptr;
+    static void (*performUpdateOriginal)(void*, void*) = nullptr;
+
+    static const char* const Names[] = {"Default", "Light", "Dark", "Flux Rec", "Animated", "Purple", "Green", "Pink"};
+    static constexpr int NameCount = 8;
+    static int current = 0;
+    static void* pendingLabel = nullptr;   // a "Graphics Quality" label that just enabled
+    static void* card = nullptr;           // our cloned card GameObject
+    static std::vector<void*> options;     // option GameObjects
+    static int pendingPick = -1;
+    static std::map<void*, std::pair<Color, Color>> tracked;  // graphic -> (original, applied)
+    static bool inSetColor = false;
+
+    // ---- helpers ----------------------------------------------------------
+    template <class T> static T& At(void* obj, int32_t off) {
+        return *reinterpret_cast<T*>(reinterpret_cast<uintptr_t>(obj) + off);
+    }
+    static const char* ClassName(void* klass) { return klass ? *reinterpret_cast<const char**>((uintptr_t)klass + 0x10) : ""; }
+    static const char* ClassNs(void* klass) { return klass ? *reinterpret_cast<const char**>((uintptr_t)klass + 0x18) : ""; }
+    static bool Alive(void* obj) { return obj && fCachedPtr >= 0 && At<void*>(obj, fCachedPtr) != nullptr; }
+
+    static void* Image(const char* assembly) {
+        void* a = assemblyOpen(domainGet(), assembly);
+        return a ? assemblyImage(a) : nullptr;
+    }
+    static int32_t FieldOffset(void* klass, const char* name) {
+        void* f = klass ? fieldFromName(klass, name) : nullptr;
+        return f ? *reinterpret_cast<int32_t*>((uintptr_t)f + 0x18) : -1;
+    }
+    // Non-generic method by name and parameter count (overload-safe for the calls used here).
+    static void* Method(void* klass, const char* name, uint32_t argc) {
+        if (!klass) return nullptr;
+        void* it = nullptr;
+        while (void* m = classMethods(klass, &it)) {
+            if (!strcmp(methodName(m), name) && methodParamCount(m) == argc && !methodIsGeneric(m)) return m;
+        }
+        return nullptr;
+    }
+    static void* Call(void* method, void* obj, std::initializer_list<void*> args, bool* ok = nullptr) {
+        void* params[8]{};
+        size_t n = 0;
+        for (void* a : args) params[n++] = a;
+        void* exc = nullptr;
+        void* result = method ? runtimeInvoke(method, obj, params, &exc) : nullptr;
+        if (ok) *ok = method && !exc;
+        if (exc) LogVerbose("[Theme] managed exception in %s", methodName(method));
+        return result;
+    }
+    template <class T> static T Unbox(void* boxed, T fallback) {
+        return boxed ? *reinterpret_cast<T*>((uintptr_t)boxed + 0x10) : fallback;
+    }
+    static void* Str(const char* s) { return stringNew(s); }
+    static bool StrEq(void* s, const wchar_t* w) {
+        if (!s) return false;
+        int32_t len = At<int32_t>(s, 0x10);
+        const wchar_t* chars = reinterpret_cast<const wchar_t*>((uintptr_t)s + 0x14);
+        size_t wl = wcslen(w);
+        if ((size_t)len < wl) return false;
+        // trim trailing whitespace only
+        int32_t end = len;
+        while (end > 0 && (chars[end - 1] == L' ' || chars[end - 1] == L'\n' || chars[end - 1] == L'\r')) --end;
+        return (size_t)end == wl && _wcsnicmp(chars, w, wl) == 0;
+    }
+    static bool StrStarts(void* s, const wchar_t* w) {
+        if (!s) return false;
+        int32_t len = At<int32_t>(s, 0x10);
+        size_t wl = wcslen(w);
+        return (size_t)len >= wl && wcsncmp(reinterpret_cast<const wchar_t*>((uintptr_t)s + 0x14), w, wl) == 0;
+    }
+    static void* Transform(void* component) { return Call(mGetTransform, component, {}); }
+    static void* GameObjectOf(void* component) { return Call(mGetGameObject, component, {}); }
+    static void* TransformParent(void* t) { return Call(mGetParent, t, {}); }
+    // Components of a type under a GameObject (recursive, inactive included) as an Il2CppArray.
+    static void* ComponentsIn(void* go, void* type, bool recursive = true) {
+        bool asArray = true, inactive = true, reverse = false;
+        return Call(mGetComponents, go, {type, &asArray, &recursive, &inactive, &reverse, nullptr});
+    }
+    static size_t ArrayLen(void* arr) { return arr ? At<size_t>(arr, 0x18) : 0; }
+    static void* ArrayAt(void* arr, size_t i) { return At<void*>(arr, 0x20 + int32_t(i * 8)); }
+
+    static void* TmpText(void* tmp) { return fText >= 0 ? At<void*>(tmp, fText) : nullptr; }
+    static void* LabelUnder(void* go, const wchar_t* text) {
+        void* arr = ComponentsIn(go, tTmpText);
+        for (size_t i = 0; i < ArrayLen(arr); ++i)
+            if (StrEq(TmpText(ArrayAt(arr, i)), text)) return ArrayAt(arr, i);
+        return nullptr;
+    }
+    static bool IsChildOf(void* t, void* ancestor) {
+        for (int i = 0; t && i < 64; ++i, t = TransformParent(t))
+            if (t == ancestor) return true;
+        return false;
+    }
+
+    // ---- colour mapping (same roles as the plugin's FluxThemes.Map) ---------
+    static void ToHsv(const Color& c, float& h, float& s, float& v) {
+        float mx = (std::max)({c.r, c.g, c.b}), mn = (std::min)({c.r, c.g, c.b}), d = mx - mn;
+        v = mx; s = mx > 0 ? d / mx : 0; h = 0;
+        if (d > 0) {
+            if (mx == c.r) h = fmodf((c.g - c.b) / d, 6.f);
+            else if (mx == c.g) h = (c.b - c.r) / d + 2.f;
+            else h = (c.r - c.g) / d + 4.f;
+            h /= 6.f; if (h < 0) h += 1.f;
+        }
+    }
+    static Color FromHsv(float h, float s, float v, float a) {
+        h = fmodf(h, 1.f); if (h < 0) h += 1.f;
+        s = (std::max)(0.f, (std::min)(1.f, s)); v = (std::max)(0.f, (std::min)(1.f, v));
+        float c = v * s, x = c * (1 - fabsf(fmodf(h * 6.f, 2.f) - 1)), m = v - c, r = 0, g = 0, b = 0;
+        int i = int(h * 6.f) % 6;
+        if (i == 0) { r = c; g = x; } else if (i == 1) { r = x; g = c; } else if (i == 2) { g = c; b = x; }
+        else if (i == 3) { g = x; b = c; } else if (i == 4) { r = x; b = c; } else { r = c; b = x; }
+        return {r + m, g + m, b + m, a};
+    }
+    static float AccentHue() {
+        switch (current) {
+            case 3: return 0.565f;                                     // Flux Rec logo blue
+            case 4: return fmodf(float(GetTickCount64() % 1000000) * 0.00006f, 1.f);  // Animated: hue drifts over time
+            case 5: return 0.76f;
+            case 6: return 0.38f;
+            case 7: return 0.9f;
+            default: return -1.f;
+        }
+    }
+    static bool IsAccent(const Color& c) {
+        float h, s, v; ToHsv(c, h, s, v);
+        return s >= 0.35f && v >= 0.35f && (h <= 0.14f || h >= 0.95f);
+    }
+    // accentOnly: used for the game's own runtime colour writes, which must stay idempotent.
+    static Color Map(const Color& c, bool sprited, bool accentOnly) {
+        float h, s, v; ToHsv(c, h, s, v);
+        if (sprited && s < 0.03f && v > 0.97f) return c;  // white-tinted full-colour sprites
+        float hue = AccentHue();
+        if (s >= 0.35f && v >= 0.35f && (h <= 0.14f || h >= 0.95f)) {
+            return hue < 0 ? c : FromHsv(hue, s * 0.95f, v, c.a);
+        }
+        if (accentOnly) return c;
+        bool surface = s < 0.3f && v > 0.72f, ink = v < 0.38f;
+        if (current == 2) {  // Dark
+            if (surface) return FromHsv(0.62f, 0.12f, 0.10f + (1 - v) * 0.9f, c.a);
+            if (ink) return FromHsv(h, s * 0.3f, 0.92f - v * 0.3f, c.a);
+            return FromHsv(h, s * 0.5f, 0.62f - (v - 0.38f) * 0.6f, c.a);
+        }
+        if (current == 1) return surface ? FromHsv(h, s * 0.15f, (std::min)(1.f, v + 0.05f), c.a) : c;  // Light
+        if (surface && hue >= 0) return FromHsv(hue, (std::min)(0.16f, s * 0.6f + 0.06f), v, c.a);
+        return c;
+    }
+    static bool Same(const Color& a, const Color& b) {
+        return fabsf(a.r - b.r) < 0.004f && fabsf(a.g - b.g) < 0.004f && fabsf(a.b - b.b) < 0.004f &&
+               fabsf(a.a - b.a) < 0.004f;
+    }
+
+    // ---- persistence ---------------------------------------------------------
+    static std::wstring ThemeFile() {
+        wchar_t base[MAX_PATH]{};
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+        std::wstring dir = (n && n < MAX_PATH) ? std::wstring(base) + L"\\FluxRec" : L".";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        return dir + L"\\theme.txt";
+    }
+    static void Load() {
+        FILE* f = _wfsopen(ThemeFile().c_str(), L"r", _SH_DENYNO);
+        if (!f) return;
+        char buf[64]{};
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) buf[--n] = 0;
+        for (int i = 0; i < NameCount; ++i)
+            if (!_stricmp(buf, Names[i])) current = i;
+    }
+    static void Save() {
+        FILE* f = _wfsopen(ThemeFile().c_str(), L"w", _SH_DENYNO);
+        if (!f) return;
+        fputs(Names[current], f);
+        fclose(f);
+    }
+
+    // ---- recolour ---------------------------------------------------------------
+    static bool Skip(void* graphic) {
+        void* k = objectClass(graphic);
+        return k == cRawImage;  // photos, room images, avatars
+    }
+    static bool Sprited(void* graphic) {
+        return objectClass(graphic) == cImage && fSprite >= 0 && At<void*>(graphic, fSprite) != nullptr;
+    }
+    static void Remember(void* g, const Color& orig, const Color& applied) {
+        if (tracked.size() > 40000) tracked.clear();
+        tracked[g] = {orig, applied};
+    }
+    static void ApplyTo(void* g, bool isTmp) {
+        int32_t off = isTmp ? fFontColor : fColor;
+        if (off < 0 || Skip(g)) return;
+        Color now = At<Color>(g, off), orig = now;
+        auto it = tracked.find(g);
+        if (it != tracked.end() && Same(now, it->second.second)) orig = it->second.first;
+        Color mapped = current == 0 ? orig : Map(orig, !isTmp && Sprited(g), false);
+        if (current == 0 && it == tracked.end()) return;
+        if (!Same(mapped, now)) {
+            inSetColor = true;
+            Call(isTmp ? mTmpSetColor : mSetColor, g, {&mapped});
+            inSetColor = false;
+        }
+        if (current == 0) tracked.erase(g); else Remember(g, orig, mapped);
+    }
+    static void RecolorAll() {
+        bool inactive = false;
+        void* arr = Call(mFindObjects, nullptr, {tGraphic, &inactive});
+        size_t n = ArrayLen(arr);
+        for (size_t i = 0; i < n; ++i) {
+            void* g = ArrayAt(arr, i);
+            if (!g) continue;
+            void* k = objectClass(g);
+            bool isTmp = !strcmp(ClassNs(k), "TMPro");
+            ApplyTo(g, isTmp);
+        }
+        Log("[Theme] recoloured %zu graphics for '%s'", n, Names[current]);
+    }
+
+    // ---- the Settings card ---------------------------------------------------------
+    static void SetText(void* tmp, const char* text) { if (tmp) Call(mTmpSetText, tmp, {Str(text)}); }
+    static void SetName(void* obj, const char* name) { Call(mSetName, obj, {Str(name)}); }
+    static void* Clone(void* obj) { return Call(mClone, nullptr, {obj}); }
+    static void RefreshSelection() {
+        Color on = current == 0 ? Color{0.91f, 0.36f, 0.18f, 1} : Map({0.91f, 0.36f, 0.18f, 1}, false, true);
+        Color off{0.33f, 0.33f, 0.33f, 1};
+        for (size_t i = 0; i < options.size(); ++i) {
+            void* opt = options[i];
+            if (!Alive(opt)) continue;
+            void* arr = ComponentsIn(opt, tGraphic);
+            for (size_t j = 0; j < ArrayLen(arr); ++j) {
+                void* g = ArrayAt(arr, j);
+                if (!strcmp(ClassNs(objectClass(g)), "TMPro") || GameObjectOf(g) == opt) continue;
+                Color c = (int)i == current ? on : off;
+                inSetColor = true;
+                Call(mSetColor, g, {&c});
+                inSetColor = false;
+                tracked.erase(g);
+                break;
+            }
+        }
+    }
+    // Removes the game's own behaviours from the clone so its radio buttons can't
+    // change graphics quality; Unity UI/layout/TMP components are kept.
+    static void StripGameBehaviours(void* go) {
+        void* arr = ComponentsIn(go, tComponent);
+        int removed = 0;
+        for (size_t i = 0; i < ArrayLen(arr); ++i) {
+            void* c = ArrayAt(arr, i);
+            if (!c) continue;
+            const char* ns = ClassNs(objectClass(c));
+            if (!strncmp(ns, "UnityEngine", 11) || !strcmp(ns, "TMPro")) continue;
+            Call(mDestroyImmediate, nullptr, {c});
+            ++removed;
+        }
+        LogVerbose("[Theme] stripped %d game behaviours from the cloned card", removed);
+    }
+    static void MakeClickable(void* go) {
+        void* arr = ComponentsIn(go, tGraphic);
+        bool yes = true;
+        void* raycast = Method(cGraphic, "set_raycastTarget", 1);
+        for (size_t i = 0; i < ArrayLen(arr); ++i) Call(raycast, ArrayAt(arr, i), {&yes});
+        void* buttons = ComponentsIn(go, tButton, false);
+        void* btn = ArrayLen(buttons) ? ArrayAt(buttons, 0) : Call(mAddComponent, go, {tButton});
+        int32_t none = 0;  // Selectable.Transition.None
+        if (btn) Call(mSetTransition, btn, {&none});
+    }
+    static void BuildCard(void* label) {
+        void* t = Transform(label);
+        void* srcCard = nullptr;
+        int depth = 0;
+        for (void* a = TransformParent(t); a && depth < 8; a = TransformParent(a), ++depth)
+            if (LabelUnder(GameObjectOf(a), L"High")) { srcCard = a; break; }
+        if (!srcCard) { Log("[Theme] Graphics Quality card not found"); return; }
+        void* container = TransformParent(srcCard);
+        if (!container) return;
+        int32_t index = Unbox<int32_t>(Call(mGetSibling, srcCard, {}), 0);
+
+        void* cardGo = Clone(GameObjectOf(srcCard));
+        if (!cardGo) { Log("[Theme] clone failed"); return; }
+        SetName(cardGo, "FluxThemesCard");
+        void* cardT = Call(mGoTransform, cardGo, {});
+        bool keepWorld = false, on = true;
+        Call(mSetParent, cardT, {container, &keepWorld});
+        int32_t at = index + 1;
+        Call(mSetSibling, cardT, {&at});
+        Call(mSetActive, cardGo, {&on});
+        StripGameBehaviours(cardGo);
+        SetText(LabelUnder(cardGo, L"Graphics Quality"), "Themes");
+
+        void* low = LabelUnder(cardGo, L"Low");
+        void* high = LabelUnder(cardGo, L"High");
+        if (!low || !high) { Log("[Theme] option labels not found"); return; }
+        // Row = smallest ancestor of Low that also holds High; template = Low's child of that row.
+        void* lowT = Transform(low), *highT = Transform(high), *row = nullptr;
+        for (void* a = TransformParent(lowT); a; a = TransformParent(a))
+            if (IsChildOf(highT, a)) { row = a; break; }
+        void* tmpl = nullptr;
+        for (void* a = lowT; a; a = TransformParent(a))
+            if (TransformParent(a) == row) { tmpl = a; break; }
+        if (!row || !tmpl) { Log("[Theme] option row not found"); return; }
+        int32_t count = Unbox<int32_t>(Call(mChildCount, row, {}), 0);
+        for (int32_t i = count - 1; i >= 0; --i) {
+            void* ch = Call(mGetChild, row, {&i});
+            if (ch && ch != tmpl) {
+                bool off = false;
+                void* chGo = GameObjectOf(ch);
+                Call(mSetActive, chGo, {&off});
+                Call(mDestroy, nullptr, {chGo});
+            }
+        }
+        // 8 themes, 4 per row: a second row cloned from the first.
+        void* rowGo = GameObjectOf(row);
+        void* row2Go = Clone(rowGo);
+        void* row2 = row2Go ? Call(mGoTransform, row2Go, {}) : nullptr;
+        if (row2) {
+            void* rowParent = TransformParent(row);
+            Call(mSetParent, row2, {rowParent, &keepWorld});
+            int32_t ri = Unbox<int32_t>(Call(mGetSibling, row, {}), 0) + 1;
+            Call(mSetSibling, row2, {&ri});
+        }
+        options.clear();
+        for (int i = 0; i < NameCount; ++i) {
+            void* parent = (i < 4 || !row2) ? row : row2;
+            void* opt;
+            if (i % 4 == 0) {
+                int32_t zero = 0;
+                opt = GameObjectOf(Call(mGetChild, parent, {&zero}));
+            } else {
+                opt = Clone(GameObjectOf(tmpl));
+                Call(mSetParent, Call(mGoTransform, opt, {}), {parent, &keepWorld});
+            }
+            if (!opt) continue;
+            char name[32];
+            sprintf_s(name, "FluxThemeOpt%d", i);
+            SetName(opt, name);
+            Call(mSetActive, opt, {&on});
+            void* labels = ComponentsIn(opt, tTmpText);
+            if (ArrayLen(labels)) SetText(ArrayAt(labels, 0), Names[i]);
+            MakeClickable(opt);
+            options.push_back(opt);
+        }
+        card = cardGo;
+        RefreshSelection();
+        Log("[Theme] built Themes card with %zu options", options.size());
+    }
+
+    // ---- hooks -------------------------------------------------------------------
+    static void GraphicOnEnable(void* g, void* method) {
+        __try {
+            if (active && current != 0 && fColor >= 0 && !Skip(g)) {
+                Color c = At<Color>(g, fColor), m = Map(c, Sprited(g), false);
+                if (!Same(c, m)) { At<Color>(g, fColor) = m; Remember(g, c, m); }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        graphicOnEnableOriginal(g, method);
+    }
+    static void TmpOnEnable(void* t, void* method) {
+        __try {
+            if (active) {
+                if (!card || !Alive(card)) {
+                    if (StrEq(TmpText(t), L"Graphics Quality")) pendingLabel = t;
+                }
+                if (current != 0 && fFontColor >= 0) {
+                    Color c = At<Color>(t, fFontColor), m = Map(c, false, false);
+                    if (!Same(c, m)) {
+                        At<Color>(t, fFontColor) = m;
+                        if (fFontColor32 >= 0) {
+                            auto to8 = [](float f) { return uint8_t((std::max)(0.f, (std::min)(1.f, f)) * 255.f + 0.5f); };
+                            uint8_t* c32 = &At<uint8_t>(t, fFontColor32);
+                            c32[0] = to8(m.r); c32[1] = to8(m.g); c32[2] = to8(m.b); c32[3] = to8(m.a);
+                        }
+                        Remember(t, c, m);
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        tmpOnEnableOriginal(t, method);
+    }
+    static void SetColor(void* g, Color c, void* method) {
+        // The game's own runtime colour writes (hover/selection/state): accent-only remap,
+        // which is idempotent, so the game and the theme never fight.
+        if (active && current != 0 && !inSetColor) {
+            __try {
+                if (!Skip(g) && IsAccent(c)) c = Map(c, false, true);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        setColorOriginal(g, c, method);
+    }
+    static void ButtonPress(void* button, void* method) {
+        __try {
+            if (active && !options.empty()) {
+                void* go = GameObjectOf(button);
+                void* name = go ? Call(mGetName, go, {}) : nullptr;
+                if (StrStarts(name, L"FluxThemeOpt")) {
+                    int32_t len = At<int32_t>(name, 0x10);
+                    wchar_t d = reinterpret_cast<wchar_t*>((uintptr_t)name + 0x14)[len - 1];
+                    if (d >= L'0' && d < L'0' + NameCount) pendingPick = d - L'0';
+                    return;  // our own option: no game action attached
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        buttonPressOriginal(button, method);
+    }
+    // Main-thread pump (CanvasUpdateRegistry.PerformUpdate, once per rendered frame).
+    // Only checks two flags; builds the card / applies a pick the frame after the event,
+    // outside the activation pass where hierarchy changes are not allowed.
+    static void PerformUpdate(void* instance, void* method) {
+        performUpdateOriginal(instance, method);
+        if (!active) return;
+        if (pendingLabel) {
+            void* label = pendingLabel;
+            pendingLabel = nullptr;
+            __try {
+                if (Alive(label) && (!card || !Alive(card))) BuildCard(label);
+            } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[Theme] card build fault"); }
+        }
+        if (pendingPick >= 0) {
+            int pick = pendingPick;
+            pendingPick = -1;
+            bool fromUser = pick < 100;
+            if (!fromUser) pick -= 100;
+            __try {
+                current = pick;
+                if (fromUser) Save();
+                RecolorAll();
+                RefreshSelection();
+                Log("[Theme] picked '%s'", Names[current]);
+            } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[Theme] pick fault"); }
+        }
+    }
+
+    // ---- setup -------------------------------------------------------------------
+    static bool ResolveApi() {
+        domainGet = reinterpret_cast<decltype(domainGet)>(Api(19));
+        assemblyOpen = reinterpret_cast<decltype(assemblyOpen)>(Api(142));
+        assemblyImage = reinterpret_cast<decltype(assemblyImage)>(Api(15));
+        classFromName = reinterpret_cast<decltype(classFromName)>(Api(104));
+        fieldFromName = reinterpret_cast<decltype(fieldFromName)>(Api(86));
+        runtimeInvoke = reinterpret_cast<decltype(runtimeInvoke)>(Api(125));
+        classType = reinterpret_cast<decltype(classType)>(Api(89));
+        typeObject = reinterpret_cast<decltype(typeObject)>(Api(116));
+        methodIsGeneric = reinterpret_cast<decltype(methodIsGeneric)>(Api(RR::Methods::Unity::ApiMethodIsGeneric));
+        methodParamCount = reinterpret_cast<decltype(methodParamCount)>(Api(RR::Methods::Unity::ApiMethodParamCount));
+        apiReady = domainGet && assemblyOpen && assemblyImage && classFromName && fieldFromName && runtimeInvoke &&
+                   classType && typeObject && methodIsGeneric && methodParamCount;
+        if (!apiReady) Log("[Theme] il2cpp API gates unavailable; themes disabled");
+        return apiReady;
+    }
+    static bool HookMethod(void* methodInfo, void* callback, void** original, const char* name) {
+        void* target = methodInfo ? *reinterpret_cast<void**>(methodInfo) : nullptr;
+        if (!target) { Log("[Theme] %s not found", name); return false; }
+        auto r = MH_CreateHook(target, callback, original);
+        if (r == MH_OK) r = MH_EnableHook(target);
+        if (r != MH_OK) Log("[Theme] hook %s failed status=%d", name, r);
+        return r == MH_OK;
+    }
+    static void* TypeOf(void* klass) { return klass ? typeObject(classType(klass)) : nullptr; }
+
+    // Called once from a main-thread hook after IL2CPP is initialized.
+    static void Start() {
+        if (!apiReady || InterlockedCompareExchange(&started, 1, 0) != 0) return;
+        __try {
+            void* core = Image("UnityEngine.CoreModule");
+            void* ui = Image("UnityEngine.UI");
+            void* tmp = Image("Unity.TextMeshPro");
+            if (!core || !ui || !tmp) { Log("[Theme] images missing core=%d ui=%d tmp=%d", !!core, !!ui, !!tmp); return; }
+            cObject = classFromName(core, "UnityEngine", "Object");
+            cComponent = classFromName(core, "UnityEngine", "Component");
+            cGameObject = classFromName(core, "UnityEngine", "GameObject");
+            cTransform = classFromName(core, "UnityEngine", "Transform");
+            cGraphic = classFromName(ui, "UnityEngine.UI", "Graphic");
+            cImage = classFromName(ui, "UnityEngine.UI", "Image");
+            cRawImage = classFromName(ui, "UnityEngine.UI", "RawImage");
+            cButton = classFromName(ui, "UnityEngine.UI", "Button");
+            cSelectable = classFromName(ui, "UnityEngine.UI", "Selectable");
+            cCanvasRegistry = classFromName(ui, "UnityEngine.UI", "CanvasUpdateRegistry");
+            cTmpText = classFromName(tmp, "TMPro", "TMP_Text");
+            cTmpUgui = classFromName(tmp, "TMPro", "TextMeshProUGUI");
+
+            fCachedPtr = FieldOffset(cObject, "m_CachedPtr");
+            fColor = FieldOffset(cGraphic, "m_Color");
+            fSprite = FieldOffset(cImage, "m_Sprite");
+            fFontColor = FieldOffset(cTmpText, "m_fontColor");
+            fFontColor32 = FieldOffset(cTmpText, "m_fontColor32");
+            fText = FieldOffset(cTmpText, "m_text");
+
+            mGetGameObject = Method(cComponent, "get_gameObject", 0);
+            mGetTransform = Method(cComponent, "get_transform", 0);
+            mGetParent = Method(cTransform, "get_parent", 0);
+            mSetParent = Method(cTransform, "SetParent", 2);
+            mGetSibling = Method(cTransform, "GetSiblingIndex", 0);
+            mSetSibling = Method(cTransform, "SetSiblingIndex", 1);
+            mChildCount = Method(cTransform, "get_childCount", 0);
+            mGetChild = Method(cTransform, "GetChild", 1);
+            mGoTransform = Method(cGameObject, "get_transform", 0);
+            mSetActive = Method(cGameObject, "SetActive", 1);
+            mGetComponents = Method(cGameObject, "GetComponentsInternal", 6);
+            mAddComponent = Method(cGameObject, "AddComponent", 1);
+            mSetName = Method(cObject, "set_name", 1);
+            mGetName = Method(cObject, "get_name", 0);
+            mClone = Method(cObject, "Internal_CloneSingle", 1);
+            mDestroy = Method(cObject, "Destroy", 1);
+            mDestroyImmediate = Method(cObject, "DestroyImmediate", 1);
+            mFindObjects = Method(cObject, "FindObjectsOfType", 2);
+            mTmpSetText = Method(cTmpText, "set_text", 1);
+            mTmpSetColor = Method(cTmpText, "set_color", 1);
+            mSetColor = Method(cGraphic, "set_color", 1);
+            mSetTransition = Method(cSelectable, "set_transition", 1);
+            tGraphic = TypeOf(cGraphic);
+            tComponent = TypeOf(cComponent);
+            tTmpText = TypeOf(cTmpText);
+            tButton = TypeOf(cButton);
+
+            Log("[Theme] resolved fields color=%d fontColor=%d text=%d cached=%d", fColor, fFontColor, fText, fCachedPtr);
+            bool methodsOk = mGetGameObject && mGetTransform && mGetParent && mSetParent && mGetSibling && mSetSibling &&
+                             mChildCount && mGetChild && mGoTransform && mSetActive && mGetComponents && mAddComponent &&
+                             mSetName && mGetName && mClone && mDestroy && mDestroyImmediate && mFindObjects &&
+                             mTmpSetText && mTmpSetColor && mSetColor && mSetTransition && tGraphic && tComponent &&
+                             tTmpText && tButton && fColor >= 0 && fFontColor >= 0 && fText >= 0 && fCachedPtr >= 0;
+            if (!methodsOk) {
+                Log("[Theme] missing: go=%d tr=%d par=%d setp=%d gsib=%d ssib=%d cc=%d gc=%d gotr=%d act=%d comps=%d add=%d "
+                    "name=%d gname=%d clone=%d des=%d desi=%d find=%d tmpset=%d tmpcol=%d col=%d trans=%d",
+                    !!mGetGameObject, !!mGetTransform, !!mGetParent, !!mSetParent, !!mGetSibling, !!mSetSibling,
+                    !!mChildCount, !!mGetChild, !!mGoTransform, !!mSetActive, !!mGetComponents, !!mAddComponent,
+                    !!mSetName, !!mGetName, !!mClone, !!mDestroy, !!mDestroyImmediate, !!mFindObjects, !!mTmpSetText,
+                    !!mTmpSetColor, !!mSetColor, !!mSetTransition);
+                return;
+            }
+            Load();
+            bool hooks = HookMethod(Method(cGraphic, "OnEnable", 0), reinterpret_cast<void*>(GraphicOnEnable),
+                                    reinterpret_cast<void**>(&graphicOnEnableOriginal), "Graphic.OnEnable") &&
+                         HookMethod(Method(cTmpUgui, "OnEnable", 0), reinterpret_cast<void*>(TmpOnEnable),
+                                    reinterpret_cast<void**>(&tmpOnEnableOriginal), "TextMeshProUGUI.OnEnable") &&
+                         HookMethod(mSetColor, reinterpret_cast<void*>(SetColor),
+                                    reinterpret_cast<void**>(&setColorOriginal), "Graphic.set_color") &&
+                         HookMethod(Method(cButton, "Press", 0), reinterpret_cast<void*>(ButtonPress),
+                                    reinterpret_cast<void**>(&buttonPressOriginal), "Button.Press") &&
+                         HookMethod(Method(cCanvasRegistry, "PerformUpdate", 0), reinterpret_cast<void*>(PerformUpdate),
+                                    reinterpret_cast<void**>(&performUpdateOriginal), "CanvasUpdateRegistry.PerformUpdate");
+            active = hooks;
+            Log("[Theme] %s; theme '%s'", hooks ? "ready" : "hooks failed", Names[current]);
+            if (active && current != 0) pendingPick = 100 + current;  // one recolour pass for already-live UI
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[Theme] startup fault; themes disabled");
+        }
+    }
+}
