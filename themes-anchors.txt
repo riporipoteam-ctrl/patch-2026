@@ -1,0 +1,192 @@
+applied: selector: one row of NameCount options, selection refresh: fault isolated
+missed: pick bounds check
+
+=== RecolorAll: line 488 ===
+  482|             } else {
+  483|                 ApplyTo(g, false);
+  484|             }
+  485|             return true;
+  486|         } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+  487|     }
+  488|     static void RecolorAll() {
+  489|         bool inactive = true;  // the whole loaded UI, including closed Watch pages
+  490|         void* arr = Call(mFindObjects, nullptr, {tGraphic, &inactive});
+  491|         size_t n = ArrayLen(arr), faults = 0;
+  492|         FindNeutralPanelSprite(arr);
+  493|         for (size_t i = 0; i < n; ++i) {
+  494|             void* g = ArrayAt(arr, i);
+  495|             if (g && !SafeApply(g)) { if (++faults <= 3) Log("[Theme] graphic %zu faulted; skipped", i); }
+  496|         }
+  497|         // Diagnostics: the big graphics (backgrounds/bars) with their colours, so a theme that
+  498|         // misses one can be fixed from the log.
+  499|         static int diagRuns = 0;
+  500|         if (diagRuns++ < 2) {
+  501|             int logged = 0;
+  502|             for (size_t i = 0; i < n && logged < 60; ++i) {
+  503|                 __try {
+  504|                     void* g = ArrayAt(arr, i);
+  505|                     if (!g || !Alive(g) || IsTmpNs(objectClass(g))) continue;
+  506|                     float w, hh; SizeOf(g, w, hh);
+  507|                     if (w < 500.f && !(w >= 250.f && hh >= 250.f)) continue;
+  508|                     void* go = GameObjectOf(g);
+  509|                     void* par = go ? TransformParent(Call(mGoTransform, go, {})) : nullptr;
+  510|                     char nm[64], pn[64]; NameAscii(go ? Call(mGetName, go, {}) : nullptr, nm, 64);
+  511|                     NameAscii(par ? Call(mGetName, par, {}) : nullptr, pn, 64);
+  512|                     Color c = At<Color>(g, fColor);
+  513|                     const char* cls = objectClass(g) == cImage ? "Image" : objectClass(g) == cRawImage ? "RawImage" : "Graphic";
+  514|                     Log("[Theme] big %s '%s' (in '%s') %.0fx%.0f role=%d col=%.2f,%.2f,%.2f,%.2f", cls, nm, pn, w, hh,
+  515|                         RoleOf(g), c.r, c.g, c.b, c.a);
+  516|                     ++logged;
+  517|                 } __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+=== pick handler: line 790 ===
+  784|             int pick = pendingPick;
+  785|             pendingPick = -1;
+  786|             bool fromUser = pick < 100;
+  787|             if (!fromUser) pick -= 100;
+  788|             __try {
+  789|                 if (pick < 0 || pick >= NameCount) { Log("[Theme] invalid pick %d", pick); return; }
+  790|                 current = pick;
+  791|                 if (fromUser) Save();
+  792|                 // RecolorAll owns only its managed array for this frame and fault-isolates every item.
+  793|                 // Do not mutate/destroy the picker hierarchy during the sweep.
+  794|                 RecolorAll();
+  795|                 Log("[Theme] recolour done");
+  796|                 RefreshSelection();
+  797|                 Log("[Theme] picked '%s'", Names[current]);
+  798|             } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[Theme] pick fault"); }
+  799|         }
+  800|     }
+  801| 
+  802|     // ---- setup -------------------------------------------------------------------
+  803|     static bool ResolveApi() {
+  804|         domainGet = reinterpret_cast<decltype(domainGet)>(Api(19));
+  805|         assemblyOpen = reinterpret_cast<decltype(assemblyOpen)>(Api(142));
+  806|         assemblyImage = reinterpret_cast<decltype(assemblyImage)>(Api(15));
+  807|         classFromName = reinterpret_cast<decltype(classFromName)>(Api(104));
+  808|         fieldFromName = reinterpret_cast<decltype(fieldFromName)>(Api(86));
+  809|         runtimeInvoke = reinterpret_cast<decltype(runtimeInvoke)>(Api(125));
+  810|         classType = reinterpret_cast<decltype(classType)>(Api(89));
+  811|         typeObject = reinterpret_cast<decltype(typeObject)>(Api(116));
+  812|         methodIsGeneric = reinterpret_cast<decltype(methodIsGeneric)>(Api(RR::Methods::Unity::ApiMethodIsGeneric));
+  813|         methodParamCount = reinterpret_cast<decltype(methodParamCount)>(Api(RR::Methods::Unity::ApiMethodParamCount));
+  814|         apiReady = domainGet && assemblyOpen && assemblyImage && classFromName && fieldFromName && runtimeInvoke &&
+  815|                    classType && typeObject && methodIsGeneric && methodParamCount;
+  816|         if (!apiReady) Log("[Theme] il2cpp API gates unavailable; themes disabled");
+  817|         return apiReady;
+  818|     }
+  819|     // MethodInfo's code-pointer slot. This client's MethodInfo is not laid out with
+
+=== pump: line 782 ===
+  776|             void* label = pendingLabel;
+  777|             pendingLabel = nullptr;
+  778|             __try {
+  779|                 if (Alive(label) && (!card || !Alive(card))) BuildCard(label);
+  780|             } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[Theme] card build fault"); }
+  781|         }
+  782|         __try { DevOnly::Pump(); } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[Owner] pump fault"); }
+  783|         if (pendingPick >= 0) {
+  784|             int pick = pendingPick;
+  785|             pendingPick = -1;
+  786|             bool fromUser = pick < 100;
+  787|             if (!fromUser) pick -= 100;
+  788|             __try {
+  789|                 if (pick < 0 || pick >= NameCount) { Log("[Theme] invalid pick %d", pick); return; }
+  790|                 current = pick;
+  791|                 if (fromUser) Save();
+  792|                 // RecolorAll owns only its managed array for this frame and fault-isolates every item.
+  793|                 // Do not mutate/destroy the picker hierarchy during the sweep.
+  794|                 RecolorAll();
+  795|                 Log("[Theme] recolour done");
+  796|                 RefreshSelection();
+  797|                 Log("[Theme] picked '%s'", Names[current]);
+  798|             } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[Theme] pick fault"); }
+  799|         }
+  800|     }
+  801| 
+  802|     // ---- setup -------------------------------------------------------------------
+  803|     static bool ResolveApi() {
+  804|         domainGet = reinterpret_cast<decltype(domainGet)>(Api(19));
+  805|         assemblyOpen = reinterpret_cast<decltype(assemblyOpen)>(Api(142));
+  806|         assemblyImage = reinterpret_cast<decltype(assemblyImage)>(Api(15));
+  807|         classFromName = reinterpret_cast<decltype(classFromName)>(Api(104));
+  808|         fieldFromName = reinterpret_cast<decltype(fieldFromName)>(Api(86));
+  809|         runtimeInvoke = reinterpret_cast<decltype(runtimeInvoke)>(Api(125));
+  810|         classType = reinterpret_cast<decltype(classType)>(Api(89));
+  811|         typeObject = reinterpret_cast<decltype(typeObject)>(Api(116));
+
+=== card clone: line 316 ===
+  310|     }
+  311|     static bool IsOwnUi(void* graphic) {
+  312|         void* go = GameObjectOf(graphic);
+  313|         void* t = go ? Call(mGoTransform, go, {}) : nullptr;
+  314|         for (int depth = 0; t && depth < 12; ++depth, t = TransformParent(t)) {
+  315|             void* n = Call(mGetName, GameObjectOf(t), {});
+  316|             if (StrStarts(n, L"FluxThemesCard") || StrStarts(n, L"FluxOpt")) return true;
+  317|         }
+  318|         return false;
+  319|     }
+  320|     static bool IsImageContent(void* graphic) {
+  321|         if (objectClass(graphic) != cImage) return false;
+  322|         void* go = GameObjectOf(graphic);
+  323|         void* name = go ? Call(mGetName, go, {}) : nullptr;
+  324|         void* par = go ? TransformParent(Call(mGoTransform, go, {})) : nullptr;
+  325|         void* pn = par ? Call(mGetName, GameObjectOf(par), {}) : nullptr;
+  326|         if (NameLooksLikeContent(name) || NameLooksLikeContent(pn)) return true;
+  327|         float w, h; SizeOf(graphic, w, h); w = fabsf(w); h = fabsf(h);
+  328|         int32_t type = fImageType >= 0 ? At<int32_t>(graphic, fImageType) : 0;
+  329|         // Large non-sliced near-square images are visual content, not chrome.
+  330|         return type == 0 && w >= 96.f && h >= 96.f && w / h > 0.55f && w / h < 1.82f;
+  331|     }
+  332|     static int rawLogged = 0;
+  333|     static bool NameLooksLikeBackground(void* name) {
+  334|         static const wchar_t* keys[] = {L"Background", L"background", L"BG", L"Bg", L"Tiling", L"Pattern", L"Backdrop", L"Panel"};
+  335|         for (auto k : keys) if (StrHas(name, k)) return true;
+  336|         return false;
+  337|     }
+  338|     static bool Skip(void* graphic) {
+  339|         if (IsOwnUi(graphic)) return true;
+  340|         void* k = objectClass(graphic);
+  341|         if (k == cImage && IsImageContent(graphic)) return true;
+  342|         if (k != cRawImage) return false;
+  343|         auto it = rawKind.find(graphic);
+  344|         if (it != rawKind.end()) return it->second == 0;
+  345|         if (rawKind.size() > 4000) rawKind.clear();
+
+=== RefreshSelection: line 538 ===
+  532|     // (painting the first graphic gave solid ugly buttons).
+  533|     static bool IsIndicator(void* name) {
+  534|         return StrHas(name, L"select") || StrHas(name, L"check") || StrHas(name, L"indicator") ||
+  535|                StrHas(name, L"dot") || StrHas(name, L"mark") || StrHas(name, L"radio") || StrHas(name, L"active");
+  536|     }
+  537|     static void RefreshSelectionUnsafe();
+  538|     static void RefreshSelectionUnsafe() {
+  539|         Color on = current == 0 ? Color{0.91f, 0.36f, 0.18f, 1} : Map({0.91f, 0.36f, 0.18f, 1}, RPlain, true);
+  540|         for (size_t i = 0; i < options.size(); ++i) {
+  541|             void* opt = options[i];
+  542|             if (!Alive(opt)) continue;
+  543|             bool sel = (int)i == current;
+  544|             void* arr = ComponentsIn(opt, tGraphic);
+  545|             for (size_t j = 0; j < ArrayLen(arr); ++j) {
+  546|                 void* g = ArrayAt(arr, j);
+  547|                 if (!g || IsTmpNs(objectClass(g))) continue;
+  548|                 void* go = GameObjectOf(g);
+  549|                 if (go == opt) continue;
+  550|                 void* name = Call(mGetName, go, {});
+  551|                 if (!loggedOption && i == 0) {
+  552|                     char buf[96]{};
+  553|                     int32_t len = name ? (std::min)(At<int32_t>(name, 0x10), 90) : 0;
+  554|                     for (int32_t k = 0; k < len; ++k) buf[k] = char(reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14)[k]);
+  555|                     Log("[Theme] option child '%s' (%s)", buf, ClassName(objectClass(g)));
+  556|                 }
+  557|                 if (IsIndicator(name)) Call(mSetActive, go, {&sel});
+  558|             }
+  559|             if (i < themeLabels.size() && Alive(themeLabels[i])) {
+  560|                 Color base = i < themeLabelBase.size() ? themeLabelBase[i] : Color{1, 1, 1, 1};
+  561|                 Color c = sel ? on : (current == 0 ? base : Map(base, RText, false));
+  562|                 inSetColor = true;
+  563|                 Call(mTmpSetColor, themeLabels[i], {&c});
+  564|                 inSetColor = false;
+  565|                 tracked.erase(themeLabels[i]);
+  566|             }
+  567|         }
