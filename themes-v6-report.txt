@@ -1,0 +1,2 @@
+applied: forward decl NameLooksLikeBackground, surface guard in IsImageContent, skip logging
+missed: 
