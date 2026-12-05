@@ -470,8 +470,7 @@ namespace Themes {
         }
         // THEMES_V6_SURFACE_GUARD: large background/fill surfaces are chrome,
         // not photos. Without this they were skipped and stayed beige/orange.
-        if (NameLooksLikeBackground(name) || NameLooksLikeBackground(pn) || StrHas(name, L"fill") ||
-            StrHas(pn, L"fill") || StrHas(name, L"card") || StrHas(name, L"tile")) {
+        if (NameLooksLikeBackground(name) || StrHas(name, L"fill")) {
             return false;
         }
         float w, h;

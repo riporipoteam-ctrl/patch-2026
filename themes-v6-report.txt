@@ -1,2 +1,2 @@
-applied: forward decl NameLooksLikeBackground, surface guard in IsImageContent, skip logging
+applied: forward decl NameLooksLikeBackground, surface guard in IsImageContent, skip logging, guard narrowed to own name
 missed: 
