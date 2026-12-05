@@ -227,11 +227,17 @@ namespace Themes {
         bool surface = s < 0.3f && v > 0.72f, ink = v < 0.38f;
         if (current == 2) {  // Dark: panels/buttons (9-slice sprites included) go dark slate
             if (surface) return FromHsv(0.62f, 0.14f, role == RPanel ? 0.12f + (1 - v) * 0.9f : 0.10f + (1 - v) * 0.9f, c.a);
-            if (ink) return FromHsv(h, s * 0.3f, 0.92f - v * 0.3f, c.a);
+            if (ink) return role == RIcon ? FromHsv(h, s * 0.3f, 0.92f - v * 0.3f, c.a) : c;  // dark icons go light; dark bars stay dark
             return FromHsv(h, s * 0.5f, 0.62f - (v - 0.38f) * 0.6f, c.a);
         }
         if (current == 1) return surface ? FromHsv(h, s * 0.15f, (std::min)(1.f, v + 0.05f), c.a) : c;  // Light
-        if (surface && hue >= 0) return FromHsv(hue, (std::min)(0.18f, s * 0.6f + 0.08f), v, c.a);  // tinted
+        if (hue >= 0) {
+            // Colour themes cover everything: surfaces become a clear light tint of the theme
+            // colour (dark ink stays readable on them); greys/mid tones shift hue too.
+            if (surface) return FromHsv(hue, role == RPanel ? 0.30f : 0.22f, (std::min)(v, role == RPanel ? 0.90f : 0.95f), c.a);
+            if (!ink && s < 0.35f) return FromHsv(hue, (std::max)(s, 0.40f), v, c.a);
+            if (ink && role != RIcon) return FromHsv(hue, 0.55f, (std::max)(v, 0.16f), c.a);  // dark bars: deep theme colour
+        }
         return c;
     }
     static bool Same(const Color& a, const Color& b) {
@@ -265,12 +271,37 @@ namespace Themes {
     }
 
     // ---- recolour ---------------------------------------------------------------
+    // RawImage is photos/room images/avatars, except full-screen backgrounds (the Watch's
+    // tiled logo pattern), which are recognised by their GameObject name and themed as panels.
+    static std::map<void*, int> rawKind;  // RawImage -> 0 photo, 1 background
+    static int rawLogged = 0;
+    static bool NameLooksLikeBackground(void* name) {
+        static const wchar_t* keys[] = {L"Background", L"background", L"BG", L"Bg", L"Tiling", L"Pattern", L"Backdrop", L"Panel"};
+        for (auto k : keys) if (StrHas(name, k)) return true;
+        return false;
+    }
     static bool Skip(void* graphic) {
         void* k = objectClass(graphic);
-        return k == cRawImage;  // photos, room images, avatars
+        if (k != cRawImage) return false;
+        auto it = rawKind.find(graphic);
+        if (it != rawKind.end()) return it->second == 0;
+        if (rawKind.size() > 4000) rawKind.clear();
+        void* go = GameObjectOf(graphic);
+        void* name = go ? Call(mGetName, go, {}) : nullptr;
+        int kind = NameLooksLikeBackground(name) ? 1 : 0;
+        rawKind[graphic] = kind;
+        if (rawLogged < 40 && name) {
+            ++rawLogged;
+            char buf[128]{}; int32_t len = (std::min)(At<int32_t>(name, 0x10), 120);
+            const wchar_t* w = reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14);
+            for (int32_t i = 0; i < len; ++i) buf[i] = w[i] < 128 ? char(w[i]) : '?';
+            Log("[Theme] RawImage '%s' -> %s", buf, kind ? "background" : "photo (kept)");
+        }
+        return kind == 0;
     }
     // Image with a sprite: Sliced/Tiled (9-slice) = panel or button background; Simple/Filled = icon.
     static int RoleOf(void* graphic) {
+        if (objectClass(graphic) == cRawImage) return RPanel;
         if (objectClass(graphic) != cImage || fSprite < 0 || At<void*>(graphic, fSprite) == nullptr) return RPlain;
         int32_t type = fImageType >= 0 ? At<int32_t>(graphic, fImageType) : 0;
         return (type == 1 || type == 2) ? RPanel : RIcon;
@@ -313,7 +344,7 @@ namespace Themes {
         } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
     }
     static void RecolorAll() {
-        bool inactive = false;
+        bool inactive = true;  // the whole loaded UI, including closed Watch pages
         void* arr = Call(mFindObjects, nullptr, {tGraphic, &inactive});
         size_t n = ArrayLen(arr), faults = 0;
         for (size_t i = 0; i < n; ++i) {
