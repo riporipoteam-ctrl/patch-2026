@@ -271,15 +271,23 @@ namespace Themes {
         CreateDirectoryW(dir.c_str(), nullptr);
         return dir + L"\\theme.txt";
     }
+    // Reads the saved theme. Logs where it looked and what it found, so a theme that
+    // does not apply can be traced from the log (duo runs showed 'Default' with a seeded file).
     static void Load() {
-        FILE* f = _wfsopen(ThemeFile().c_str(), L"r", _SH_DENYNO);
-        if (!f) return;
+        std::wstring path = ThemeFile();
+        FILE* f = _wfsopen(path.c_str(), L"r", _SH_DENYNO);
+        if (!f) {
+            Log("[Theme] no theme file at %ls (errno=%d); theme stays Default", path.c_str(), errno);
+            return;
+        }
         char buf[64]{};
         size_t n = fread(buf, 1, sizeof(buf) - 1, f);
         fclose(f);
         while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) buf[--n] = 0;
+        bool matched = false;
         for (int i = 0; i < NameCount; ++i)
-            if (!_stricmp(buf, Names[i])) current = i;
+            if (!_stricmp(buf, Names[i])) { current = i; matched = true; }
+        Log("[Theme] read '%s' from %ls -> %s", buf, path.c_str(), matched ? "applied" : "unknown name, theme stays Default");
     }
     static void Save() {
         FILE* f = _wfsopen(ThemeFile().c_str(), L"w", _SH_DENYNO);

@@ -12,6 +12,7 @@
 #include <winhttp.h>
 #pragma comment(lib, "winhttp.lib")
 #include <share.h>
+#include <cerrno>
 #include "../../Utils/DesktopCapture.h"
 #include "../../Utils/ScreenShareWire.h"
 #include "../../Utils/Logging.h"
