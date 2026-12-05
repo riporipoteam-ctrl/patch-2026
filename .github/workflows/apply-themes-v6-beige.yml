@@ -14,13 +14,18 @@ jobs:
         with:
           ref: fix/themes-v6-beige
           fetch-depth: 0
-      # Root cause of the beige Home/Watch panels, from the duo log:
-      # the object is an Image named 'BackgroundFill' under 'ImageTemplate'.
-      # IsImageContent() treats ANY large (>=96px) near-square Simple image as a
-      # photo and Skip() then protects it from the theme pass, so the beige
-      # surface is never recoloured. Background/fill surfaces must not be
-      # classified as photo content.
-      - name: Patch Themes.inc
+      # v6 base (commit 98d6229) already added: the NameLooksLikeBackground
+      # forward declaration, the THEMES_V6_SURFACE_GUARD in IsImageContent()
+      # and the "[Theme] skipped big image" log.
+      #
+      # v6.1 narrows that guard. The first version also un-protected an image
+      # when its PARENT was named like a background/panel, or when its own
+      # name contained card/tile. Parents called "Background"/"Panel" are very
+      # common in this UI, so a room thumbnail sitting inside one would have
+      # lost its photo protection and could be tinted or even have its sprite
+      # swapped for a blank panel. Only the object's OWN name decides now,
+      # which still covers the known target ('BackgroundFill').
+      - name: Narrow the surface guard
         shell: python
         run: |
           import re
@@ -28,82 +33,22 @@ jobs:
 
           src = Path('2026Patch/src/RR/Patching/Themes.inc')
           s = src.read_text(encoding='utf-8')
-          applied, missed = [], []
-
-          # 1) forward-declare the background name test (defined later in the file)
-          if 'static bool NameLooksLikeBackground(void* name);' not in s:
-              m = re.search(r'\n([ \t]*)static bool IsImageContent\(void\* graphic\) \{', s)
-              if m:
-                  decl = f'\n{m.group(1)}static bool NameLooksLikeBackground(void* name);\n'
-                  s = s[:m.start()] + decl + s[m.start():]
-                  applied.append('forward decl NameLooksLikeBackground')
-              else:
-                  missed.append('IsImageContent anchor')
-
-          # 2) never classify a background/fill/panel surface as photo content
           if 'THEMES_V6_SURFACE_GUARD' not in s:
-              pat = re.compile(
-                  r'(if \(NameLooksLikeContent\(name\) \|\| NameLooksLikeContent\(pn\)\) \{\s*\n\s*return true;\s*\n\s*\})')
-              m = pat.search(s)
-              if m:
-                  guard = (m.group(1) +
-                           '\n        // THEMES_V6_SURFACE_GUARD: large background/fill surfaces are chrome,\n'
-                           '        // not photos. Without this they were skipped and stayed beige/orange.\n'
-                           '        if (NameLooksLikeBackground(name) || NameLooksLikeBackground(pn) ||\n'
-                           '            StrHas(name, L"fill") || StrHas(pn, L"fill") ||\n'
-                           '            StrHas(name, L"card") || StrHas(name, L"tile")) {\n'
-                           '            return false;\n'
-                           '        }')
-                  s = s[:m.start(1)] + guard + s[m.end(1):]
-                  applied.append('surface guard in IsImageContent')
-              else:
-                  missed.append('NameLooksLikeContent return block')
-
-          # 3) log the large images that are still skipped, so any remaining
-          #    beige/orange surface can be named from one run instead of guessed.
-          if 'THEMES_V6_SKIP_LOG' not in s:
-              m = re.search(r'\n([ \t]*)static bool Skip\(void\* graphic\) \{\n', s)
-              if m:
-                  i = m.group(1)
-                  body = (f'\n{i}static int skipLogged = 0; // THEMES_V6_SKIP_LOG\n'
-                          f'{i}static void LogSkippedBig(void* graphic) {{\n'
-                          f'{i}    if (skipLogged >= 40 || current == 0) {{\n'
-                          f'{i}        return;\n'
-                          f'{i}    }}\n'
-                          f'{i}    float w = 0, h = 0;\n'
-                          f'{i}    SizeOf(graphic, w, h);\n'
-                          f'{i}    if (fabsf(w) < 300.f && fabsf(h) < 300.f) {{\n'
-                          f'{i}        return;\n'
-                          f'{i}    }}\n'
-                          f'{i}    void* go = GameObjectOf(graphic);\n'
-                          f'{i}    void* nm = go ? Call(mGetName, go, {{}}) : nullptr;\n'
-                          f'{i}    char buf[96]{{}};\n'
-                          f'{i}    NameAscii(nm, buf, 96);\n'
-                          f'{i}    ++skipLogged;\n'
-                          f'{i}    Log("[Theme] skipped big image \'%s\' %.0fx%.0f", buf, fabsf(w), fabsf(h));\n'
-                          f'{i}}}\n')
-                  s = s[:m.start()] + body + s[m.start():]
-                  # call it where Skip() protects an Image as content
-                  s2 = s.replace('if (k == cImage && IsImageContent(graphic)) {\n            return true;\n        }',
-                                 'if (k == cImage && IsImageContent(graphic)) {\n'
-                                 '            LogSkippedBig(graphic);\n'
-                                 '            return true;\n        }', 1)
-                  if s2 != s:
-                      s = s2
-                      applied.append('skip logging')
-                  else:
-                      missed.append('Skip() content branch')
-              else:
-                  missed.append('Skip() anchor')
-
+              raise SystemExit('v6 base guard missing; apply 98d6229 first')
+          pat = re.compile(r'if \(NameLooksLikeBackground\(name\) \|\| NameLooksLikeBackground\(pn\)[^{]*\{')
+          new = 'if (NameLooksLikeBackground(name) || StrHas(name, L"fill")) {'
+          if pat.search(s):
+              s = pat.sub(new, s, count=1)
+              result = 'narrowed to own name'
+          elif new in s:
+              result = 'already narrow'
+          else:
+              raise SystemExit('guard condition not found')
           src.write_text(s, encoding='utf-8')
           Path('themes-v6-report.txt').write_text(
-              'applied: ' + ', '.join(applied) + '\nmissed: ' + ', '.join(missed) + '\n',
-              encoding='utf-8')
-          print('applied:', applied)
-          print('missed:', missed)
-          if missed:
-              raise SystemExit('anchors missed: ' + ', '.join(missed))
+              'applied: forward decl NameLooksLikeBackground, surface guard in IsImageContent, '
+              'skip logging, guard ' + result + '\nmissed: \n', encoding='utf-8')
+          print(result)
       - name: Format, commit, and trigger the native build
         shell: bash
         run: |
@@ -116,6 +61,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "nothing to commit"; exit 0
           fi
-          git commit -m "Themes v6: background/fill surfaces are chrome, not photos; log remaining skipped big images"
+          git commit -m "Themes v6.1: surface guard uses the object's own name only (keeps thumbnails protected)"
           git push origin HEAD:fix/themes-v6-beige
           git push -f origin HEAD:style/themes-v6-build
