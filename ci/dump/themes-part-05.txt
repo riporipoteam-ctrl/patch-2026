@@ -1,0 +1,24 @@
+  881|             Load();
+  882|             {
+  883|                 void* probe[4] = {Method(cGraphic, "OnEnable", 0), Method(cTmpUgui, "OnEnable", 0),
+  884|                                   Method(cButton, "Press", 0), Method(cCanvasRegistry, "PerformUpdate", 0)};
+  885|                 FindCodeSlot(probe, 4);
+  886|             }
+  887|             bool hooks = HookMethod(Method(cGraphic, "OnEnable", 0), reinterpret_cast<void*>(GraphicOnEnable),
+  888|                                     reinterpret_cast<void**>(&graphicOnEnableOriginal), "Graphic.OnEnable") &&
+  889|                          HookMethod(Method(cTmpUgui, "OnEnable", 0), reinterpret_cast<void*>(TmpOnEnable),
+  890|                                     reinterpret_cast<void**>(&tmpOnEnableOriginal), "TextMeshProUGUI.OnEnable") &&
+  891|                          HookMethod(mSetColor, reinterpret_cast<void*>(SetColor),
+  892|                                     reinterpret_cast<void**>(&setColorOriginal), "Graphic.set_color") &&
+  893|                          HookMethod(Method(cButton, "Press", 0), reinterpret_cast<void*>(ButtonPress),
+  894|                                     reinterpret_cast<void**>(&buttonPressOriginal), "Button.Press") &&
+  895|                          HookMethod(Method(cCanvasRegistry, "PerformUpdate", 0), reinterpret_cast<void*>(PerformUpdate),
+  896|                                     reinterpret_cast<void**>(&performUpdateOriginal), "CanvasUpdateRegistry.PerformUpdate");
+  897|             active = hooks;
+  898|             Log("[Theme] %s; theme '%s'", hooks ? "ready" : "hooks failed", Names[current]);
+  899|             if (active && current != 0) pendingPick = 100 + current;  // one recolour pass for already-live UI
+  900|         } __except (EXCEPTION_EXECUTE_HANDLER) {
+  901|             Log("[Theme] startup fault; themes disabled");
+  902|         }
+  903|     }
+  904| }

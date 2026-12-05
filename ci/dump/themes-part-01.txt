@@ -1,0 +1,220 @@
+    1| // Flux Rec themes for the 2026 client (included inside namespace RR::Patches,
+    2| // after Gate/Api/classMethods/methodName/objectClass/stringNew are defined).
+    3| //
+    4| // Native port of the plugin-era FluxThemes/FluxUi design:
+    5| //  - Settings > Visuals gets a "Themes" card right under Graphics Quality, cloned
+    6| //    from the game's own Graphics Quality card (same look, same radio buttons).
+    7| //  - Recolouring is EVENT-DRIVEN, never a per-frame scan: Graphic.OnEnable and
+    8| //    TextMeshProUGUI.OnEnable remap the serialized colour as each graphic appears,
+    9| //    Graphic.set_color remaps the game's own accent writes, and one
+   10| //    FindObjectsOfType pass runs only when the player picks a theme.
+   11| //  - Everything is resolved BY NAME through the il2cpp API in UnityPlayer's table
+   12| //    (slot map read from the live, decrypted UnityPlayer of 20260323.14), so no
+   13| //    hand-found UI RVAs are needed.
+   14| //  - The pick is stored in %LOCALAPPDATA%\FluxRec\theme.txt.
+   15| 
+   16| namespace Themes {
+   17|     // ---- il2cpp API (UnityPlayer ApiTable slots, verified on 20260323.14) ----
+   18|     static void* (*domainGet)() = nullptr;                                         // 19
+   19|     static void* (*assemblyOpen)(void*, const char*) = nullptr;                    // 142
+   20|     static void* (*assemblyImage)(void*) = nullptr;                                // 15
+   21|     static void* (*classFromName)(void*, const char*, const char*) = nullptr;      // 104
+   22|     static void* (*fieldFromName)(void*, const char*) = nullptr;                   // 86
+   23|     static void* (*runtimeInvoke)(void*, void*, void**, void**) = nullptr;         // 125
+   24|     static void* (*classType)(void*) = nullptr;                                    // 89
+   25|     static void* (*typeObject)(void*) = nullptr;                                   // 116
+   26|     static bool (*methodIsGeneric)(void*) = nullptr;
+   27|     static uint32_t (*methodParamCount)(void*) = nullptr;
+   28| 
+   29|     static bool apiReady = false;
+   30|     static volatile LONG started = 0;
+   31|     static bool active = false;
+   32| 
+   33|     struct Color { float r, g, b, a; };
+   34| 
+   35|     // classes
+   36|     static void *cObject, *cComponent, *cGameObject, *cTransform, *cGraphic, *cImage, *cRawImage, *cTmpText,
+   37|         *cTmpUgui, *cButton, *cSelectable, *cCanvasRegistry, *cRectTransform;
+   38|     // fields (offsets)
+   39|     static int32_t fCachedPtr = -1, fColor = -1, fSprite = -1, fImageType = -1, fFontColor = -1, fFontColor32 = -1, fText = -1;
+   40|     // methods (MethodInfo*)
+   41|     static void *mGetGameObject, *mGetTransform, *mGetParent, *mSetParent, *mGetSibling, *mSetSibling,
+   42|         *mChildCount, *mGetChild, *mGoTransform, *mSetActive, *mSetName, *mGetName, *mClone, *mDestroy,
+   43|         *mDestroyImmediate, *mGetComponents, *mAddComponent, *mTmpSetText, *mTmpSetColor, *mSetColor,
+   44|         *mSetTransition, *mFindObjects, *mGetRect, *mRawGetTexture;
+   45|     static void *tGraphic, *tComponent, *tTmpText, *tButton;
+   46| 
+   47|     // hooks
+   48|     static void (*graphicOnEnableOriginal)(void*, void*) = nullptr;
+   49|     static void (*tmpOnEnableOriginal)(void*, void*) = nullptr;
+   50|     static void (*setColorOriginal)(void*, Color, void*) = nullptr;
+   51|     static void (*buttonPressOriginal)(void*, void*) = nullptr;
+   52|     static void (*performUpdateOriginal)(void*, void*) = nullptr;
+   53| 
+   54|     static const char* const Names[] = {"Default", "Light", "Dark", "Flux Rec", "Animated", "Purple", "Green", "Pink"};
+   55|     static constexpr int NameCount = 8;
+   56|     static int current = 0;
+   57|     static void* pendingLabel = nullptr;   // a "Graphics Quality" label that just enabled
+   58|     static void* card = nullptr;           // our cloned card GameObject
+   59|     static std::vector<void*> options;     // option GameObjects
+   60|     static void* mFindAll = nullptr;
+   61|     static int pendingPick = -1;
+   62|     static std::map<void*, std::pair<Color, Color>> tracked;  // graphic -> (original, applied)
+   63|     static bool inSetColor = false;
+   64| 
+   65|     // ---- helpers ----------------------------------------------------------
+   66|     template <class T> static T& At(void* obj, int32_t off) {
+   67|         return *reinterpret_cast<T*>(reinterpret_cast<uintptr_t>(obj) + off);
+   68|     }
+   69|     // Il2CppClass/FieldInfo are not laid out like stock IL2CPP in this client (MethodInfo's
+   70|     // code pointer is slot 11), so names and offsets go through the API table.
+   71|     static const char* ClassName(void* klass) {
+   72|         using Fn = const char* (*)(void*);
+   73|         static Fn f = reinterpret_cast<Fn>(Api(112));
+   74|         const char* r = (klass && f) ? f(klass) : nullptr;
+   75|         return r ? r : "";
+   76|     }
+   77|     static const char* ClassNs(void* klass) {
+   78|         using Fn = const char* (*)(void*);
+   79|         static Fn f = reinterpret_cast<Fn>(Api(113));
+   80|         const char* r = (klass && f) ? f(klass) : nullptr;
+   81|         return r ? r : "";
+   82|     }
+   83|     static bool Alive(void* obj) { return obj && fCachedPtr >= 0 && At<void*>(obj, fCachedPtr) != nullptr; }
+   84| 
+   85|     static void* Image(const char* assembly) {
+   86|         void* a = assemblyOpen(domainGet(), assembly);
+   87|         return a ? assemblyImage(a) : nullptr;
+   88|     }
+   89|     static int32_t FieldOffset(void* klass, const char* name) {
+   90|         void* f = klass ? fieldFromName(klass, name) : nullptr;
+   91|         using Fn = size_t (*)(void*);
+   92|         static Fn off = reinterpret_cast<Fn>(Api(63));
+   93|         return f ? (off ? int32_t(off(f)) : *reinterpret_cast<int32_t*>((uintptr_t)f + 0x18)) : -1;
+   94|     }
+   95|     // Non-generic method by name and parameter count (overload-safe for the calls used here).
+   96|     static void* Method(void* klass, const char* name, uint32_t argc) {
+   97|         if (!klass) return nullptr;
+   98|         void* it = nullptr;
+   99|         while (void* m = classMethods(klass, &it)) {
+  100|             if (!strcmp(methodName(m), name) && methodParamCount(m) == argc && !methodIsGeneric(m)) return m;
+  101|         }
+  102|         return nullptr;
+  103|     }
+  104|     static void* Call(void* method, void* obj, std::initializer_list<void*> args, bool* ok = nullptr) {
+  105|         void* params[8]{};
+  106|         size_t n = 0;
+  107|         for (void* a : args) params[n++] = a;
+  108|         void* exc = nullptr;
+  109|         void* result = method ? runtimeInvoke(method, obj, params, &exc) : nullptr;
+  110|         if (ok) *ok = method && !exc;
+  111|         if (exc) LogVerbose("[Theme] managed exception in %s", methodName(method));
+  112|         return result;
+  113|     }
+  114|     template <class T> static T Unbox(void* boxed, T fallback) {
+  115|         return boxed ? *reinterpret_cast<T*>((uintptr_t)boxed + 0x10) : fallback;
+  116|     }
+  117|     static void* Str(const char* s) { return stringNew(s); }
+  118|     static bool StrEq(void* s, const wchar_t* w) {
+  119|         if (!s) return false;
+  120|         int32_t len = At<int32_t>(s, 0x10);
+  121|         const wchar_t* chars = reinterpret_cast<const wchar_t*>((uintptr_t)s + 0x14);
+  122|         size_t wl = wcslen(w);
+  123|         if ((size_t)len < wl) return false;
+  124|         // trim trailing whitespace only
+  125|         int32_t end = len;
+  126|         while (end > 0 && (chars[end - 1] == L' ' || chars[end - 1] == L'\n' || chars[end - 1] == L'\r')) --end;
+  127|         return (size_t)end == wl && _wcsnicmp(chars, w, wl) == 0;
+  128|     }
+  129|     static bool StrStarts(void* s, const wchar_t* w) {
+  130|         if (!s) return false;
+  131|         int32_t len = At<int32_t>(s, 0x10);
+  132|         size_t wl = wcslen(w);
+  133|         return (size_t)len >= wl && wcsncmp(reinterpret_cast<const wchar_t*>((uintptr_t)s + 0x14), w, wl) == 0;
+  134|     }
+  135|     // Case-insensitive substring test on an Il2CppString.
+  136|     static bool StrHas(void* s, const wchar_t* w) {
+  137|         if (!s) return false;
+  138|         int32_t len = At<int32_t>(s, 0x10);
+  139|         const wchar_t* chars = reinterpret_cast<const wchar_t*>((uintptr_t)s + 0x14);
+  140|         int32_t wl = int32_t(wcslen(w));
+  141|         for (int32_t i = 0; i + wl <= len && len < 4096; ++i)
+  142|             if (_wcsnicmp(chars + i, w, wl) == 0) return true;
+  143|         return false;
+  144|     }
+  145|     static bool StrSame(void* a, void* b) {
+  146|         if (!a || !b) return false;
+  147|         int32_t la = At<int32_t>(a, 0x10), lb = At<int32_t>(b, 0x10);
+  148|         return la == lb && la < 4096 &&
+  149|                wmemcmp(reinterpret_cast<const wchar_t*>((uintptr_t)a + 0x14),
+  150|                        reinterpret_cast<const wchar_t*>((uintptr_t)b + 0x14), size_t(la)) == 0;
+  151|     }
+  152|     static void* Transform(void* component) { return Call(mGetTransform, component, {}); }
+  153|     static void* GameObjectOf(void* component) { return Call(mGetGameObject, component, {}); }
+  154|     // On-screen size of a UI graphic (RectTransform.rect width/height); 0 when unknown.
+  155|     static void SizeOf(void* graphic, float& w, float& h) {
+  156|         w = h = 0;
+  157|         if (!mGetRect) return;
+  158|         void* t = Call(mGetTransform, graphic, {});
+  159|         if (!t || objectClass(t) != cRectTransform) return;
+  160|         void* boxed = Call(mGetRect, t, {});
+  161|         if (!boxed) return;
+  162|         w = At<float>(boxed, 0x18); h = At<float>(boxed, 0x1C);
+  163|     }
+  164|     static void NameAscii(void* name, char* buf, int cap) {
+  165|         buf[0] = 0;
+  166|         if (!name) return;
+  167|         int32_t len = (std::min)(At<int32_t>(name, 0x10), cap - 1);
+  168|         const wchar_t* w = reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14);
+  169|         for (int32_t i = 0; i < len; ++i) buf[i] = w[i] < 128 ? char(w[i]) : '?';
+  170|         buf[len < 0 ? 0 : len] = 0;
+  171|     }
+  172|     static void* TransformParent(void* t) { return Call(mGetParent, t, {}); }
+  173|     // Components of a type under a GameObject (recursive, inactive included) as an Il2CppArray.
+  174|     static void* ComponentsIn(void* go, void* type, bool recursive = true) {
+  175|         bool asArray = true, inactive = true, reverse = false;
+  176|         return Call(mGetComponents, go, {type, &asArray, &recursive, &inactive, &reverse, nullptr});
+  177|     }
+  178|     static size_t ArrayLen(void* arr) { return arr ? At<size_t>(arr, 0x18) : 0; }
+  179|     static void* ArrayAt(void* arr, size_t i) { return At<void*>(arr, 0x20 + int32_t(i * 8)); }
+  180| 
+  181|     static void* TmpText(void* tmp) { return fText >= 0 ? At<void*>(tmp, fText) : nullptr; }
+  182|     static void* LabelUnder(void* go, const wchar_t* text) {
+  183|         void* arr = ComponentsIn(go, tTmpText);
+  184|         for (size_t i = 0; i < ArrayLen(arr); ++i)
+  185|             if (StrEq(TmpText(ArrayAt(arr, i)), text)) return ArrayAt(arr, i);
+  186|         return nullptr;
+  187|     }
+  188|     static bool IsChildOf(void* t, void* ancestor) {
+  189|         for (int i = 0; t && i < 64; ++i, t = TransformParent(t))
+  190|             if (t == ancestor) return true;
+  191|         return false;
+  192|     }
+  193| 
+  194|     // ---- colour mapping (same roles as the plugin's FluxThemes.Map) ---------
+  195|     static void ToHsv(const Color& c, float& h, float& s, float& v) {
+  196|         float mx = (std::max)({c.r, c.g, c.b}), mn = (std::min)({c.r, c.g, c.b}), d = mx - mn;
+  197|         v = mx; s = mx > 0 ? d / mx : 0; h = 0;
+  198|         if (d > 0) {
+  199|             if (mx == c.r) h = fmodf((c.g - c.b) / d, 6.f);
+  200|             else if (mx == c.g) h = (c.b - c.r) / d + 2.f;
+  201|             else h = (c.r - c.g) / d + 4.f;
+  202|             h /= 6.f; if (h < 0) h += 1.f;
+  203|         }
+  204|     }
+  205|     static Color FromHsv(float h, float s, float v, float a) {
+  206|         h = fmodf(h, 1.f); if (h < 0) h += 1.f;
+  207|         s = (std::max)(0.f, (std::min)(1.f, s)); v = (std::max)(0.f, (std::min)(1.f, v));
+  208|         float c = v * s, x = c * (1 - fabsf(fmodf(h * 6.f, 2.f) - 1)), m = v - c, r = 0, g = 0, b = 0;
+  209|         int i = int(h * 6.f) % 6;
+  210|         if (i == 0) { r = c; g = x; } else if (i == 1) { r = x; g = c; } else if (i == 2) { g = c; b = x; }
+  211|         else if (i == 3) { g = x; b = c; } else if (i == 4) { r = x; b = c; } else { r = c; b = x; }
+  212|         return {r + m, g + m, b + m, a};
+  213|     }
+  214|     static float AccentHue() {
+  215|         switch (current) {
+  216|             case 3: return 0.565f;                                     // Flux Rec logo blue
+  217|             case 4: return fmodf(float(GetTickCount64() % 1000000) * 0.00006f, 1.f);  // Animated: hue drifts over time
+  218|             case 5: return 0.76f;
+  219|             case 6: return 0.38f;
+  220|             case 7: return 0.9f;

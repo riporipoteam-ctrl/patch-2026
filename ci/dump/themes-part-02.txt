@@ -1,0 +1,220 @@
+  221|             default: return -1.f;
+  222|         }
+  223|     }
+  224|     static bool IsAccent(const Color& c) {
+  225|         float h, s, v; ToHsv(c, h, s, v);
+  226|         return s >= 0.35f && v >= 0.35f && (h <= 0.14f || h >= 0.95f);
+  227|     }
+  228|     // Graphic roles: how a colour is themed.
+  229|     enum Role { RPlain = 0, RIcon = 1, RPanel = 2, RText = 3 };
+  230|     // accentOnly: used for the game's own runtime colour writes, which must stay idempotent.
+  231|     static Color Map(const Color& c, int role, bool accentOnly) {
+  232|         float h, s, v; ToHsv(c, h, s, v);
+  233|         if (role == RIcon && s < 0.03f && v > 0.97f) return c;  // white-tinted full-colour icons
+  234|         float hue = AccentHue();
+  235|         if (s >= 0.35f && v >= 0.35f && (h <= 0.14f || h >= 0.95f)) {
+  236|             return hue < 0 ? c : FromHsv(hue, s * 0.95f, v, c.a);
+  237|         }
+  238|         if (accentOnly) return c;
+  239|         if (role == RText) {
+  240|             // Text is never treated as a surface (that made white labels vanish in Dark).
+  241|             // Dark: dark/mid ink becomes near-white; light text stays as it is.
+  242|             if (current == 2 && v < 0.6f) return FromHsv(h, s * 0.3f, 0.92f, c.a);
+  243|             return c;
+  244|         }
+  245|         bool surface = s < 0.3f && v > 0.72f, ink = v < 0.38f;
+  246|         if (current == 2) {  // Dark: panels/buttons (9-slice sprites included) go dark slate
+  247|             if (surface) return FromHsv(0.62f, 0.14f, role == RPanel ? 0.12f + (1 - v) * 0.9f : 0.10f + (1 - v) * 0.9f, c.a);
+  248|             if (ink) return role == RIcon ? FromHsv(h, s * 0.3f, 0.92f - v * 0.3f, c.a) : c;  // dark icons go light; dark bars stay dark
+  249|             return FromHsv(h, s * 0.5f, 0.62f - (v - 0.38f) * 0.6f, c.a);
+  250|         }
+  251|         if (current == 1) return surface ? FromHsv(h, s * 0.15f, (std::min)(1.f, v + 0.05f), c.a) : c;  // Light
+  252|         if (hue >= 0) {
+  253|             // Colour themes cover everything: surfaces become a clear light tint of the theme
+  254|             // colour (dark ink stays readable on them); greys/mid tones shift hue too.
+  255|             if (surface) return FromHsv(hue, role == RPanel ? 0.30f : 0.22f, (std::min)(v, role == RPanel ? 0.90f : 0.95f), c.a);
+  256|             if (!ink && s < 0.35f) return FromHsv(hue, (std::max)(s, 0.40f), v, c.a);
+  257|             if (ink && role != RIcon) return FromHsv(hue, 0.55f, (std::max)(v, 0.16f), c.a);  // dark bars: deep theme colour
+  258|         }
+  259|         return c;
+  260|     }
+  261|     static bool Same(const Color& a, const Color& b) {
+  262|         return fabsf(a.r - b.r) < 0.004f && fabsf(a.g - b.g) < 0.004f && fabsf(a.b - b.b) < 0.004f &&
+  263|                fabsf(a.a - b.a) < 0.004f;
+  264|     }
+  265| 
+  266|     // ---- persistence ---------------------------------------------------------
+  267|     static std::wstring ThemeFile() {
+  268|         wchar_t base[MAX_PATH]{};
+  269|         DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+  270|         std::wstring dir = (n && n < MAX_PATH) ? std::wstring(base) + L"\\FluxRec" : L".";
+  271|         CreateDirectoryW(dir.c_str(), nullptr);
+  272|         return dir + L"\\theme.txt";
+  273|     }
+  274|     static void Load() {
+  275|         FILE* f = _wfsopen(ThemeFile().c_str(), L"r", _SH_DENYNO);
+  276|         if (!f) return;
+  277|         char buf[64]{};
+  278|         size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+  279|         fclose(f);
+  280|         while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) buf[--n] = 0;
+  281|         for (int i = 0; i < NameCount; ++i)
+  282|             if (!_stricmp(buf, Names[i])) current = i;
+  283|     }
+  284|     static void Save() {
+  285|         FILE* f = _wfsopen(ThemeFile().c_str(), L"w", _SH_DENYNO);
+  286|         if (!f) return;
+  287|         fputs(Names[current], f);
+  288|         fclose(f);
+  289|     }
+  290| 
+  291|     // ---- recolour ---------------------------------------------------------------
+  292|     // RawImage is photos/room images/avatars, except full-screen backgrounds (the Watch's
+  293|     // tiled logo pattern), which are recognised by their GameObject name and themed as panels.
+  294|     static std::map<void*, int> rawKind;  // RawImage -> 0 photo, 1 background
+  295|     static int rawLogged = 0;
+  296|     static bool NameLooksLikeBackground(void* name) {
+  297|         static const wchar_t* keys[] = {L"Background", L"background", L"BG", L"Bg", L"Tiling", L"Pattern", L"Backdrop", L"Panel"};
+  298|         for (auto k : keys) if (StrHas(name, k)) return true;
+  299|         return false;
+  300|     }
+  301|     static bool Skip(void* graphic) {
+  302|         void* k = objectClass(graphic);
+  303|         if (k != cRawImage) return false;
+  304|         auto it = rawKind.find(graphic);
+  305|         if (it != rawKind.end()) return it->second == 0;
+  306|         if (rawKind.size() > 4000) rawKind.clear();
+  307|         void* go = GameObjectOf(graphic);
+  308|         void* name = go ? Call(mGetName, go, {}) : nullptr;
+  309|         int kind = NameLooksLikeBackground(name) ? 1 : 0;
+  310|         if (!kind && mRawGetTexture) {
+  311|             // Generic names ("Raw Image"): decide by the texture (tiling/pattern/bg textures).
+  312|             void* tex = Call(mRawGetTexture, graphic, {});
+  313|             void* tn = tex ? Call(mGetName, tex, {}) : nullptr;
+  314|             if (NameLooksLikeBackground(tn) || StrHas(tn, L"tile") || StrHas(tn, L"logo_pattern")) kind = 1;
+  315|         }
+  316|         rawKind[graphic] = kind;
+  317|         if (rawLogged < 40 && name) {
+  318|             ++rawLogged;
+  319|             char buf[128]{}; int32_t len = (std::min)(At<int32_t>(name, 0x10), 120);
+  320|             const wchar_t* w = reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14);
+  321|             for (int32_t i = 0; i < len; ++i) buf[i] = w[i] < 128 ? char(w[i]) : '?';
+  322|             Log("[Theme] RawImage '%s' -> %s", buf, kind ? "background" : "photo (kept)");
+  323|         }
+  324|         return kind == 0;
+  325|     }
+  326|     // Image with a sprite: Sliced/Tiled (9-slice) = panel or button background; Simple/Filled = icon.
+  327|     static int RoleOf(void* graphic) {
+  328|         if (objectClass(graphic) == cRawImage) return RPanel;
+  329|         if (objectClass(graphic) != cImage || fSprite < 0 || At<void*>(graphic, fSprite) == nullptr) return RPlain;
+  330|         int32_t type = fImageType >= 0 ? At<int32_t>(graphic, fImageType) : 0;
+  331|         return (type == 1 || type == 2) ? RPanel : RIcon;
+  332|     }
+  333|     // Some large Watch/Home surfaces (bottom nav bar, Home panel) are orange/beige INSIDE
+  334|     // the sprite artwork. A tint multiplies, so it can only darken that art, never turn it
+  335|     // blue. For those big white-tinted Simple images we swap in one of the game's own
+  336|     // neutral 9-slice panel sprites (captured from the live UI), then the normal tint applies.
+  337|     static void* neutralPanelSprite = nullptr;
+  338|     static void* mImgSetSprite = nullptr;
+  339|     static void* mImgSetType = nullptr;
+  340|     static std::map<void*, bool> neutralizedSurfaces;
+  341|     static bool SurfaceName(void* name) {
+  342|         static const wchar_t* keys[] = {L"background", L"backdrop", L"navigation", L"navbar", L"nav bar",
+  343|             L"bottombar", L"bottom bar", L"footer", L"header", L"panel", L"surface", L"container", L"menu", L"bar"};
+  344|         for (auto k : keys) if (StrHas(name, k)) return true;
+  345|         return false;
+  346|     }
+  347|     static void FindNeutralPanelSprite(void* arr) {
+  348|         if (neutralPanelSprite || fSprite < 0 || fImageType < 0 || fColor < 0) return;
+  349|         if (!mImgSetSprite) mImgSetSprite = Method(cImage, "set_sprite", 1);
+  350|         if (!mImgSetType) mImgSetType = Method(cImage, "set_type", 1);
+  351|         for (size_t i = 0; i < ArrayLen(arr); ++i) {
+  352|             __try {
+  353|                 void* g = ArrayAt(arr, i);
+  354|                 if (!g || !Alive(g) || objectClass(g) != cImage) continue;
+  355|                 int32_t type = At<int32_t>(g, fImageType);
+  356|                 Color c = At<Color>(g, fColor);
+  357|                 float h, sat, v; ToHsv(c, h, sat, v);
+  358|                 if (type == 1 && sat < 0.08f && v > 0.82f && At<void*>(g, fSprite)) {
+  359|                     float w, hh; SizeOf(g, w, hh);
+  360|                     if (fabsf(w) < 120.f || fabsf(hh) < 40.f) continue;  // a real panel, not a tiny chip
+  361|                     neutralPanelSprite = At<void*>(g, fSprite);
+  362|                     Log("[Theme] captured neutral panel sprite (%.0fx%.0f)", w, hh);
+  363|                     return;
+  364|                 }
+  365|             } __except (EXCEPTION_EXECUTE_HANDLER) {}
+  366|         }
+  367|     }
+  368|     static void NeutralizeBakedSurface(void* g, const Color& tint) {
+  369|         if (current == 0 || current == 1 || !neutralPanelSprite || !mImgSetSprite) return;
+  370|         if (objectClass(g) != cImage || fSprite < 0 || fImageType < 0) return;
+  371|         if (neutralizedSurfaces.count(g)) return;
+  372|         void* spr = At<void*>(g, fSprite);
+  373|         if (!spr || spr == neutralPanelSprite) return;
+  374|         int32_t type = At<int32_t>(g, fImageType);
+  375|         if (type != 0) return;                        // only Simple images carry baked full art
+  376|         float h, sat, v; ToHsv(tint, h, sat, v);
+  377|         if (sat > 0.10f || v < 0.80f) return;          // only white-tinted artwork
+  378|         float w, hh; SizeOf(g, w, hh); w = fabsf(w); hh = fabsf(hh);
+  379|         bool barShape = w >= 850.f && hh >= 55.f && hh <= 340.f;
+  380|         bool panelShape = w >= 500.f && hh >= 300.f;
+  381|         if (!barShape && !panelShape) return;
+  382|         void* go = GameObjectOf(g);
+  383|         void* name = go ? Call(mGetName, go, {}) : nullptr;
+  384|         void* par = go ? TransformParent(Call(mGoTransform, go, {})) : nullptr;
+  385|         void* parentName = par ? Call(mGetName, par, {}) : nullptr;
+  386|         if (!SurfaceName(name) && !SurfaceName(parentName)) return;
+  387|         Call(mImgSetSprite, g, {neutralPanelSprite});
+  388|         if (mImgSetType) { int32_t sliced = 1; Call(mImgSetType, g, {&sliced}); }
+  389|         if (neutralizedSurfaces.size() > 2000) neutralizedSurfaces.clear();
+  390|         neutralizedSurfaces[g] = true;
+  391|         char nm[96]{}; NameAscii(name, nm, 96);
+  392|         Log("[Theme] neutralized baked surface '%s' %.0fx%.0f", nm, w, hh);
+  393|     }
+  394|     // Only TextMeshProUGUI is text; other TMPro graphics (TMP_SubMeshUI) are not TMP_Text
+  395|     // and must never get TMP_Text calls or m_fontColor reads (suspected pick crash).
+  396|     static bool IsTmpNs(void* k) { return !strcmp(ClassNs(k), "TMPro"); }
+  397|     static void Remember(void* g, const Color& orig, const Color& applied) {
+  398|         if (tracked.size() > 40000) tracked.clear();
+  399|         tracked[g] = {orig, applied};
+  400|     }
+  401|     static void ApplyTo(void* g, bool isTmp) {
+  402|         int32_t off = isTmp ? fFontColor : fColor;
+  403|         if (off < 0 || Skip(g)) return;
+  404|         Color now = At<Color>(g, off), orig = now;
+  405|         if (!isTmp) NeutralizeBakedSurface(g, orig);
+  406|         auto it = tracked.find(g);
+  407|         if (it != tracked.end() && Same(now, it->second.second)) orig = it->second.first;
+  408|         int role = isTmp ? RText : RoleOf(g);
+  409|         Color mapped = current == 0 ? orig : Map(orig, role, false);
+  410|         if (current != 0 && !isTmp && Same(mapped, orig)) {
+  411|             float h, sat, v; ToHsv(orig, h, sat, v);
+  412|             if (sat < 0.06f && v > 0.93f) {
+  413|                 float w, hh; SizeOf(g, w, hh);
+  414|                 if (w >= 700.f || (w >= 300.f && hh >= 300.f) || (w >= 500.f && hh >= 60.f)) {
+  415|                     float hue = AccentHue();
+  416|                     if (current == 2) mapped = FromHsv(0.62f, 0.18f, 0.26f, orig.a);        // Dark: slate
+  417|                     else if (current == 1) mapped = orig;                                    // Light: keep
+  418|                     else if (hue >= 0) mapped = FromHsv(hue, 0.42f, 1.0f, orig.a);           // colour themes
+  419|                 }
+  420|             }
+  421|         }
+  422|         if (current == 0 && it == tracked.end()) return;
+  423|         if (!Same(mapped, now)) {
+  424|             inSetColor = true;
+  425|             Call(isTmp ? mTmpSetColor : mSetColor, g, {&mapped});
+  426|             inSetColor = false;
+  427|         }
+  428|         if (current == 0) tracked.erase(g); else Remember(g, orig, mapped);
+  429|     }
+  430|     // One graphic, fault-isolated: a destroyed or odd object skips itself instead of
+  431|     // taking the whole pick (and the game) down.
+  432|     static bool SafeApply(void* g) {
+  433|         __try {
+  434|             if (!Alive(g)) return true;
+  435|             void* k = objectClass(g);
+  436|             if (IsTmpNs(k)) {
+  437|                 if (k != cTmpUgui) return true;  // TMP_SubMeshUI etc.
+  438|                 ApplyTo(g, true);
+  439|             } else {
+  440|                 ApplyTo(g, false);
