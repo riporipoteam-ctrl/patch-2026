@@ -8,6 +8,11 @@
 #include <map>
 #include <mutex>
 #include <intrin.h>
+#include <cmath>
+#include <winhttp.h>
+#pragma comment(lib, "winhttp.lib")
+#include <share.h>
+#include <cerrno>
 #include "../../Utils/DesktopCapture.h"
 #include "../../Utils/ScreenShareWire.h"
 #include "../../Utils/Logging.h"
@@ -117,6 +122,7 @@ namespace RR::Patches {
     static void* (*promiseError)(void*, void*, void*) = nullptr;
     static void* (*classMethods)(void*, void**) = nullptr;
     static const char* (*methodName)(void*) = nullptr;
+#include "Themes.inc"
     static std::mutex importLock;
     // The native promise delegates retain the model. This map contains only
     // the selected IDs/count snapshot; it owns no unrooted managed references.
@@ -838,6 +844,8 @@ namespace RR::Patches {
         return false;
     }
     static void* Send(void* request, void* method) {
+        // First RecNet request runs on the main thread after IL2CPP init: set up themes once.
+        Themes::Start();
         // Preserve the client's Uri type and constructor semantics. Replacing
         // the managed reference also requires IL2CPP's write barrier; a raw field
         // store alone can make the new object invisible to the collector.
@@ -864,6 +872,7 @@ namespace RR::Patches {
                     if (RR::Config::ParseUrl(url, parsed)) {
                         LogVerbose("[HTTP] host=%s", parsed.host.c_str());
                     }
+                    Themes::DevOnly::Capture(request, url);
                 }
             }
         } catch (...) {
@@ -1209,6 +1218,8 @@ namespace RR::Patches {
         // All function pointers, configuration and endpoint preparation are now
         // complete. Apply queued hooks together. A failed apply is reported; the
         // return value must not be interpreted as a transactional rollback guarantee.
+        // Themes resolve by name later (Themes::Start); only gate the il2cpp API now.
+        Themes::ResolveApi();
         auto result = MH_ApplyQueued();
         Log("[Build] hooks enabled status=%d", result);
         const bool hookReady = result == MH_OK;

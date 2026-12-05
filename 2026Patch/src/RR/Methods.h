@@ -10,6 +10,10 @@ namespace RR::Methods::Unity {
     // CallGateArena is the measured zero-filled executable region used by Gate.
     inline constexpr uintptr_t ApiTable = 0x1E9D890;
     inline constexpr uintptr_t CallGateArena = 0x1981840;
+    // ApiTable slot indices (shuffled order, mapped from the live decrypted UnityPlayer
+    // loader on 2026-12-04): see Patching/Themes.inc for the rest.
+    inline constexpr unsigned ApiMethodIsGeneric = 120;
+    inline constexpr unsigned ApiMethodParamCount = 108;
 }
 
 namespace RR::Methods::GameAssembly {

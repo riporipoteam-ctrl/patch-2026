@@ -1,0 +1,43 @@
+name: Fix themed baked surfaces
+on:
+  push:
+    branches: [feat/themes-native]
+    paths:
+      - .github/workflows/fix-themed-baked-surfaces.yml
+      - ci/theme_surface_snippet.inc
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/themes-native
+      - name: Patch Themes.inc
+        shell: python
+        run: |
+          from pathlib import Path
+          p = Path('2026Patch/src/RR/Patching/Themes.inc')
+          s = p.read_text(encoding='utf-8')
+          if 'NeutralizeBakedSurface' in s:
+              print('already applied'); raise SystemExit(0)
+          snip = Path('ci/theme_surface_snippet.inc').read_text(encoding='utf-8')
+          a1 = '    // Only TextMeshProUGUI is text; other TMPro graphics (TMP_SubMeshUI) are not TMP_Text'
+          a2 = '        Color now = At<Color>(g, off), orig = now;'
+          a3 = '        size_t n = ArrayLen(arr), faults = 0;'
+          for a in (a1, a2, a3):
+              if s.count(a) != 1: raise SystemExit('anchor count != 1: ' + a)
+          s = s.replace(a1, snip + a1, 1)
+          s = s.replace(a2, a2 + '\n        if (!isTmp) NeutralizeBakedSurface(g, orig);', 1)
+          s = s.replace(a3, a3 + '\n        FindNeutralPanelSprite(arr);', 1)
+          p.write_text(s, encoding='utf-8')
+          print('patched')
+      - name: Commit fix
+        run: |
+          git config user.name riporipoteam-ctrl
+          git config user.email 252334652+riporipoteam-ctrl@users.noreply.github.com
+          git add 2026Patch/src/RR/Patching/Themes.inc
+          git diff --cached --quiet && exit 0
+          git commit -m "Themes: swap baked orange/beige bar+panel sprites for a neutral game panel sprite so themes can recolour them"
+          git push origin HEAD:feat/themes-native
