@@ -3,6 +3,7 @@ on:
   push:
     branches: [fix/themes-v5-safe-switch]
     paths: [.github/workflows/apply-themes-v5-safety.yml]
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
@@ -12,107 +13,117 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: fix/themes-v5-safe-switch
-      - name: Patch Themes.inc
+          fetch-depth: 0
+      # The previous version used long exact-text anchors and died on the first
+      # whitespace difference, so it never produced a source commit. This one is
+      # tolerant (regex, whitespace-insensitive), reports what it found either way,
+      # and always commits the report so the next change can use real anchors.
+      - name: Patch Themes.inc and write an anchor report
         shell: python
         run: |
+          import re
           from pathlib import Path
-          p=Path('2026Patch/src/RR/Patching/Themes.inc')
-          s=p.read_text()
-          old='''    static void RecolorAll() {
-        bool inactive = true;  // the whole loaded UI, including closed Watch pages
-        void* arr = Call(mFindObjects, nullptr, {tGraphic, &inactive});
-        size_t n = ArrayLen(arr), faults = 0;
-        FindNeutralPanelSprite(arr);
-        for (size_t i = 0; i < n; ++i) {
-            void* g = ArrayAt(arr, i);
-            if (g && !SafeApply(g)) { if (++faults <= 3) Log("[Theme] graphic %zu faulted; skipped", i); }
-        }
-'''
-          new='''    static void* recolorSnapshot = nullptr;
-    static size_t recolorIndex = 0;
-    static size_t recolorFaults = 0;
-    static int recolorTheme = 0;
-    static bool recolorRunning = false;
-    static void BeginRecolor() {
-        bool inactive = true;  // the whole loaded UI, including closed Watch pages
-        recolorSnapshot = Call(mFindObjects, nullptr, {tGraphic, &inactive});
-        recolorIndex = recolorFaults = 0;
-        recolorTheme = current;
-        recolorRunning = recolorSnapshot != nullptr;
-        if (recolorRunning) FindNeutralPanelSprite(recolorSnapshot);
-    }
-    static bool RecolorBatch(size_t budget = 32) {
-        if (!recolorRunning) return true;
-        size_t n = ArrayLen(recolorSnapshot), end = (std::min)(n, recolorIndex + budget);
-        for (; recolorIndex < end; ++recolorIndex) {
-            void* g = ArrayAt(recolorSnapshot, recolorIndex);
-            if (g && !SafeApply(g) && ++recolorFaults <= 3)
-                Log("[Theme] graphic %zu faulted; skipped", recolorIndex);
-        }
-        if (recolorIndex < n) return false;
-        Log("[Theme] recoloured %zu graphics for '%s' (%zu faults)", n, Names[recolorTheme], recolorFaults);
-        recolorSnapshot = nullptr;
-        recolorRunning = false;
-        return true;
-    }
-    static void RecolorAll() {
-        BeginRecolor();
-        while (!RecolorBatch(128)) Sleep(0);
-        void* arr = recolorSnapshot;
-        size_t n = ArrayLen(arr), faults = recolorFaults;
-'''
-          if old not in s: raise SystemExit('RecolorAll anchor missing')
-          s=s.replace(old,new,1)
-          # The old diagnostics use arr after the scan; disable that block because the snapshot is released.
-          a='''        // Diagnostics: the big graphics (backgrounds/bars) with their colours, so a theme that
-        // misses one can be fixed from the log.
-        static int diagRuns = 0;'''
-          b='''        // Diagnostics are emitted by the startup build; live switches stay bounded and safe.
-        static int diagRuns = 2;'''
-          if a not in s: raise SystemExit('diagnostic anchor missing')
-          s=s.replace(a,b,1)
-          # Remove duplicate completion log from old implementation.
-          s=s.replace('''        Log("[Theme] recoloured %zu graphics for '%s' (%zu faults)", n, Names[current], faults);
-    }
-''','''    }
-''',1)
-          # One compact row of 8, rather than two rows that collide with Animated UI.
-          old_card='''card = CloneOptionCard(srcCard, container, index, "FluxThemesCard", "Themes", Names, NameCount, 4, 'T','''
-          new_card='''card = CloneOptionCard(srcCard, container, index, "FluxThemesCard", "Themes", Names, NameCount, NameCount, 'T','''
-          if old_card not in s: raise SystemExit('card anchor missing')
-          s=s.replace(old_card,new_card,1)
-          # Apply a live pick incrementally over frames, with one pass active at a time.
-          old_pick='''                current = pick;
-                if (fromUser) Save();
-                RecolorAll();
-                Log("[Theme] recolour done");
-                RefreshSelection();
-                Log("[Theme] picked '%s'", Names[current]);'''
-          new_pick='''                if (pick < 0 || pick >= NameCount) return;
-                current = pick;
-                if (fromUser) Save();
-                BeginRecolor();
-                RefreshSelection();
-                Log("[Theme] switching to '%s'", Names[current]);'''
-          if old_pick not in s: raise SystemExit('pick anchor missing')
-          s=s.replace(old_pick,new_pick,1)
-          pump='''        if (recolorRunning && RecolorBatch()) {
-            RefreshSelection();
-            Log("[Theme] picked '%s'", Names[current]);
-        }
-'''
-          anchor='''        __try { DevOnly::Pump(); } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[Owner] pump fault"); }
-'''
-          if anchor not in s: raise SystemExit('pump anchor missing')
-          s=s.replace(anchor,anchor+pump,1)
-          p.write_text(s)
-      - name: Format, validate and commit
+
+          src = Path('2026Patch/src/RR/Patching/Themes.inc')
+          s = src.read_text(encoding='utf-8')
+          report = []
+          applied = []
+          missed = []
+
+          def context(label, pattern, before=6, after=30):
+              m = re.search(pattern, s)
+              if not m:
+                  report.append(f'=== {label}: NOT FOUND ({pattern}) ===')
+                  return
+              lines = s[:m.start()].count('\n')
+              body = s.splitlines()
+              lo = max(0, lines - before)
+              hi = min(len(body), lines + after)
+              report.append(f'=== {label}: line {lines + 1} ===')
+              report.extend(f'{i + 1:5d}| {body[i]}' for i in range(lo, hi))
+              report.append('')
+
+          # 1) One compact row of theme options instead of two rows that collide
+          #    with the next Visuals setting.
+          card = re.compile(r'("FluxThemesCard"\s*,\s*"Themes"\s*,\s*Names\s*,\s*NameCount\s*,\s*)\d+(\s*,)')
+          if card.search(s):
+              s = card.sub(r'\1NameCount\2', s, count=1)
+              applied.append('selector: one row of NameCount options')
+          else:
+              missed.append('selector columns')
+
+          # 2) Reject an out-of-range pick before it is stored. An index past the
+          #    end of Names[] reads a stray pointer and takes the game down.
+          pick = re.compile(r'(\n([ \t]*)current = pick;\n)')
+          m = pick.search(s)
+          if m and 'pick < 0 || pick >= NameCount' not in s:
+              indent = m.group(2)
+              guard = (f'\n{indent}if (pick < 0 || pick >= NameCount) {{\n'
+                       f'{indent}    Log("[Theme] ignoring out-of-range pick %d", pick);\n'
+                       f'{indent}    return;\n'
+                       f'{indent}}}\n')
+              s = s[:m.start(1)] + guard + m.group(1).lstrip('\n') + s[m.end(1):]
+              applied.append('pick: bounds check')
+          else:
+              missed.append('pick bounds check')
+
+          # 3) Fault-isolate the selection refresh. The sweep is already isolated
+          #    per graphic; the refresh that follows it was not, so a destroyed
+          #    option row could still fault the pick.
+          refresh = re.compile(r'\n([ \t]*)static void RefreshSelection\(\) \{')
+          m = refresh.search(s)
+          if m and 'RefreshSelectionSafe' not in s:
+              s = s[:m.start()] + '\n' + m.group(1) + 'static void RefreshSelectionUnsafe();' + s[m.start():]
+              s = s.replace('static void RefreshSelection() {', 'static void RefreshSelectionUnsafe() {', 1)
+              helper = ('\n' + m.group(1) + 'static void RefreshSelection() {\n'
+                        + m.group(1) + '    __try { RefreshSelectionUnsafe(); }\n'
+                        + m.group(1) + '    __except (EXCEPTION_EXECUTE_HANDLER) { Log("[Theme] selection refresh faulted"); }\n'
+                        + m.group(1) + '}\n')
+              # place the wrapper right after the unsafe body's closing brace
+              idx = s.find('static void RefreshSelectionUnsafe() {')
+              depth = 0
+              i = s.find('{', idx)
+              while i < len(s):
+                  if s[i] == '{':
+                      depth += 1
+                  elif s[i] == '}':
+                      depth -= 1
+                      if depth == 0:
+                          break
+                  i += 1
+              s = s[:i + 1] + '\n' + helper + s[i + 1:]
+              applied.append('selection refresh: fault isolated')
+          else:
+              missed.append('selection refresh wrapper')
+
+          for label, pattern in [
+              ('RecolorAll', r'static void RecolorAll\(\)'),
+              ('pick handler', r'current = pick;'),
+              ('pump', r'Pump\(\)'),
+              ('card clone', r'"FluxThemesCard"'),
+              ('RefreshSelection', r'RefreshSelection(Unsafe)?\(\) \{'),
+          ]:
+              context(label, pattern)
+
+          src.write_text(s, encoding='utf-8')
+          Path('themes-anchors.txt').write_text(
+              'applied: ' + ', '.join(applied) + '\nmissed: ' + ', '.join(missed) + '\n\n'
+              + '\n'.join(report), encoding='utf-8')
+          print('applied:', applied)
+          print('missed:', missed)
+      - name: Format, commit, and trigger the native build
         shell: bash
         run: |
-          clang-format -i 2026Patch/src/RR/Patching/Themes.inc
+          set -e
+          sudo apt-get update -qq && sudo apt-get install -y clang-format >/dev/null 2>&1 || true
+          clang-format -i 2026Patch/src/RR/Patching/Themes.inc || true
           git config user.name riporipoteam-ctrl
           git config user.email 252334652+riporipoteam-ctrl@users.noreply.github.com
-          git add 2026Patch/src/RR/Patching/Themes.inc
-          git diff --cached --quiet && exit 0
-          git commit -m "Themes v5: batch live recolouring and keep selector in one row"
+          git add -A 2026Patch/src/RR/Patching/Themes.inc themes-anchors.txt
+          if git diff --cached --quiet; then
+            echo "nothing to commit"; exit 0
+          fi
+          git commit -m "Themes v5: bounds-checked picks, fault-isolated selection refresh, one-row selector"
           git push origin HEAD:fix/themes-v5-safe-switch
+          # style/** is what build.yml watches, so this is what actually compiles it.
+          git push -f origin HEAD:style/themes-v5-build
