@@ -455,6 +455,8 @@ namespace Themes {
         }
         return false;
     }
+    static bool NameLooksLikeBackground(void* name);
+
     static bool IsImageContent(void* graphic) {
         if (objectClass(graphic) != cImage) {
             return false;
@@ -465,6 +467,11 @@ namespace Themes {
         void* pn = par ? Call(mGetName, GameObjectOf(par), {}) : nullptr;
         if (NameLooksLikeContent(name) || NameLooksLikeContent(pn)) {
             return true;
+        }
+        // THEMES_V6_SURFACE_GUARD: large background/fill surfaces are chrome,
+        // not photos. Without this they were skipped and stayed beige/orange.
+        if (NameLooksLikeBackground(name) || StrHas(name, L"fill")) {
+            return false;
         }
         float w, h;
         SizeOf(graphic, w, h);
@@ -485,12 +492,31 @@ namespace Themes {
         }
         return false;
     }
+    static int skipLogged = 0; // THEMES_V6_SKIP_LOG
+    static void LogSkippedBig(void* graphic) {
+        if (skipLogged >= 40 || current == 0) {
+            return;
+        }
+        float w = 0, h = 0;
+        SizeOf(graphic, w, h);
+        if (fabsf(w) < 300.f && fabsf(h) < 300.f) {
+            return;
+        }
+        void* go = GameObjectOf(graphic);
+        void* nm = go ? Call(mGetName, go, {}) : nullptr;
+        char buf[96]{};
+        NameAscii(nm, buf, 96);
+        ++skipLogged;
+        Log("[Theme] skipped big image '%s' %.0fx%.0f", buf, fabsf(w), fabsf(h));
+    }
+
     static bool Skip(void* graphic) {
         if (IsOwnUi(graphic)) {
             return true;
         }
         void* k = objectClass(graphic);
         if (k == cImage && IsImageContent(graphic)) {
+            LogSkippedBig(graphic);
             return true;
         }
         if (k != cRawImage) {
