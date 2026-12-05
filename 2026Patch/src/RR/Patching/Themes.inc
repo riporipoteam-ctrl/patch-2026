@@ -299,7 +299,36 @@ namespace Themes {
     // ---- recolour ---------------------------------------------------------------
     // RawImage is photos/room images/avatars, except full-screen backgrounds (the Watch's
     // tiled logo pattern), which are recognised by their GameObject name and themed as panels.
+    // THEMES_V4_SAFE_UI: protect generated Flux controls, thumbnails and photos from the global sweep.
     static std::map<void*, int> rawKind;  // RawImage -> 0 photo, 1 background
+    static bool NameLooksLikeContent(void* name) {
+        static const wchar_t* keys[] = {L"thumbnail", L"preview", L"photo", L"avatar", L"portrait",
+            L"screenshot", L"roomimage", L"room image", L"profileimage", L"profile image", L"iconimage",
+            L"itemimage", L"item image", L"inventionimage", L"imagecontainer"};
+        for (auto k : keys) if (StrHas(name, k)) return true;
+        return false;
+    }
+    static bool IsOwnUi(void* graphic) {
+        void* go = GameObjectOf(graphic);
+        void* t = go ? Call(mGoTransform, go, {}) : nullptr;
+        for (int depth = 0; t && depth < 12; ++depth, t = TransformParent(t)) {
+            void* n = Call(mGetName, GameObjectOf(t), {});
+            if (StrStarts(n, L"FluxThemesCard") || StrStarts(n, L"FluxOpt")) return true;
+        }
+        return false;
+    }
+    static bool IsImageContent(void* graphic) {
+        if (objectClass(graphic) != cImage) return false;
+        void* go = GameObjectOf(graphic);
+        void* name = go ? Call(mGetName, go, {}) : nullptr;
+        void* par = go ? TransformParent(Call(mGoTransform, go, {})) : nullptr;
+        void* pn = par ? Call(mGetName, GameObjectOf(par), {}) : nullptr;
+        if (NameLooksLikeContent(name) || NameLooksLikeContent(pn)) return true;
+        float w, h; SizeOf(graphic, w, h); w = fabsf(w); h = fabsf(h);
+        int32_t type = fImageType >= 0 ? At<int32_t>(graphic, fImageType) : 0;
+        // Large non-sliced near-square images are visual content, not chrome.
+        return type == 0 && w >= 96.f && h >= 96.f && w / h > 0.55f && w / h < 1.82f;
+    }
     static int rawLogged = 0;
     static bool NameLooksLikeBackground(void* name) {
         static const wchar_t* keys[] = {L"Background", L"background", L"BG", L"Bg", L"Tiling", L"Pattern", L"Backdrop", L"Panel"};
@@ -307,7 +336,9 @@ namespace Themes {
         return false;
     }
     static bool Skip(void* graphic) {
+        if (IsOwnUi(graphic)) return true;
         void* k = objectClass(graphic);
+        if (k == cImage && IsImageContent(graphic)) return true;
         if (k != cRawImage) return false;
         auto it = rawKind.find(graphic);
         if (it != rawKind.end()) return it->second == 0;
@@ -384,14 +415,18 @@ namespace Themes {
         float h, sat, v; ToHsv(tint, h, sat, v);
         if (sat > 0.10f || v < 0.80f) return;          // only white-tinted artwork
         float w, hh; SizeOf(g, w, hh); w = fabsf(w); hh = fabsf(hh);
-        bool barShape = w >= 850.f && hh >= 55.f && hh <= 340.f;
-        bool panelShape = w >= 500.f && hh >= 300.f;
+        // 2026 Watch headers/footers can be very wide but only 40-55 px high.
+        bool barShape = w >= 520.f && hh >= 36.f && hh <= 360.f;
+        bool panelShape = w >= 420.f && hh >= 220.f;
         if (!barShape && !panelShape) return;
         void* go = GameObjectOf(g);
         void* name = go ? Call(mGetName, go, {}) : nullptr;
         void* par = go ? TransformParent(Call(mGoTransform, go, {})) : nullptr;
         void* parentName = par ? Call(mGetName, par, {}) : nullptr;
-        if (!SurfaceName(name) && !SurfaceName(parentName)) return;
+        // Shape is authoritative for full-width bars/panels because the 2026 objects often
+        // use generated names that contain none of the old nav/header keywords.
+        bool fullWidth = w >= 780.f;
+        if (!fullWidth && !SurfaceName(name) && !SurfaceName(parentName)) return;
         Call(mImgSetSprite, g, {neutralPanelSprite});
         if (mImgSetType) { int32_t sliced = 1; Call(mImgSetType, g, {&sliced}); }
         if (neutralizedSurfaces.size() > 2000) neutralizedSurfaces.clear();
@@ -648,7 +683,9 @@ namespace Themes {
         void* container = TransformParent(srcCard);
         if (!container) return;
         int32_t index = Unbox<int32_t>(Call(mGetSibling, srcCard, {}), 0) + 1;
-        card = CloneOptionCard(srcCard, container, index, "FluxThemesCard", "Themes", Names, NameCount, 4, 'T',
+        // Eight options across two rows overflow the stock Graphics Quality card. Keep one
+        // compact row; the stock horizontal layout then reserves the same height as every setting.
+        card = CloneOptionCard(srcCard, container, index, "FluxThemesCard", "Themes", Names, NameCount, 8, 'T',
                                options, themeLabels, nullptr);
         themeLabelBase.clear();
         for (void* l : themeLabels) themeLabelBase.push_back(l && fFontColor >= 0 ? At<Color>(l, fFontColor) : Color{1, 1, 1, 1});
@@ -695,7 +732,8 @@ namespace Themes {
         // which is idempotent, so the game and the theme never fight.
         if (active && current != 0 && !inSetColor) {
             __try {
-                if (!Skip(g) && IsAccent(c)) c = Map(c, RPlain, true);
+                // Never let hover/selection writes recolour the theme picker itself or visual content.
+                if (!Skip(g) && !IsOwnUi(g) && IsAccent(c)) c = Map(c, RPlain, true);
             } __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
         setColorOriginal(g, c, method);
@@ -741,8 +779,11 @@ namespace Themes {
             bool fromUser = pick < 100;
             if (!fromUser) pick -= 100;
             __try {
+                if (pick < 0 || pick >= NameCount) { Log("[Theme] invalid pick %d", pick); return; }
                 current = pick;
                 if (fromUser) Save();
+                // RecolorAll owns only its managed array for this frame and fault-isolates every item.
+                // Do not mutate/destroy the picker hierarchy during the sweep.
                 RecolorAll();
                 Log("[Theme] recolour done");
                 RefreshSelection();
