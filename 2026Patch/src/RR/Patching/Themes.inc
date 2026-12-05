@@ -34,14 +34,14 @@ namespace Themes {
 
     // classes
     static void *cObject, *cComponent, *cGameObject, *cTransform, *cGraphic, *cImage, *cRawImage, *cTmpText,
-        *cTmpUgui, *cButton, *cSelectable, *cCanvasRegistry;
+        *cTmpUgui, *cButton, *cSelectable, *cCanvasRegistry, *cRectTransform;
     // fields (offsets)
     static int32_t fCachedPtr = -1, fColor = -1, fSprite = -1, fImageType = -1, fFontColor = -1, fFontColor32 = -1, fText = -1;
     // methods (MethodInfo*)
     static void *mGetGameObject, *mGetTransform, *mGetParent, *mSetParent, *mGetSibling, *mSetSibling,
         *mChildCount, *mGetChild, *mGoTransform, *mSetActive, *mSetName, *mGetName, *mClone, *mDestroy,
         *mDestroyImmediate, *mGetComponents, *mAddComponent, *mTmpSetText, *mTmpSetColor, *mSetColor,
-        *mSetTransition, *mFindObjects;
+        *mSetTransition, *mFindObjects, *mGetRect, *mRawGetTexture;
     static void *tGraphic, *tComponent, *tTmpText, *tButton;
 
     // hooks
@@ -151,6 +151,24 @@ namespace Themes {
     }
     static void* Transform(void* component) { return Call(mGetTransform, component, {}); }
     static void* GameObjectOf(void* component) { return Call(mGetGameObject, component, {}); }
+    // On-screen size of a UI graphic (RectTransform.rect width/height); 0 when unknown.
+    static void SizeOf(void* graphic, float& w, float& h) {
+        w = h = 0;
+        if (!mGetRect) return;
+        void* t = Call(mGetTransform, graphic, {});
+        if (!t || objectClass(t) != cRectTransform) return;
+        void* boxed = Call(mGetRect, t, {});
+        if (!boxed) return;
+        w = At<float>(boxed, 0x18); h = At<float>(boxed, 0x1C);
+    }
+    static void NameAscii(void* name, char* buf, int cap) {
+        buf[0] = 0;
+        if (!name) return;
+        int32_t len = (std::min)(At<int32_t>(name, 0x10), cap - 1);
+        const wchar_t* w = reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14);
+        for (int32_t i = 0; i < len; ++i) buf[i] = w[i] < 128 ? char(w[i]) : '?';
+        buf[len < 0 ? 0 : len] = 0;
+    }
     static void* TransformParent(void* t) { return Call(mGetParent, t, {}); }
     // Components of a type under a GameObject (recursive, inactive included) as an Il2CppArray.
     static void* ComponentsIn(void* go, void* type, bool recursive = true) {
@@ -289,6 +307,12 @@ namespace Themes {
         void* go = GameObjectOf(graphic);
         void* name = go ? Call(mGetName, go, {}) : nullptr;
         int kind = NameLooksLikeBackground(name) ? 1 : 0;
+        if (!kind && mRawGetTexture) {
+            // Generic names ("Raw Image"): decide by the texture (tiling/pattern/bg textures).
+            void* tex = Call(mRawGetTexture, graphic, {});
+            void* tn = tex ? Call(mGetName, tex, {}) : nullptr;
+            if (NameLooksLikeBackground(tn) || StrHas(tn, L"tile") || StrHas(tn, L"logo_pattern")) kind = 1;
+        }
         rawKind[graphic] = kind;
         if (rawLogged < 40 && name) {
             ++rawLogged;
@@ -319,7 +343,20 @@ namespace Themes {
         Color now = At<Color>(g, off), orig = now;
         auto it = tracked.find(g);
         if (it != tracked.end() && Same(now, it->second.second)) orig = it->second.first;
-        Color mapped = current == 0 ? orig : Map(orig, isTmp ? RText : RoleOf(g), false);
+        int role = isTmp ? RText : RoleOf(g);
+        Color mapped = current == 0 ? orig : Map(orig, role, false);
+        if (current != 0 && !isTmp && Same(mapped, orig)) {
+            float h, sat, v; ToHsv(orig, h, sat, v);
+            if (sat < 0.06f && v > 0.93f) {
+                float w, hh; SizeOf(g, w, hh);
+                if (w >= 700.f || (w >= 300.f && hh >= 300.f) || (w >= 500.f && hh >= 60.f)) {
+                    float hue = AccentHue();
+                    if (current == 2) mapped = FromHsv(0.62f, 0.18f, 0.26f, orig.a);        // Dark: slate
+                    else if (current == 1) mapped = orig;                                    // Light: keep
+                    else if (hue >= 0) mapped = FromHsv(hue, 0.42f, 1.0f, orig.a);           // colour themes
+                }
+            }
+        }
         if (current == 0 && it == tracked.end()) return;
         if (!Same(mapped, now)) {
             inSetColor = true;
@@ -350,6 +387,29 @@ namespace Themes {
         for (size_t i = 0; i < n; ++i) {
             void* g = ArrayAt(arr, i);
             if (g && !SafeApply(g)) { if (++faults <= 3) Log("[Theme] graphic %zu faulted; skipped", i); }
+        }
+        // Diagnostics: the big graphics (backgrounds/bars) with their colours, so a theme that
+        // misses one can be fixed from the log.
+        static int diagRuns = 0;
+        if (diagRuns++ < 2) {
+            int logged = 0;
+            for (size_t i = 0; i < n && logged < 60; ++i) {
+                __try {
+                    void* g = ArrayAt(arr, i);
+                    if (!g || !Alive(g) || IsTmpNs(objectClass(g))) continue;
+                    float w, hh; SizeOf(g, w, hh);
+                    if (w < 500.f && !(w >= 250.f && hh >= 250.f)) continue;
+                    void* go = GameObjectOf(g);
+                    void* par = go ? TransformParent(Call(mGoTransform, go, {})) : nullptr;
+                    char nm[64], pn[64]; NameAscii(go ? Call(mGetName, go, {}) : nullptr, nm, 64);
+                    NameAscii(par ? Call(mGetName, par, {}) : nullptr, pn, 64);
+                    Color c = At<Color>(g, fColor);
+                    const char* cls = objectClass(g) == cImage ? "Image" : objectClass(g) == cRawImage ? "RawImage" : "Graphic";
+                    Log("[Theme] big %s '%s' (in '%s') %.0fx%.0f role=%d col=%.2f,%.2f,%.2f,%.2f", cls, nm, pn, w, hh,
+                        RoleOf(g), c.r, c.g, c.b, c.a);
+                    ++logged;
+                } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            }
         }
         Log("[Theme] recoloured %zu graphics for '%s' (%zu faults)", n, Names[current], faults);
     }
@@ -692,6 +752,7 @@ namespace Themes {
             cComponent = classFromName(core, "UnityEngine", "Component");
             cGameObject = classFromName(core, "UnityEngine", "GameObject");
             cTransform = classFromName(core, "UnityEngine", "Transform");
+            cRectTransform = classFromName(core, "UnityEngine", "RectTransform");
             cGraphic = classFromName(ui, "UnityEngine.UI", "Graphic");
             cImage = classFromName(ui, "UnityEngine.UI", "Image");
             cRawImage = classFromName(ui, "UnityEngine.UI", "RawImage");
@@ -730,6 +791,9 @@ namespace Themes {
             mTmpSetText = Method(cTmpText, "set_text", 1);
             mTmpSetColor = Method(cTmpText, "set_color", 1);
             mSetColor = Method(cGraphic, "set_color", 1);
+            mGetRect = Method(cRectTransform, "get_rect", 0);
+            mRawGetTexture = Method(cRawImage, "get_texture", 0);
+            Log("[Theme] rect=%d rawtex=%d", !!mGetRect, !!mRawGetTexture);
             mSetTransition = Method(cSelectable, "set_transition", 1);
             tGraphic = TypeOf(cGraphic);
             tComponent = TypeOf(cComponent);
