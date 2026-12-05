@@ -2,7 +2,9 @@ name: Fix themed baked surfaces
 on:
   push:
     branches: [feat/themes-native]
-    paths: [.github/workflows/fix-themed-baked-surfaces.yml]
+    paths:
+      - .github/workflows/fix-themed-baked-surfaces.yml
+      - ci/theme_surface_snippet.inc
 permissions:
   contents: write
 jobs:
@@ -17,91 +19,25 @@ jobs:
         run: |
           from pathlib import Path
           p = Path('2026Patch/src/RR/Patching/Themes.inc')
-          s = p.read_text()
-          old = '''    static int RoleOf(void* graphic) {
-              if (objectClass(graphic) == cRawImage) return RPanel;
-              if (objectClass(graphic) != cImage || fSprite < 0 || At<void*>(graphic, fSprite) == nullptr) return RPlain;
-              int32_t type = fImageType >= 0 ? At<int32_t>(graphic, fImageType) : 0;
-              return (type == 1 || type == 2) ? RPanel : RIcon;
-          }
-          // Only TextMeshProUGUI is text; other TMPro graphics (TMP_SubMeshUI) are not TMP_Text'''
-          new = '''    static int RoleOf(void* graphic) {
-              if (objectClass(graphic) == cRawImage) return RPanel;
-              if (objectClass(graphic) != cImage || fSprite < 0 || At<void*>(graphic, fSprite) == nullptr) return RPlain;
-              int32_t type = fImageType >= 0 ? At<int32_t>(graphic, fImageType) : 0;
-              return (type == 1 || type == 2) ? RPanel : RIcon;
-          }
-          // Some large Watch/Home surfaces are orange inside the sprite itself. A blue tint
-          // can only darken that artwork, never make it blue. Reuse one of the game's own
-          // neutral 9-slice panel sprites for those large surfaces before applying the theme.
-          static void* neutralPanelSprite = nullptr;
-          static std::map<void*, bool> neutralizedSurfaces;
-          static bool SurfaceName(void* name) {
-              static const wchar_t* keys[] = {L"background", L"backdrop", L"navigation", L"navbar", L"bottom bar",
-                  L"bottombar", L"footer", L"header", L"panel", L"surface", L"container", L"menu"};
-              for (auto k : keys) if (StrHas(name, k)) return true;
-              return false;
-          }
-          static void FindNeutralPanelSprite(void* arr) {
-              if (neutralPanelSprite || fSprite < 0 || fImageType < 0) return;
-              for (size_t i = 0; i < ArrayLen(arr); ++i) {
-                  void* g = ArrayAt(arr, i);
-                  if (!g || !Alive(g) || objectClass(g) != cImage) continue;
-                  int32_t type = At<int32_t>(g, fImageType);
-                  Color c = At<Color>(g, fColor);
-                  float h, sat, v; ToHsv(c, h, sat, v);
-                  if ((type == 1 || type == 2) && sat < 0.08f && v > 0.82f && At<void*>(g, fSprite)) {
-                      neutralPanelSprite = At<void*>(g, fSprite);
-                      Log("[Theme] captured neutral panel sprite");
-                      return;
-                  }
-              }
-          }
-          static void NeutralizeBakedSurface(void* g, const Color& tint) {
-              if (current == 0 || !neutralPanelSprite || objectClass(g) != cImage || fSprite < 0 || fImageType < 0) return;
-              if (neutralizedSurfaces.find(g) != neutralizedSurfaces.end()) return;
-              int32_t type = At<int32_t>(g, fImageType);
-              if (type != 0 || !At<void*>(g, fSprite)) return;
-              float h, sat, v; ToHsv(tint, h, sat, v);
-              if (sat > 0.10f || v < 0.80f) return; // only white-tinted baked artwork
-              float w, hh; SizeOf(g, w, hh); w = fabsf(w); hh = fabsf(hh);
-              void* go = GameObjectOf(g);
-              void* name = go ? Call(mGetName, go, {}) : nullptr;
-              void* par = go ? TransformParent(Call(mGoTransform, go, {})) : nullptr;
-              void* parentName = par ? Call(mGetName, par, {}) : nullptr;
-              bool shapedLikeSurface = (w >= 850.f && hh >= 55.f && hh <= 340.f) || (w >= 500.f && hh >= 300.f);
-              if (!shapedLikeSurface || (!SurfaceName(name) && !SurfaceName(parentName))) return;
-              At<void*>(g, fSprite) = neutralPanelSprite;
-              At<int32_t>(g, fImageType) = 1; // Image.Type.Sliced
-              neutralizedSurfaces[g] = true;
-              char nm[96]{}; NameAscii(name, nm, 96);
-              Log("[Theme] neutralized baked surface '%s' %.0fx%.0f", nm, w, hh);
-          }
-          // Only TextMeshProUGUI is text; other TMPro graphics (TMP_SubMeshUI) are not TMP_Text'''
-          if old not in s:
-              raise SystemExit('RoleOf anchor not found')
-          s = s.replace(old, new, 1)
-          old2 = '''        Color now = At<Color>(g, off), orig = now;
-              auto it = tracked.find(g);'''
-          new2 = '''        Color now = At<Color>(g, off), orig = now;
-              if (!isTmp) NeutralizeBakedSurface(g, orig);
-              auto it = tracked.find(g);'''
-          if old2 not in s:
-              raise SystemExit('ApplyTo anchor not found')
-          s = s.replace(old2, new2, 1)
-          old3 = '''        size_t n = ArrayLen(arr), faults = 0;
-              for (size_t i = 0; i < n; ++i) {'''
-          new3 = '''        size_t n = ArrayLen(arr), faults = 0;
-              FindNeutralPanelSprite(arr);
-              for (size_t i = 0; i < n; ++i) {'''
-          if old3 not in s:
-              raise SystemExit('RecolorAll anchor not found')
-          s = s.replace(old3, new3, 1)
-          p.write_text(s)
+          s = p.read_text(encoding='utf-8')
+          if 'NeutralizeBakedSurface' in s:
+              print('already applied'); raise SystemExit(0)
+          snip = Path('ci/theme_surface_snippet.inc').read_text(encoding='utf-8')
+          a1 = '    // Only TextMeshProUGUI is text; other TMPro graphics (TMP_SubMeshUI) are not TMP_Text'
+          a2 = '        Color now = At<Color>(g, off), orig = now;'
+          a3 = '        size_t n = ArrayLen(arr), faults = 0;'
+          for a in (a1, a2, a3):
+              if s.count(a) != 1: raise SystemExit('anchor count != 1: ' + a)
+          s = s.replace(a1, snip + a1, 1)
+          s = s.replace(a2, a2 + '\n        if (!isTmp) NeutralizeBakedSurface(g, orig);', 1)
+          s = s.replace(a3, a3 + '\n        FindNeutralPanelSprite(arr);', 1)
+          p.write_text(s, encoding='utf-8')
+          print('patched')
       - name: Commit fix
         run: |
           git config user.name riporipoteam-ctrl
           git config user.email 252334652+riporipoteam-ctrl@users.noreply.github.com
           git add 2026Patch/src/RR/Patching/Themes.inc
-          git commit -m "Fix baked orange theme surfaces with neutral panel sprites"
+          git diff --cached --quiet && exit 0
+          git commit -m "Themes: swap baked orange/beige bar+panel sprites for a neutral game panel sprite so themes can recolour them"
           git push origin HEAD:feat/themes-native
