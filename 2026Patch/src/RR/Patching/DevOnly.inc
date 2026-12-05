@@ -17,6 +17,8 @@ namespace DevOnly {
     static std::string apiBase, authHeader;   // captured from the game's own /api/ traffic
     static int ownerState = 0;                // 0 unknown, 1 owner, -1 not owner, 2 checking
     static std::string me;
+    static ULONGLONG nextWhoami = 0;
+    static bool loggedTrigger = false;
     static void* pendingFps = nullptr;
     static void *toolsCard, *playersCard, *actionsCard, *toolsTitle, *playersTitle, *actionsTitle;
     static std::vector<void*> toolOpts, toolLabels, playerOpts, playerLabels, actionOpts, actionLabels;
@@ -35,6 +37,9 @@ namespace DevOnly {
         size_t pathAt = url.find('/', scheme + 3);
         if (pathAt == std::string::npos || url.compare(pathAt, 5, "/api/") != 0) return;
         std::string base = url.substr(0, pathAt);
+        // Only the api host: econ/www/videos/commerce also serve /api/ paths, and a whoami sent
+        // there 404s (that kept Dev Only from ever unlocking).
+        if (url.compare(scheme + 3, 4, "api.") != 0) return;
         if (!mHeader && apiReady) mHeader = Method(objectClass(request), "GetFirstHeaderValue", 1);
         std::string auth;
         if (mHeader) {
@@ -137,14 +142,6 @@ namespace DevOnly {
     }
     static bool Built() { return toolsCard && Alive(toolsCard); }
     static void Build(void* fpsLabel) {
-        // The Dev Only page: parent of the first ancestor card that sits among >= 3 siblings.
-        void* page = nullptr;
-        int depth = 0;
-        for (void* a = TransformParent(Transform(fpsLabel)); a && depth < 10; a = TransformParent(a), ++depth) {
-            void* p = TransformParent(a);
-            if (p && Unbox<int32_t>(Call(mChildCount, p, {}), 0) >= 3) { page = p; break; }
-        }
-        if (!page) { Log("[Owner] Dev Only page not found"); return; }
         // The source card: the game's Graphics Quality card (Visuals page, may be inactive).
         bool inactive = true;
         void* arr = Call(mFindObjects, nullptr, {tTmpText, &inactive});
@@ -153,6 +150,19 @@ namespace DevOnly {
             if (StrEq(TmpText(ArrayAt(arr, i)), L"Graphics Quality")) gq = ArrayAt(arr, i);
         void* src = gq ? SourceCard(gq) : nullptr;
         if (!src) { Log("[Owner] Graphics Quality card not loaded yet; open Visuals once"); return; }
+        // The Dev Only page: the ancestor of the FPS label named like the Visuals page's card
+        // container (same Settings page prefab). Fallback: first ancestor among >= 3 siblings.
+        void* page = nullptr;
+        void* containerName = Call(mGetName, TransformParent(src), {});
+        int depth = 0;
+        for (void* a = TransformParent(Transform(fpsLabel)); a && depth < 14 && !page; a = TransformParent(a), ++depth)
+            if (StrSame(Call(mGetName, a, {}), containerName)) page = a;
+        depth = 0;
+        for (void* a = TransformParent(Transform(fpsLabel)); a && depth < 10 && !page; a = TransformParent(a), ++depth) {
+            void* p = TransformParent(a);
+            if (p && Unbox<int32_t>(Call(mChildCount, p, {}), 0) >= 3) page = p;
+        }
+        if (!page) { Log("[Owner] Dev Only page not found"); return; }
         int32_t at = Unbox<int32_t>(Call(mChildCount, page, {}), 0);
         toolsCard = CloneOptionCard(src, page, at, "FluxOwnerTools", "Owner Tools", ToolNames, 4, 4, 'O', toolOpts,
                                     toolLabels, &toolsTitle);
@@ -199,15 +209,19 @@ namespace DevOnly {
         }
     }
     static void OnFpsLabel(void* label) {
-        if (!Built()) pendingFps = label;
+        if (Built()) return;
+        pendingFps = label;
+        if (!loggedTrigger) { loggedTrigger = true; Log("[Owner] Dev Only page seen (FPS label)"); }
     }
     // Main thread, once per frame: two cheap checks unless something happened.
     static void Pump() {
         if (pendingFps) {
-            if (ownerState == 0) {
-                ownerState = 2;
-                Send("GET", "/api/admin/v1/whoami", "", KWhoami, "");
-                if (authHeader.empty()) ownerState = 0;
+            if (ownerState == 0 && GetTickCount64() >= nextWhoami) {
+                bool ready;
+                { std::lock_guard<std::mutex> g(lock); ready = !apiBase.empty() && !authHeader.empty(); }
+                nextWhoami = GetTickCount64() + 5000;  // never once per frame
+                if (ready) { ownerState = 2; Send("GET", "/api/admin/v1/whoami", "", KWhoami, ""); }
+                else Log("[Owner] waiting for the game's api token");
             } else if (ownerState == 1) {
                 void* label = pendingFps;
                 pendingFps = nullptr;
@@ -226,7 +240,7 @@ namespace DevOnly {
             if (r.kind == KWhoami) {
                 if (r.code == 200) { ownerState = 1; me = JsonStr(r.body, "username"); Log("[Owner] owner tools unlocked for @%s", me.c_str()); }
                 else if (r.code == 401 || r.code == 403) { ownerState = -1; Log("[Owner] not an owner account"); }
-                else ownerState = 0;
+                else { ownerState = 0; nextWhoami = GetTickCount64() + 30000; Log("[Owner] whoami HTTP %d; retry in 30 s", r.code); }
             } else if (r.kind == KOnline) {
                 if (r.code != 200) { Status("Online list failed (HTTP " + std::to_string(r.code) + ")"); continue; }
                 players.clear();

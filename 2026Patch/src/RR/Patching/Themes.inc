@@ -36,7 +36,7 @@ namespace Themes {
     static void *cObject, *cComponent, *cGameObject, *cTransform, *cGraphic, *cImage, *cRawImage, *cTmpText,
         *cTmpUgui, *cButton, *cSelectable, *cCanvasRegistry;
     // fields (offsets)
-    static int32_t fCachedPtr = -1, fColor = -1, fSprite = -1, fFontColor = -1, fFontColor32 = -1, fText = -1;
+    static int32_t fCachedPtr = -1, fColor = -1, fSprite = -1, fImageType = -1, fFontColor = -1, fFontColor32 = -1, fText = -1;
     // methods (MethodInfo*)
     static void *mGetGameObject, *mGetTransform, *mGetParent, *mSetParent, *mGetSibling, *mSetSibling,
         *mChildCount, *mGetChild, *mGoTransform, *mSetActive, *mSetName, *mGetName, *mClone, *mDestroy,
@@ -132,6 +132,23 @@ namespace Themes {
         size_t wl = wcslen(w);
         return (size_t)len >= wl && wcsncmp(reinterpret_cast<const wchar_t*>((uintptr_t)s + 0x14), w, wl) == 0;
     }
+    // Case-insensitive substring test on an Il2CppString.
+    static bool StrHas(void* s, const wchar_t* w) {
+        if (!s) return false;
+        int32_t len = At<int32_t>(s, 0x10);
+        const wchar_t* chars = reinterpret_cast<const wchar_t*>((uintptr_t)s + 0x14);
+        int32_t wl = int32_t(wcslen(w));
+        for (int32_t i = 0; i + wl <= len && len < 4096; ++i)
+            if (_wcsnicmp(chars + i, w, wl) == 0) return true;
+        return false;
+    }
+    static bool StrSame(void* a, void* b) {
+        if (!a || !b) return false;
+        int32_t la = At<int32_t>(a, 0x10), lb = At<int32_t>(b, 0x10);
+        return la == lb && la < 4096 &&
+               wmemcmp(reinterpret_cast<const wchar_t*>((uintptr_t)a + 0x14),
+                       reinterpret_cast<const wchar_t*>((uintptr_t)b + 0x14), size_t(la)) == 0;
+    }
     static void* Transform(void* component) { return Call(mGetTransform, component, {}); }
     static void* GameObjectOf(void* component) { return Call(mGetGameObject, component, {}); }
     static void* TransformParent(void* t) { return Call(mGetParent, t, {}); }
@@ -190,23 +207,31 @@ namespace Themes {
         float h, s, v; ToHsv(c, h, s, v);
         return s >= 0.35f && v >= 0.35f && (h <= 0.14f || h >= 0.95f);
     }
+    // Graphic roles: how a colour is themed.
+    enum Role { RPlain = 0, RIcon = 1, RPanel = 2, RText = 3 };
     // accentOnly: used for the game's own runtime colour writes, which must stay idempotent.
-    static Color Map(const Color& c, bool sprited, bool accentOnly) {
+    static Color Map(const Color& c, int role, bool accentOnly) {
         float h, s, v; ToHsv(c, h, s, v);
-        if (sprited && s < 0.03f && v > 0.97f) return c;  // white-tinted full-colour sprites
+        if (role == RIcon && s < 0.03f && v > 0.97f) return c;  // white-tinted full-colour icons
         float hue = AccentHue();
         if (s >= 0.35f && v >= 0.35f && (h <= 0.14f || h >= 0.95f)) {
             return hue < 0 ? c : FromHsv(hue, s * 0.95f, v, c.a);
         }
         if (accentOnly) return c;
+        if (role == RText) {
+            // Text is never treated as a surface (that made white labels vanish in Dark).
+            // Dark: dark/mid ink becomes near-white; light text stays as it is.
+            if (current == 2 && v < 0.6f) return FromHsv(h, s * 0.3f, 0.92f, c.a);
+            return c;
+        }
         bool surface = s < 0.3f && v > 0.72f, ink = v < 0.38f;
-        if (current == 2) {  // Dark
-            if (surface) return FromHsv(0.62f, 0.12f, 0.10f + (1 - v) * 0.9f, c.a);
+        if (current == 2) {  // Dark: panels/buttons (9-slice sprites included) go dark slate
+            if (surface) return FromHsv(0.62f, 0.14f, role == RPanel ? 0.12f + (1 - v) * 0.9f : 0.10f + (1 - v) * 0.9f, c.a);
             if (ink) return FromHsv(h, s * 0.3f, 0.92f - v * 0.3f, c.a);
             return FromHsv(h, s * 0.5f, 0.62f - (v - 0.38f) * 0.6f, c.a);
         }
         if (current == 1) return surface ? FromHsv(h, s * 0.15f, (std::min)(1.f, v + 0.05f), c.a) : c;  // Light
-        if (surface && hue >= 0) return FromHsv(hue, (std::min)(0.16f, s * 0.6f + 0.06f), v, c.a);
+        if (surface && hue >= 0) return FromHsv(hue, (std::min)(0.18f, s * 0.6f + 0.08f), v, c.a);  // tinted
         return c;
     }
     static bool Same(const Color& a, const Color& b) {
@@ -244,9 +269,15 @@ namespace Themes {
         void* k = objectClass(graphic);
         return k == cRawImage;  // photos, room images, avatars
     }
-    static bool Sprited(void* graphic) {
-        return objectClass(graphic) == cImage && fSprite >= 0 && At<void*>(graphic, fSprite) != nullptr;
+    // Image with a sprite: Sliced/Tiled (9-slice) = panel or button background; Simple/Filled = icon.
+    static int RoleOf(void* graphic) {
+        if (objectClass(graphic) != cImage || fSprite < 0 || At<void*>(graphic, fSprite) == nullptr) return RPlain;
+        int32_t type = fImageType >= 0 ? At<int32_t>(graphic, fImageType) : 0;
+        return (type == 1 || type == 2) ? RPanel : RIcon;
     }
+    // Only TextMeshProUGUI is text; other TMPro graphics (TMP_SubMeshUI) are not TMP_Text
+    // and must never get TMP_Text calls or m_fontColor reads (suspected pick crash).
+    static bool IsTmpNs(void* k) { return !strcmp(ClassNs(k), "TMPro"); }
     static void Remember(void* g, const Color& orig, const Color& applied) {
         if (tracked.size() > 40000) tracked.clear();
         tracked[g] = {orig, applied};
@@ -257,7 +288,7 @@ namespace Themes {
         Color now = At<Color>(g, off), orig = now;
         auto it = tracked.find(g);
         if (it != tracked.end() && Same(now, it->second.second)) orig = it->second.first;
-        Color mapped = current == 0 ? orig : Map(orig, !isTmp && Sprited(g), false);
+        Color mapped = current == 0 ? orig : Map(orig, isTmp ? RText : RoleOf(g), false);
         if (current == 0 && it == tracked.end()) return;
         if (!Same(mapped, now)) {
             inSetColor = true;
@@ -266,42 +297,77 @@ namespace Themes {
         }
         if (current == 0) tracked.erase(g); else Remember(g, orig, mapped);
     }
+    // One graphic, fault-isolated: a destroyed or odd object skips itself instead of
+    // taking the whole pick (and the game) down.
+    static bool SafeApply(void* g) {
+        __try {
+            if (!Alive(g)) return true;
+            void* k = objectClass(g);
+            if (IsTmpNs(k)) {
+                if (k != cTmpUgui) return true;  // TMP_SubMeshUI etc.
+                ApplyTo(g, true);
+            } else {
+                ApplyTo(g, false);
+            }
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    }
     static void RecolorAll() {
         bool inactive = false;
         void* arr = Call(mFindObjects, nullptr, {tGraphic, &inactive});
-        size_t n = ArrayLen(arr);
+        size_t n = ArrayLen(arr), faults = 0;
         for (size_t i = 0; i < n; ++i) {
             void* g = ArrayAt(arr, i);
-            if (!g) continue;
-            void* k = objectClass(g);
-            bool isTmp = !strcmp(ClassNs(k), "TMPro");
-            ApplyTo(g, isTmp);
+            if (g && !SafeApply(g)) { if (++faults <= 3) Log("[Theme] graphic %zu faulted; skipped", i); }
         }
-        Log("[Theme] recoloured %zu graphics for '%s'", n, Names[current]);
+        Log("[Theme] recoloured %zu graphics for '%s' (%zu faults)", n, Names[current], faults);
     }
 
     // ---- the Settings card ---------------------------------------------------------
     static void SetText(void* tmp, const char* text) { if (tmp) Call(mTmpSetText, tmp, {Str(text)}); }
     static void SetName(void* obj, const char* name) { Call(mSetName, obj, {Str(name)}); }
     static void* Clone(void* obj) { return Call(mClone, nullptr, {obj}); }
+    static std::vector<void*> themeLabels;
+    static std::vector<Color> themeLabelBase;
+    static bool loggedOption = false;
+    // Selection = the option's own indicator child (named like Selected/Check/Dot/Mark/Indicator)
+    // shown only on the current option, plus an accent label. Backgrounds are never painted
+    // (painting the first graphic gave solid ugly buttons).
+    static bool IsIndicator(void* name) {
+        return StrHas(name, L"select") || StrHas(name, L"check") || StrHas(name, L"indicator") ||
+               StrHas(name, L"dot") || StrHas(name, L"mark") || StrHas(name, L"radio") || StrHas(name, L"active");
+    }
     static void RefreshSelection() {
-        Color on = current == 0 ? Color{0.91f, 0.36f, 0.18f, 1} : Map({0.91f, 0.36f, 0.18f, 1}, false, true);
-        Color off{0.33f, 0.33f, 0.33f, 1};
+        Color on = current == 0 ? Color{0.91f, 0.36f, 0.18f, 1} : Map({0.91f, 0.36f, 0.18f, 1}, RPlain, true);
         for (size_t i = 0; i < options.size(); ++i) {
             void* opt = options[i];
             if (!Alive(opt)) continue;
+            bool sel = (int)i == current;
             void* arr = ComponentsIn(opt, tGraphic);
             for (size_t j = 0; j < ArrayLen(arr); ++j) {
                 void* g = ArrayAt(arr, j);
-                if (!strcmp(ClassNs(objectClass(g)), "TMPro") || GameObjectOf(g) == opt) continue;
-                Color c = (int)i == current ? on : off;
+                if (!g || IsTmpNs(objectClass(g))) continue;
+                void* go = GameObjectOf(g);
+                if (go == opt) continue;
+                void* name = Call(mGetName, go, {});
+                if (!loggedOption && i == 0) {
+                    char buf[96]{};
+                    int32_t len = name ? (std::min)(At<int32_t>(name, 0x10), 90) : 0;
+                    for (int32_t k = 0; k < len; ++k) buf[k] = char(reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14)[k]);
+                    Log("[Theme] option child '%s' (%s)", buf, ClassName(objectClass(g)));
+                }
+                if (IsIndicator(name)) Call(mSetActive, go, {&sel});
+            }
+            if (i < themeLabels.size() && Alive(themeLabels[i])) {
+                Color base = i < themeLabelBase.size() ? themeLabelBase[i] : Color{1, 1, 1, 1};
+                Color c = sel ? on : (current == 0 ? base : Map(base, RText, false));
                 inSetColor = true;
-                Call(mSetColor, g, {&c});
+                Call(mTmpSetColor, themeLabels[i], {&c});
                 inSetColor = false;
-                tracked.erase(g);
-                break;
+                tracked.erase(themeLabels[i]);
             }
         }
+        loggedOption = true;
     }
     // Removes the game's own behaviours from the clone so its radio buttons can't
     // change graphics quality; Unity UI/layout/TMP components are kept.
@@ -414,7 +480,6 @@ namespace Themes {
         Log("[FluxUi] built card '%s' with %zu options", title, outOpts.size());
         return cardGo;
     }
-    static std::vector<void*> themeLabels;
     static void BuildCard(void* label) {
         void* srcCard = SourceCard(label);
         if (!srcCard) { Log("[Theme] Graphics Quality card not found"); return; }
@@ -423,6 +488,8 @@ namespace Themes {
         int32_t index = Unbox<int32_t>(Call(mGetSibling, srcCard, {}), 0) + 1;
         card = CloneOptionCard(srcCard, container, index, "FluxThemesCard", "Themes", Names, NameCount, 4, 'T',
                                options, themeLabels, nullptr);
+        themeLabelBase.clear();
+        for (void* l : themeLabels) themeLabelBase.push_back(l && fFontColor >= 0 ? At<Color>(l, fFontColor) : Color{1, 1, 1, 1});
         RefreshSelection();
     }
 
@@ -431,8 +498,8 @@ namespace Themes {
     // ---- hooks -------------------------------------------------------------------
     static void GraphicOnEnable(void* g, void* method) {
         __try {
-            if (active && current != 0 && fColor >= 0 && !Skip(g)) {
-                Color c = At<Color>(g, fColor), m = Map(c, Sprited(g), false);
+            if (active && current != 0 && fColor >= 0 && !Skip(g) && !IsTmpNs(objectClass(g))) {
+                Color c = At<Color>(g, fColor), m = Map(c, RoleOf(g), false);
                 if (!Same(c, m)) { At<Color>(g, fColor) = m; Remember(g, c, m); }
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -444,9 +511,9 @@ namespace Themes {
                 if (!card || !Alive(card)) {
                     if (StrEq(TmpText(t), L"Graphics Quality")) pendingLabel = t;
                 }
-                if (StrEq(TmpText(t), L"FPS Monitor")) DevOnly::OnFpsLabel(t);
+                if (StrHas(TmpText(t), L"FPS")) DevOnly::OnFpsLabel(t);
                 if (current != 0 && fFontColor >= 0) {
-                    Color c = At<Color>(t, fFontColor), m = Map(c, false, false);
+                    Color c = At<Color>(t, fFontColor), m = Map(c, RText, false);
                     if (!Same(c, m)) {
                         At<Color>(t, fFontColor) = m;
                         if (fFontColor32 >= 0) {
@@ -466,7 +533,7 @@ namespace Themes {
         // which is idempotent, so the game and the theme never fight.
         if (active && current != 0 && !inSetColor) {
             __try {
-                if (!Skip(g) && IsAccent(c)) c = Map(c, false, true);
+                if (!Skip(g) && IsAccent(c)) c = Map(c, RPlain, true);
             } __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
         setColorOriginal(g, c, method);
@@ -606,6 +673,7 @@ namespace Themes {
             fCachedPtr = FieldOffset(cObject, "m_CachedPtr");
             fColor = FieldOffset(cGraphic, "m_Color");
             fSprite = FieldOffset(cImage, "m_Sprite");
+            fImageType = FieldOffset(cImage, "m_Type");
             fFontColor = FieldOffset(cTmpText, "m_fontColor");
             fFontColor32 = FieldOffset(cTmpText, "m_fontColor32");
             fText = FieldOffset(cTmpText, "m_text");
@@ -637,7 +705,7 @@ namespace Themes {
             tTmpText = TypeOf(cTmpText);
             tButton = TypeOf(cButton);
 
-            Log("[Theme] resolved fields color=%d fontColor=%d text=%d cached=%d", fColor, fFontColor, fText, fCachedPtr);
+            Log("[Theme] resolved fields color=%d fontColor=%d text=%d cached=%d imageType=%d", fColor, fFontColor, fText, fCachedPtr, fImageType);
             bool methodsOk = mGetGameObject && mGetTransform && mGetParent && mSetParent && mGetSibling && mSetSibling &&
                              mChildCount && mGetChild && mGoTransform && mSetActive && mGetComponents && mAddComponent &&
                              mSetName && mGetName && mClone && mDestroy && mDestroyImmediate && mFindObjects &&
