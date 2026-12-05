@@ -1,0 +1,45 @@
+name: Dump Themes.inc in chunks
+on:
+  push:
+    branches: [fix/themes-ui-v3]
+    paths:
+      - .github/workflows/dump-themes-inc.yml
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/themes-ui-v3
+      - name: Split
+        shell: python
+        run: |
+          from pathlib import Path
+          import os
+          src = Path('2026Patch/src/RR/Patching/Themes.inc')
+          lines = src.read_text(encoding='utf-8').splitlines()
+          out = Path('ci/dump'); out.mkdir(parents=True, exist_ok=True)
+          for f in out.glob('themes-part-*.txt'):
+              f.unlink()
+          # 220 numbered lines per chunk keeps every file well under any read limit
+          step = 220
+          idx = 0
+          for start in range(0, len(lines), step):
+              idx += 1
+              chunk = lines[start:start+step]
+              body = "\n".join(f"{start+i+1:5d}| {t}" for i, t in enumerate(chunk))
+              (out / f"themes-part-{idx:02d}.txt").write_text(body + "\n", encoding='utf-8')
+          (out / 'themes-index.txt').write_text(
+              f"total_lines={len(lines)}\nparts={idx}\nlines_per_part={step}\n", encoding='utf-8')
+          print(f"total_lines={len(lines)} parts={idx}")
+      - name: Commit
+        run: |
+          git config user.name riporipoteam-ctrl
+          git config user.email 252334652+riporipoteam-ctrl@users.noreply.github.com
+          git add ci/dump
+          git diff --cached --quiet && exit 0
+          git commit -m "ci: Themes.inc chunk dump"
+          git push origin HEAD:fix/themes-ui-v3
