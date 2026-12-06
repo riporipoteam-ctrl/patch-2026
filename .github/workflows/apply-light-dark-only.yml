@@ -1,0 +1,181 @@
+name: Apply Light/Dark only themes
+on:
+  push:
+    branches: [fix/light-dark-only]
+    paths: [.github/workflows/apply-light-dark-only.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/light-dark-only
+          fetch-depth: 0
+      - name: Apply themes v9 (Light/Dark only)
+        shell: python
+        run: |
+          import re
+          from pathlib import Path
+          p = Path('2026Patch/src/RR/Patching/Themes.inc')
+          s = p.read_text(encoding='utf-8').replace('\r\n', '\n')
+          report = []
+
+          def loose(text):
+              return re.compile(r'\s+'.join(re.escape(t) for t in text.split()))
+
+          def sub(label, marker, old, new):
+              global s
+              if marker and marker in s:
+                  report.append(label + ': already applied')
+                  return
+              m = loose(old).search(s)
+              if not m:
+                  report.append(label + ': ANCHOR MISSING')
+                  return
+              s = s[:m.start()] + new + s[m.end():]
+              report.append(label + ': applied')
+
+          # 1. Only three themes survive: Default, Light, Dark.
+          sub('names', 'THEMES_V9_NAMES',
+              'static const char* const Names[] = {"Default", "Light", "Dark", "Flux Rec", "Animated", "Purple", "Green", "Pink"}; static constexpr int NameCount = 8;',
+              '/* THEMES_V9_NAMES */\n    static const char* const Names[] = {"Default", "Light", "Dark"};\n    static constexpr int NameCount = 3;')
+
+          # 2. No hue themes left, so the accent hue never applies. Keeping the
+          #    function (callers stay valid) but it can no longer select a colour theme.
+          sub('accent', 'THEMES_V9_NOHUE',
+              '''static float AccentHue() {
+        switch (current) {
+        case 3:
+            return 0.565f; // Flux Rec logo blue
+        case 4:
+            return fmodf(float(GetTickCount64() % 1000000) * 0.00006f, 1.f); // Animated: hue drifts over time
+        case 5:
+            return 0.76f;
+        case 6:
+            return 0.38f;
+        case 7:
+            return 0.9f;
+        default:
+            return -1.f;
+        }
+    }''',
+              '''/* THEMES_V9_NOHUE: colour themes removed; only Default/Light/Dark remain. */
+    static float AccentHue() {
+        return -1.f;
+    }''')
+
+          # 3. Dark has to cover the page background too, not only panels. A big
+          #    near-white surface in Dark becomes a dark slate; mid greys darken.
+          sub('darksurface', 'THEMES_V9_DARK_SURFACE',
+              '''if (current == 2) { // Dark: panels/buttons (9-slice sprites included) go dark slate
+            if (surface) {
+                return FromHsv(0.62f, 0.14f, role == RPanel ? 0.12f + (1 - v) * 0.9f : 0.10f + (1 - v) * 0.9f,
+                               c.a);
+            }''',
+              '''/* THEMES_V9_DARK_SURFACE */
+        if (current == 2) { // Dark: panels/buttons (9-slice sprites included) go dark slate
+            // Beige/peach page backgrounds are surfaces too: the 2026 UI paints them
+            // with a low-saturation warm tint, which the old s<0.30 gate let through.
+            bool warmPaper = s < 0.45f && v > 0.70f;
+            if (surface || warmPaper) {
+                return FromHsv(0.62f, 0.14f, role == RPanel ? 0.13f : 0.10f, c.a);
+            }''')
+
+          # 4. Any text that is not already light becomes near-white in Dark.
+          sub('darktext', 'THEMES_V9_DARK_TEXT',
+              '''if (current == 2 && v < 0.6f) {
+                return FromHsv(h, s * 0.3f, 0.92f, c.a);
+            }
+            return c;''',
+              '''/* THEMES_V9_DARK_TEXT */
+            if (current == 2 && v < 0.82f) {
+                return FromHsv(h, s * 0.25f, 0.94f, c.a);
+            }
+            return c;''')
+
+          # 5. The picker's own controls were cloned from a LIVE card, so Unity fired
+          #    OnEnable on the clone BEFORE it was renamed to FluxOpt*/FluxThemesCard.
+          #    The theme hook recoloured them at that instant, which is the dark slab
+          #    behind every theme button. Restore their original colours after the build.
+          if 'THEMES_V9_RESTORE_FN' not in s:
+              anchor = loose('static void BuildCard(void* label) {').search(s)
+              if not anchor:
+                  report.append('restore-fn: ANCHOR MISSING')
+              else:
+                  fn = '''/* THEMES_V9_RESTORE_FN */
+    // Undo any theming the hooks applied to our own picker while it was being cloned.
+    static void RestoreOwnUi(void* root) {
+        if (!root) {
+            return;
+        }
+        __try {
+            void* arr = ComponentsIn(root, tGraphic);
+            for (size_t i = 0; i < ArrayLen(arr); ++i) {
+                void* g = ArrayAt(arr, i);
+                if (!g || !Alive(g)) {
+                    continue;
+                }
+                auto it = tracked.find(g);
+                if (it == tracked.end()) {
+                    continue;
+                }
+                bool isTmp = IsTmpNs(objectClass(g));
+                int32_t off = isTmp ? fFontColor : fColor;
+                if (off >= 0) {
+                    At<Color>(g, off) = it->second.first;
+                }
+                tracked.erase(it);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[Theme] restore own ui faulted");
+        }
+    }
+
+    '''
+                  s = s[:anchor.start()] + fn + s[anchor.start():]
+                  report.append('restore-fn: applied')
+          else:
+              report.append('restore-fn: already applied')
+
+          # 6. Call it from BuildCard, and drop the stale eight-option comment.
+          sub('buildcard', 'THEMES_V9_BUILD',
+              '''// Eight options across two rows overflow the stock Graphics Quality card. Keep one
+        // compact row; the stock horizontal layout then reserves the same height as every setting.
+        card = CloneOptionCard(srcCard, container, index, "FluxThemesCard", "Themes", Names, NameCount,
+                               NameCount, 'T', options, themeLabels, nullptr);''',
+              '''/* THEMES_V9_BUILD */
+        // Three options fit the stock Graphics Quality row exactly (it ships with three).
+        card = CloneOptionCard(srcCard, container, index, "FluxThemesCard", "Themes", Names, NameCount,
+                               NameCount, 'T', options, themeLabels, nullptr);
+        RestoreOwnUi(card);''')
+
+          # 7. Re-clear the picker after a pick, for the same reason (RecolorAll runs
+          #    over a snapshot that still contains our controls on the first frame).
+          sub('refresh', 'THEMES_V9_REFRESH',
+              '''static void RefreshSelection() {
+        __try {
+            RefreshSelectionUnsafe();''',
+              '''/* THEMES_V9_REFRESH */
+    static void RestoreOwnUi(void* root);
+    static void RefreshSelection() {
+        __try {
+            RestoreOwnUi(card);
+            RefreshSelectionUnsafe();''')
+
+          p.write_text(s, encoding='utf-8')
+          Path('themes-v9-report.txt').write_text('\n'.join(report) + '\n', encoding='utf-8')
+          print('\n'.join(report))
+      - name: Format
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y clang-format >/dev/null 2>&1 || true
+          clang-format -i 2026Patch/src/RR/Patching/Themes.inc || true
+      - name: Commit
+        run: |
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add -A
+          git commit -m "Themes v9: Light/Dark only, dark page background, restore picker colours" || echo "no changes"
+          git push
