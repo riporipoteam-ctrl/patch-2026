@@ -1,0 +1,113 @@
+
+===== LINES 1337-1447 =====
+01337:     // MethodInfo's code-pointer slot. This client's MethodInfo is not laid out with
+01338:     // methodPointer at +0 (hooking +0 gave MH_ERROR_NOT_EXECUTABLE in duo 47433889362).
+01339:     // Pick the slot whose value is executable GameAssembly code and differs across
+01340:     // several void() methods; the invoker slot is shared by identical signatures.
+01341:     static int codeSlot = -1;
+01342:     static bool InGameCode(void* p) {
+01343:         static uintptr_t lo = 0, hi = 0;
+01344:         if (!lo) {
+01345:             auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"GameAssembly.dll"));
+01346:             if (!base) {
+01347:                 return false;
+01348:             }
+01349:             auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+01350:             auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+01351:             lo = base;
+01352:             hi = base + nt->OptionalHeader.SizeOfImage;
+01353:         }
+01354:         auto a = reinterpret_cast<uintptr_t>(p);
+01355:         if (a < lo || a >= hi) {
+01356:             return false;
+01357:         }
+01358:         MEMORY_BASIC_INFORMATION mbi{};
+01359:         if (!VirtualQuery(p, &mbi, sizeof(mbi))) {
+01360:             return false;
+01361:         }
+01362:         return (mbi.Protect &
+01363:                 (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+01364:     }
+01365:     static void FindCodeSlot(void* const* mis, int n) {
+01366:         for (int slot = 0; slot < 12 && codeSlot < 0; ++slot) {
+01367:             bool ok = true;
+01368:             for (int i = 0; i < n && ok; ++i) {
+01369:                 void* v = mis[i] ? reinterpret_cast<void* const*>(mis[i])[slot] : nullptr;
+01370:                 if (!v || !InGameCode(v)) {
+01371:                     ok = false;
+01372:                 }
+01373:                 for (int j = 0; j < i && ok; ++j) {
+01374:                     if (reinterpret_cast<void* const*>(mis[j])[slot] == v) {
+01375:                         ok = false;
+01376:                     }
+01377:                 }
+01378:             }
+01379:             if (ok) {
+01380:                 codeSlot = slot;
+01381:             }
+01382:         }
+01383:         Log("[Theme] MethodInfo code slot=%d", codeSlot);
+01384:     }
+01385:     static bool HookMethod(void* methodInfo, void* callback, void** original, const char* name) {
+01386:         void* target =
+01387:             (methodInfo && codeSlot >= 0) ? reinterpret_cast<void**>(methodInfo)[codeSlot] : nullptr;
+01388:         if (!target) {
+01389:             Log("[Theme] %s not found", name);
+01390:             return false;
+01391:         }
+01392:         auto r = MH_CreateHook(target, callback, original);
+01393:         if (r == MH_OK) {
+01394:             r = MH_EnableHook(target);
+01395:         }
+01396:         if (r != MH_OK) {
+01397:             Log("[Theme] hook %s failed status=%d", name, r);
+01398:         }
+01399:         return r == MH_OK;
+01400:     }
+01401:     static void* TypeOf(void* klass) {
+01402:         return klass ? typeObject(classType(klass)) : nullptr;
+01403:     }
+01404: 
+01405:     // Called once from a main-thread hook after IL2CPP is initialized.
+01406:     static void Start() {
+01407:         if (!apiReady || InterlockedCompareExchange(&started, 1, 0) != 0) {
+01408:             return;
+01409:         }
+01410:         __try {
+01411:             void* core = Image("UnityEngine.CoreModule");
+01412:             void* ui = Image("UnityEngine.UI");
+01413:             void* tmp = Image("Unity.TextMeshPro");
+01414:             if (!core || !ui || !tmp) {
+01415:                 Log("[Theme] images missing core=%d ui=%d tmp=%d", !!core, !!ui, !!tmp);
+01416:                 return;
+01417:             }
+01418:             cObject = classFromName(core, "UnityEngine", "Object");
+01419:             cComponent = classFromName(core, "UnityEngine", "Component");
+01420:             cGameObject = classFromName(core, "UnityEngine", "GameObject");
+01421:             cTransform = classFromName(core, "UnityEngine", "Transform");
+01422:             cRectTransform = classFromName(core, "UnityEngine", "RectTransform");
+01423:             cGraphic = classFromName(ui, "UnityEngine.UI", "Graphic");
+01424:             cImage = classFromName(ui, "UnityEngine.UI", "Image");
+01425:             cRawImage = classFromName(ui, "UnityEngine.UI", "RawImage");
+01426:             cButton = classFromName(ui, "UnityEngine.UI", "Button");
+01427:             cSelectable = classFromName(ui, "UnityEngine.UI", "Selectable");
+01428:             cCanvasRegistry = classFromName(ui, "UnityEngine.UI", "CanvasUpdateRegistry");
+01429:             cTmpText = classFromName(tmp, "TMPro", "TMP_Text");
+01430:             cTmpUgui = classFromName(tmp, "TMPro", "TextMeshProUGUI");
+01431: 
+01432:             fCachedPtr = FieldOffset(cObject, "m_CachedPtr");
+01433:             fColor = FieldOffset(cGraphic, "m_Color");
+01434:             fSprite = FieldOffset(cImage, "m_Sprite");
+01435:             fImageType = FieldOffset(cImage, "m_Type");
+01436:             fFontColor = FieldOffset(cTmpText, "m_fontColor");
+01437:             fFontColor32 = FieldOffset(cTmpText, "m_fontColor32");
+01438:             fText = FieldOffset(cTmpText, "m_text");
+01439: 
+01440:             mGetGameObject = Method(cComponent, "get_gameObject", 0);
+01441:             mGetTransform = Method(cComponent, "get_transform", 0);
+01442:             mGetParent = Method(cTransform, "get_parent", 0);
+01443:             mSetParent = Method(cTransform, "SetParent", 2);
+01444:             mGetSibling = Method(cTransform, "GetSiblingIndex", 0);
+01445:             mSetSibling = Method(cTransform, "SetSiblingIndex", 1);
+01446:             mChildCount = Method(cTransform, "get_childCount", 0);
+01447:             mGetChild = Method(cTransform, "GetChild", 1);
