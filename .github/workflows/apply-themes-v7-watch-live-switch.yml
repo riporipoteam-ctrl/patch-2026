@@ -1,0 +1,84 @@
+name: Apply themes v7 Watch chrome and safe live switch
+on:
+  push:
+    branches: [fix/themes-v7-watch-live-switch]
+    paths: [.github/workflows/apply-themes-v7-watch-live-switch.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/themes-v7-watch-live-switch
+          fetch-depth: 0
+      - name: Apply targeted Themes v7 changes
+        shell: python
+        run: |
+          import re
+          from pathlib import Path
+          p = Path('2026Patch/src/RR/Patching/Themes.inc')
+          s = p.read_text(encoding='utf-8').replace('\r\n', '\n')
+          report = []
+
+          def loose(text):
+              # Match regardless of clang-format spacing/line breaks.
+              return re.compile(r'\s+'.join(re.escape(t) for t in text.split()))
+
+          def sub(label, old, new):
+              global s
+              if 'THEMES_V7_' + label.upper().replace(' ', '_') in s:
+                  report.append(label + ': already applied'); return
+              m = loose(old).search(s)
+              if not m:
+                  report.append(label + ': ANCHOR MISSING'); return
+              s = s[:m.start()] + new + s[m.end():]
+              report.append(label + ': applied')
+
+          sub('keys',
+          'L"bottombar", L"bottom bar", L"footer", L"header", L"panel", L"surface", L"container", L"menu", L"bar"};',
+          '/* THEMES_V7_KEYS */ L"bottombar", L"bottom bar", L"bottomrow", L"bottom row", L"footer", L"header", L"panel", L"surface", L"container", L"menu", L"bar", L"imagetemplate"};')
+
+          sub('tint',
+          'if (sat > 0.10f || v < 0.80f) { return; // only white-tinted artwork\n }',
+          '/* THEMES_V7_TINT: baked Watch chrome can be orange/peach/beige tinted, not only white */\n'
+          '        const bool neutralTint = sat <= 0.18f && v >= 0.72f;\n'
+          '        const bool orangeTint = sat >= 0.18f && v >= 0.45f && (h <= 0.16f || h >= 0.97f);\n'
+          '        if (!neutralTint && !orangeTint) {\n            return;\n        }')
+
+          sub('original',
+          'Color now = At<Color>(g, off), orig = now; if (!isTmp) { NeutralizeBakedSurface(g, orig); } auto it = tracked.find(g); if (it != tracked.end() && Same(now, it->second.second)) { orig = it->second.first; }',
+          'Color now = At<Color>(g, off), orig = now;\n'
+          '        auto it = tracked.find(g);\n'
+          '        // THEMES_V7_ORIGINAL: on a live switch `now` is the previous theme\'s colour;\n'
+          '        // neutralise and remap from the stored original, not the already themed colour.\n'
+          '        if (it != tracked.end() && Same(now, it->second.second)) {\n'
+          '            orig = it->second.first;\n'
+          '        }\n'
+          '        if (!isTmp) {\n'
+          '            NeutralizeBakedSurface(g, orig);\n'
+          '        }')
+
+          p.write_text(s, encoding='utf-8')
+          Path('themes-v7-report.txt').write_text('\n'.join(report) + '\n', encoding='utf-8')
+          print('\n'.join(report))
+      - name: Format and commit source and report
+        shell: bash
+        run: |
+          set -e
+          sudo apt-get update -qq && sudo apt-get install -y clang-format >/dev/null 2>&1 || true
+          clang-format -i 2026Patch/src/RR/Patching/Themes.inc || true
+          git config user.name riporipoteam-ctrl
+          git config user.email 252334652+riporipoteam-ctrl@users.noreply.github.com
+          git add -A 2026Patch/src/RR/Patching/Themes.inc themes-v7-report.txt
+          if git diff --cached --quiet; then
+            echo 'No source changes'
+            exit 0
+          fi
+          git commit -m 'Themes v7: recolour orange-tinted Watch chrome, remap live switches from originals'
+          git push origin HEAD:fix/themes-v7-watch-live-switch
+          if ! grep -q 'ANCHOR MISSING' themes-v7-report.txt; then
+            git push -f origin HEAD:style/themes-v7-build
+          fi

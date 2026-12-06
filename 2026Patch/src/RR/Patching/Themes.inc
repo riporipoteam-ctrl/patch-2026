@@ -573,9 +573,23 @@ namespace Themes {
     static void* mImgSetType = nullptr;
     static std::map<void*, bool> neutralizedSurfaces;
     static bool SurfaceName(void* name) {
-        static const wchar_t* keys[] = {L"background", L"backdrop",   L"navigation", L"navbar", L"nav bar",
-                                        L"bottombar",  L"bottom bar", L"footer",     L"header", L"panel",
-                                        L"surface",    L"container",  L"menu",       L"bar"};
+        static const wchar_t* keys[] = {L"background",
+                                        L"backdrop",
+                                        L"navigation",
+                                        L"navbar",
+                                        L"nav bar",
+                                        /* THEMES_V7_KEYS */ L"bottombar",
+                                        L"bottom bar",
+                                        L"bottomrow",
+                                        L"bottom row",
+                                        L"footer",
+                                        L"header",
+                                        L"panel",
+                                        L"surface",
+                                        L"container",
+                                        L"menu",
+                                        L"bar",
+                                        L"imagetemplate"};
         for (auto k : keys) {
             if (StrHas(name, k)) {
                 return true;
@@ -637,8 +651,11 @@ namespace Themes {
         }
         float h, sat, v;
         ToHsv(tint, h, sat, v);
-        if (sat > 0.10f || v < 0.80f) {
-            return; // only white-tinted artwork
+        /* THEMES_V7_TINT: baked Watch chrome can be orange/peach/beige tinted, not only white */
+        const bool neutralTint = sat <= 0.18f && v >= 0.72f;
+        const bool orangeTint = sat >= 0.18f && v >= 0.45f && (h <= 0.16f || h >= 0.97f);
+        if (!neutralTint && !orangeTint) {
+            return;
         }
         float w, hh;
         SizeOf(g, w, hh);
@@ -690,12 +707,14 @@ namespace Themes {
             return;
         }
         Color now = At<Color>(g, off), orig = now;
-        if (!isTmp) {
-            NeutralizeBakedSurface(g, orig);
-        }
         auto it = tracked.find(g);
+        // THEMES_V7_ORIGINAL: on a live switch `now` is the previous theme's colour;
+        // neutralise and remap from the stored original, not the already themed colour.
         if (it != tracked.end() && Same(now, it->second.second)) {
             orig = it->second.first;
+        }
+        if (!isTmp) {
+            NeutralizeBakedSurface(g, orig);
         }
         int role = isTmp ? RText : RoleOf(g);
         Color mapped = current == 0 ? orig : Map(orig, role, false);
