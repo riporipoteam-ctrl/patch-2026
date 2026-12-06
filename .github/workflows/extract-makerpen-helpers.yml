@@ -12,37 +12,33 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - name: Extract relevant source slices
+      - name: Extract compact source slices
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          p=Path('2026Patch/src/RR/Patching/Themes.inc')
-          s=p.read_text(errors='replace').splitlines()
-          needles=(
-            'performUpdateOriginal','PerformUpdate','pendingPick','static bool Init','static void Init',
-            'Install','Initialize','mFindObjects','mFindAll','cComponent','tComponent','mGetComponents',
-            'className','ClassName','ClassNs','mGetName','GameObjectOf','TransformParent','GetCurrentThreadId'
-          )
-          ranges=[]
-          for i,line in enumerate(s):
-            if any(n.lower() in line.lower() for n in needles):
-              ranges.append((max(0,i-15),min(len(s),i+31)))
-          ranges.sort()
-          merged=[]
-          for a,b in ranges:
-            if merged and a <= merged[-1][1]+2: merged[-1]=(merged[-1][0],max(merged[-1][1],b))
-            else: merged.append((a,b))
-          out=[]
-          for a,b in merged:
-            out.append(f'\n===== LINES {a+1}-{b} =====\n')
-            out.extend(f'{i+1:05d}: {s[i]}\n' for i in range(a,b))
-          Path('makerpen-helper-symbols.txt').write_text(''.join(out))
-          print('ranges',len(merged),'lines',sum(b-a for a,b in merged))
+          s=Path('2026Patch/src/RR/Patching/Themes.inc').read_text(errors='replace').splitlines()
+          def write(name, needles, radius=35):
+            ranges=[]
+            for i,line in enumerate(s):
+              if any(n.lower() in line.lower() for n in needles):
+                ranges.append((max(0,i-radius),min(len(s),i+radius+1)))
+            ranges.sort(); merged=[]
+            for a,b in ranges:
+              if merged and a <= merged[-1][1]+2: merged[-1]=(merged[-1][0],max(merged[-1][1],b))
+              else: merged.append((a,b))
+            out=[]
+            for a,b in merged:
+              out.append(f'\n===== LINES {a+1}-{b} =====\n')
+              out.extend(f'{i+1:05d}: {s[i]}\n' for i in range(a,b))
+            Path(name).write_text(''.join(out))
+          write('makerpen-helper-core.txt',['ComponentsIn','GameObjectOf','ClassName','ClassNs','mFindObjects'],22)
+          write('makerpen-helper-update.txt',['performUpdateOriginal','PerformUpdate','pendingPick'],45)
+          write('makerpen-helper-init.txt',['static bool Init','static void Init','void Init','Themes::Init','MH_CreateHook'],55)
           PY
       - name: Commit extraction
         run: |
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-          git add makerpen-helper-symbols.txt
-          git diff --cached --quiet || git commit -m 'ci: expand Maker Pen helper extraction'
+          git add makerpen-helper-*.txt
+          git diff --cached --quiet || git commit -m 'ci: split compact Maker Pen helper extracts'
           git push
