@@ -16,29 +16,30 @@ jobs:
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          s=Path('2026Patch/src/RR/Patching/Themes.inc').read_text(errors='replace').splitlines()
-          def write(name, needles, radius=35):
-            ranges=[]
+          def extract(src,name,needles,radius):
+            s=Path(src).read_text(errors='replace').splitlines(); ranges=[]
             for i,line in enumerate(s):
-              if any(n.lower() in line.lower() for n in needles):
-                ranges.append((max(0,i-radius),min(len(s),i+radius+1)))
+              if any(n.lower() in line.lower() for n in needles): ranges.append((max(0,i-radius),min(len(s),i+radius+1)))
             ranges.sort(); merged=[]
             for a,b in ranges:
               if merged and a <= merged[-1][1]+2: merged[-1]=(merged[-1][0],max(merged[-1][1],b))
               else: merged.append((a,b))
             out=[]
             for a,b in merged:
-              out.append(f'\n===== LINES {a+1}-{b} =====\n')
+              out.append(f'\n===== {src} LINES {a+1}-{b} =====\n')
               out.extend(f'{i+1:05d}: {s[i]}\n' for i in range(a,b))
             Path(name).write_text(''.join(out))
-          write('makerpen-helper-core.txt',['ComponentsIn','GameObjectOf','ClassName','ClassNs','mFindObjects'],22)
-          write('makerpen-helper-update.txt',['performUpdateOriginal','PerformUpdate','pendingPick'],45)
-          write('makerpen-helper-init.txt',['static bool Init','static void Init','void Init','Themes::Init','MH_CreateHook'],55)
+          t='2026Patch/src/RR/Patching/Themes.inc'
+          extract(t,'makerpen-helper-core.txt',['ComponentsIn','GameObjectOf','ClassName','ClassNs','mFindObjects'],22)
+          extract(t,'makerpen-helper-update.txt',['performUpdateOriginal','PerformUpdate','pendingPick'],45)
+          extract(t,'makerpen-helper-init.txt',['bool Init','void Init','MH_CreateHook','codeSlot'],70)
+          p='2026Patch/src/RR/Patching/Patches.cpp'
+          extract(p,'makerpen-patches-context.txt',['#include "Themes.inc"','#include "DevOnly.inc"','DWORD Initialize','Themes::','DevOnly::'],65)
           PY
       - name: Commit extraction
         run: |
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-          git add makerpen-helper-*.txt
-          git diff --cached --quiet || git commit -m 'ci: split compact Maker Pen helper extracts'
+          git add makerpen-helper-*.txt makerpen-patches-context.txt
+          git diff --cached --quiet || git commit -m 'ci: extract exact Maker Pen startup context'
           git push
