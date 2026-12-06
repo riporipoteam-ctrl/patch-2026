@@ -1,0 +1,38 @@
+name: Extract Maker Pen patch helpers
+on:
+  push:
+    branches: [fix/makerpen-props-grid]
+    paths: ['.github/workflows/extract-makerpen-helpers.yml', 'TRIGGER_MAKERPEN_HELPERS']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Extract relevant source slices
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('2026Patch/src/RR/Patching/Themes.inc')
+          s=p.read_text(errors='replace').splitlines()
+          needles=('component','gameObject','transform','classMethods','methodName','objectClass','OnEnable','Pump','Initialize','findObjects','FindObjects','GetName','get_name','methodParam','invoke','Gate(')
+          keep=set()
+          for i,line in enumerate(s):
+            if any(n.lower() in line.lower() for n in needles):
+              keep.update(range(max(0,i-4),min(len(s),i+9)))
+          out=[]; last=-2
+          for i in sorted(keep):
+            if i>last+1: out.append('\n---\n')
+            out.append(f'{i+1:05d}: {s[i]}\n'); last=i
+          Path('makerpen-helper-symbols.txt').write_text(''.join(out))
+          PY
+      - name: Commit extraction
+        run: |
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add makerpen-helper-symbols.txt
+          git diff --cached --quiet || git commit -m 'ci: persist Maker Pen helper symbol extraction'
+          git push
