@@ -1,0 +1,73 @@
+name: Apply themes v8 contrast and Watch chrome
+on:
+  push:
+    branches: [fix/themes-v8-contrast]
+    paths: [.github/workflows/apply-themes-v8-contrast.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/themes-v8-contrast
+          fetch-depth: 0
+      - name: Apply targeted Themes v8 changes
+        shell: python
+        run: |
+          from pathlib import Path
+          p = Path('2026Patch/src/RR/Patching/Themes.inc')
+          s = p.read_text(encoding='utf-8').replace('\r\n', '\n')
+          marker = '// THEMES_V8_CONTRAST_AND_WATCH_CHROME'
+          if marker in s:
+              print('already applied')
+              raise SystemExit(0)
+
+          # Broaden all-surface detection for the remaining room details / Watch chrome in the
+          # supplied screenshot. These are baked Images and often use generic names.
+          old = 'bool fullWidth = w >= 780.f && h >= 32.f && h <= 380.f;'
+          new = '''// THEMES_V8_CONTRAST_AND_WATCH_CHROME
+              // Watch/This Room/Maker Pen chrome can be narrower than the diagnostic 780px
+              // threshold after Canvas scaling. Keep ordinary thumbnails protected below.
+              bool fullWidth = w >= 620.f && h >= 24.f && h <= 420.f;'''
+          if old not in s:
+              raise SystemExit('fullWidth anchor missing')
+          s = s.replace(old, new, 1)
+
+          # Protect every media-like name, including photos nested beneath generic panels.
+          old = '''StrHas(n, L"thumbnail") || StrHas(n, L"preview") || StrHas(n, L"avatar") ||
+                    StrHas(n, L"portrait") || StrHas(n, L"photo") || StrHas(n, L"icon") || StrHas(n, L"logo") ||'''
+          new = '''StrHas(n, L"thumbnail") || StrHas(n, L"preview") || StrHas(n, L"avatar") ||
+                    StrHas(n, L"portrait") || StrHas(n, L"photo") || StrHas(n, L"snapshot") ||
+                    StrHas(n, L"roomimage") || StrHas(n, L"imagecontent") || StrHas(n, L"icon") ||
+                    StrHas(n, L"logo") ||'''
+          if old not in s:
+              raise SystemExit('media guard anchor missing')
+          s = s.replace(old, new, 1)
+
+          # The remaining orange tab/header/button shells have generic names but retain the
+          # old orange/peach tint. Permit the neutral sprite swap at smaller button sizes while
+          # excluding square media and tiny icons.
+          old = '''return nameSaysSurface && plausible && safeTint && !IsImageContent(image);'''
+          new = '''const bool buttonChrome = nameSaysSurface && w >= 120.f && h >= 22.f && h <= 180.f;
+              return (plausible || buttonChrome) && safeTint && !IsImageContent(image);'''
+          if old not in s:
+              raise SystemExit('surface return anchor missing')
+          s = s.replace(old, new, 1)
+
+          p.write_text(s, encoding='utf-8', newline='\n')
+      - name: Format
+        shell: pwsh
+        run: .\format.ps1
+      - name: Commit source
+        shell: bash
+        run: |
+          set -e
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add 2026Patch/src/RR/Patching/Themes.inc
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "fix(theme): finish Watch chrome and media contrast"
+          git push origin HEAD:fix/themes-v8-contrast
