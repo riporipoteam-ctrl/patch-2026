@@ -1,0 +1,285 @@
+tinted Simple images we swap in one of the game's own
+    // neutral 9-slice panel sprites (captured from the live UI), then the normal tint applies.
+    static void* neutralPanelSprite = nullptr;
+    static void* mImgSetSprite = nullptr;
+    static void* mImgSetType = nullptr;
+    static std::map<void*, bool> neutralizedSurfaces;
+    static bool SurfaceName(void* name) {
+        static const wchar_t* keys[] = {L"background",
+                                        L"backdrop",
+                                        L"navigation",
+                                        L"navbar",
+                                        L"nav bar",
+                                        /* THEMES_V7_KEYS */ L"bottombar",
+                                        L"bottom bar",
+                                        L"bottomrow",
+                                        L"bottom row",
+                                        L"footer",
+                                        L"header",
+                                        L"panel",
+                                        L"surface",
+                                        L"container",
+                                        L"menu",
+                                        L"bar",
+                                        L"imagetemplate"};
+        for (auto k : keys) {
+            if (StrHas(name, k)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    static void FindNeutralPanelSprite(void* arr) {
+        if (neutralPanelSprite || fSprite < 0 || fImageType < 0 || fColor < 0) {
+            return;
+        }
+        if (!mImgSetSprite) {
+            mImgSetSprite = Method(cImage, "set_sprite", 1);
+        }
+        if (!mImgSetType) {
+            mImgSetType = Method(cImage, "set_type", 1);
+        }
+        for (size_t i = 0; i < ArrayLen(arr); ++i) {
+            __try {
+                void* g = ArrayAt(arr, i);
+                if (!g || !Alive(g) || objectClass(g) != cImage) {
+                    continue;
+                }
+                int32_t type = At<int32_t>(g, fImageType);
+                Color c = At<Color>(g, fColor);
+                float h, sat, v;
+                ToHsv(c, h, sat, v);
+                if (type == 1 && sat < 0.08f && v > 0.82f && At<void*>(g, fSprite)) {
+                    float w, hh;
+                    SizeOf(g, w, hh);
+                    if (fabsf(w) < 120.f || fabsf(hh) < 40.f) {
+                        continue; // a real panel, not a tiny chip
+                    }
+                    neutralPanelSprite = At<void*>(g, fSprite);
+                    Log("[Theme] captured neutral panel sprite (%.0fx%.0f)", w, hh);
+                    return;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
+    static void NeutralizeBakedSurface(void* g, const Color& tint) {
+        if (current == 0 || current == 1 || !neutralPanelSprite || !mImgSetSprite) {
+            return;
+        }
+        if (objectClass(g) != cImage || fSprite < 0 || fImageType < 0) {
+            return;
+        }
+        if (neutralizedSurfaces.count(g)) {
+            return;
+        }
+        void* spr = At<void*>(g, fSprite);
+        if (!spr || spr == neutralPanelSprite) {
+            return;
+        }
+        int32_t type = At<int32_t>(g, fImageType);
+        if (type != 0) {
+            return; // only Simple images carry baked full art
+        }
+        float h, sat, v;
+        ToHsv(tint, h, sat, v);
+        /* THEMES_V7_TINT: baked Watch chrome can be orange/peach/beige tinted, not only white */
+        const bool neutralTint = sat <= 0.18f && v >= 0.72f;
+        const bool orangeTint = sat >= 0.18f && v >= 0.45f && (h <= 0.16f || h >= 0.97f);
+        if (!neutralTint && !orangeTint) {
+            return;
+        }
+        float w, hh;
+        SizeOf(g, w, hh);
+        w = fabsf(w);
+        hh = fabsf(hh);
+        // 2026 Watch headers/footers can be very wide but only 40-55 px high.
+        /* THEMES_V8_SHAPES */
+        bool barShape = w >= 400.f && hh >= 20.f && hh <= 420.f;
+        bool panelShape = w >= 320.f && hh >= 160.f;
+        bool buttonShape = w >= 120.f && hh >= 22.f && hh <= 180.f;
+        if (!barShape && !panelShape && !buttonShape) {
+            return;
+        }
+        void* go = GameObjectOf(g);
+        void* name = go ? Call(mGetName, go, {}) : nullptr;
+        void* par = go ? TransformParent(Call(mGoTransform, go, {})) : nullptr;
+        void* parentName = par ? Call(mGetName, par, {}) : nullptr;
+        // Shape is authoritative for full-width bars/panels because the 2026 objects often
+        // use generated names that contain none of the old nav/header keywords.
+        /* THEMES_V8_FULLWIDTH */
+        bool fullWidth = w >= 620.f && (barShape || panelShape);
+        if (!fullWidth && !SurfaceName(name) && !SurfaceName(parentName)) {
+            return;
+        }
+        Call(mImgSetSprite, g, {neutralPanelSprite});
+        if (mImgSetType) {
+            int32_t sliced = 1;
+            Call(mImgSetType, g, {&sliced});
+        }
+        if (neutralizedSurfaces.size() > 2000) {
+            neutralizedSurfaces.clear();
+        }
+        neutralizedSurfaces[g] = true;
+        char nm[96]{};
+        NameAscii(name, nm, 96);
+        Log("[Theme] neutralized baked surface '%s' %.0fx%.0f", nm, w, hh);
+    }
+    // Only TextMeshProUGUI is text; other TMPro graphics (TMP_SubMeshUI) are not TMP_Text
+    // and must never get TMP_Text calls or m_fontColor reads (suspected pick crash).
+    static bool IsTmpNs(void* k) {
+        return !strcmp(ClassNs(k), "TMPro");
+    }
+    static void Remember(void* g, const Color& orig, const Color& applied) {
+        if (tracked.size() > 40000) {
+            tracked.clear();
+        }
+        tracked[g] = {orig, applied};
+    }
+    static void ApplyTo(void* g, bool isTmp) {
+        int32_t off = isTmp ? fFontColor : fColor;
+        if (off < 0 || Skip(g)) {
+            return;
+        }
+        Color now = At<Color>(g, off), orig = now;
+        auto it = tracked.find(g);
+        // THEMES_V7_ORIGINAL: on a live switch `now` is the previous theme's colour;
+        // neutralise and remap from the stored original, not the already themed colour.
+        if (it != tracked.end() && Same(now, it->second.second)) {
+            orig = it->second.first;
+        }
+        if (!isTmp) {
+            NeutralizeBakedSurface(g, orig);
+        }
+        int role = isTmp ? RText : RoleOf(g);
+        Color mapped = current == 0 ? orig : Map(orig, role, false);
+        if (current != 0 && !isTmp && Same(mapped, orig)) {
+            float h, sat, v;
+            ToHsv(orig, h, sat, v);
+            if (sat < 0.06f && v > 0.93f) {
+                float w, hh;
+                SizeOf(g, w, hh);
+                if (w >= 700.f || (w >= 300.f && hh >= 300.f) || (w >= 500.f && hh >= 60.f)) {
+                    float hue = AccentHue();
+                    if (current == 2) {
+                        mapped = FromHsv(0.62f, 0.18f, 0.26f, orig.a); // Dark: slate
+                    } else if (current == 1) {
+                        mapped = orig; // Light: keep
+                    } else if (hue >= 0) {
+                        mapped = FromHsv(hue, 0.42f, 1.0f, orig.a); // colour themes
+                    }
+                }
+            }
+        }
+        if (current == 0 && it == tracked.end()) {
+            return;
+        }
+        if (!Same(mapped, now)) {
+            inSetColor = true;
+            Call(isTmp ? mTmpSetColor : mSetColor, g, {&mapped});
+            inSetColor = false;
+        }
+        if (current == 0) {
+            tracked.erase(g);
+        } else {
+            Remember(g, orig, mapped);
+        }
+    }
+    // One graphic, fault-isolated: a destroyed or odd object skips itself instead of
+    // taking the whole pick (and the game) down.
+    static bool SafeApply(void* g) {
+        __try {
+            if (!Alive(g)) {
+                return true;
+            }
+            void* k = objectClass(g);
+            if (IsTmpNs(k)) {
+                if (k != cTmpUgui) {
+                    return true; // TMP_SubMeshUI etc.
+                }
+                ApplyTo(g, true);
+            } else {
+                ApplyTo(g, false);
+            }
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+    static void RecolorAll() {
+        bool inactive = true; // the whole loaded UI, including closed Watch pages
+        void* arr = Call(mFindObjects, nullptr, {tGraphic, &inactive});
+        size_t n = ArrayLen(arr), faults = 0;
+        FindNeutralPanelSprite(arr);
+        for (size_t i = 0; i < n; ++i) {
+            void* g = ArrayAt(arr, i);
+            if (g && !SafeApply(g)) {
+                if (++faults <= 3) {
+                    Log("[Theme] graphic %zu faulted; skipped", i);
+                }
+            }
+        }
+        // Diagnostics: the big graphics (backgrounds/bars) with their colours, so a theme that
+        // misses one can be fixed from the log.
+        static int diagRuns = 0;
+        if (diagRuns++ < 2) {
+            int logged = 0;
+            for (size_t i = 0; i < n && logged < 60; ++i) {
+                __try {
+                    void* g = ArrayAt(arr, i);
+                    if (!g || !Alive(g) || IsTmpNs(objectClass(g))) {
+                        continue;
+                    }
+                    float w, hh;
+                    SizeOf(g, w, hh);
+                    if (w < 500.f && !(w >= 250.f && hh >= 250.f)) {
+                        continue;
+                    }
+                    void* go = GameObjectOf(g);
+                    void* par = go ? TransformParent(Call(mGoTransform, go, {})) : nullptr;
+                    char nm[64], pn[64];
+                    NameAscii(go ? Call(mGetName, go, {}) : nullptr, nm, 64);
+                    NameAscii(par ? Call(mGetName, par, {}) : nullptr, pn, 64);
+                    Color c = At<Color>(g, fColor);
+                    const char* cls = objectClass(g) == cImage      ? "Image"
+                                      : objectClass(g) == cRawImage ? "RawImage"
+                                                                    : "Graphic";
+                    Log("[Theme] big %s '%s' (in '%s') %.0fx%.0f role=%d col=%.2f,%.2f,%.2f,%.2f", cls, nm,
+                        pn, w, hh, RoleOf(g), c.r, c.g, c.b, c.a);
+                    ++logged;
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                }
+            }
+        }
+        Log("[Theme] recoloured %zu graphics for '%s' (%zu faults)", n, Names[current], faults);
+    }
+
+    // ---- the Settings card ---------------------------------------------------------
+    static void SetText(void* tmp, const char* text) {
+        if (tmp) {
+            Call(mTmpSetText, tmp, {Str(text)});
+        }
+    }
+    static void SetName(void* obj, const char* name) {
+        Call(mSetName, obj, {Str(name)});
+    }
+    static void* Clone(void* obj) {
+        return Call(mClone, nullptr, {obj});
+    }
+    static std::vector<void*> themeLabels;
+    static std::vector<Color> themeLabelBase;
+    static bool loggedOption = false;
+    // Selection = the option's own indicator child (named like Selected/Check/Dot/Mark/Indicator)
+    // shown only on the current option, plus an accent label. Backgrounds are never painted
+    // (painting the first graphic gave solid ugly buttons).
+    static bool IsIndicator(void* name) {
+        return StrHas(name, L"select") || StrHas(name, L"check") || StrHas(name, L"indicator") ||
+               StrHas(name, L"dot") || StrHas(name, L"mark") || StrHas(name, L"radio") ||
+               StrHas(name, L"active");
+    }
+    static void RefreshSelectionUnsafe();
+    static void RefreshSelectionUnsafe() {
+        Color on = current == 0 ? Color{0.91f, 0.36f, 0.18f, 1} : Map({0.91f, 0.36f, 0.18f, 1}, RPlain, true);
+        for (size_t i = 0; i < options.size(); ++i) {
+            void* opt = options[i];
+       

@@ -1,0 +1,248 @@
+      if (len >= 9) {
+                        wchar_t tag = w[7];
+                        int idx = 0;
+                        for (int32_t i = 8; i < len && w[i] >= L'0' && w[i] <= L'9'; ++i) {
+                            idx = idx * 10 + (w[i] - L'0');
+                        }
+                        if (tag == L'T') {
+                            if (idx < NameCount) {
+                                pendingPick = idx;
+                            }
+                        } else {
+                            DevOnly::Click(char(tag), idx);
+                        }
+                    }
+                    return; // our own option: no game action attached
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        buttonPressOriginal(button, method);
+    }
+    // Main-thread pump (CanvasUpdateRegistry.PerformUpdate, once per rendered frame).
+    // Only checks two flags; builds the card / applies a pick the frame after the event,
+    // outside the activation pass where hierarchy changes are not allowed.
+    static void PerformUpdate(void* instance, void* method) {
+        performUpdateOriginal(instance, method);
+        if (!active) {
+            return;
+        }
+        if (pendingLabel) {
+            void* label = pendingLabel;
+            pendingLabel = nullptr;
+            __try {
+                if (Alive(label) && (!card || !Alive(card))) {
+                    BuildCard(label);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                Log("[Theme] card build fault");
+            }
+        }
+        __try {
+            DevOnly::Pump();
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[Owner] pump fault");
+        }
+        if (pendingPick >= 0) {
+            int pick = pendingPick;
+            pendingPick = -1;
+            bool fromUser = pick < 100;
+            if (!fromUser) {
+                pick -= 100;
+            }
+            __try {
+                if (pick < 0 || pick >= NameCount) {
+                    Log("[Theme] invalid pick %d", pick);
+                    return;
+                }
+                current = pick;
+                if (fromUser) {
+                    Save();
+                }
+                // RecolorAll owns only its managed array for this frame and fault-isolates every item.
+                // Do not mutate/destroy the picker hierarchy during the sweep.
+                RecolorAll();
+                Log("[Theme] recolour done");
+                RefreshSelection();
+                Log("[Theme] picked '%s'", Names[current]);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                Log("[Theme] pick fault");
+            }
+        }
+    }
+
+    // ---- setup -------------------------------------------------------------------
+    static bool ResolveApi() {
+        domainGet = reinterpret_cast<decltype(domainGet)>(Api(19));
+        assemblyOpen = reinterpret_cast<decltype(assemblyOpen)>(Api(142));
+        assemblyImage = reinterpret_cast<decltype(assemblyImage)>(Api(15));
+        classFromName = reinterpret_cast<decltype(classFromName)>(Api(104));
+        fieldFromName = reinterpret_cast<decltype(fieldFromName)>(Api(86));
+        runtimeInvoke = reinterpret_cast<decltype(runtimeInvoke)>(Api(125));
+        classType = reinterpret_cast<decltype(classType)>(Api(89));
+        typeObject = reinterpret_cast<decltype(typeObject)>(Api(116));
+        methodIsGeneric =
+            reinterpret_cast<decltype(methodIsGeneric)>(Api(RR::Methods::Unity::ApiMethodIsGeneric));
+        methodParamCount =
+            reinterpret_cast<decltype(methodParamCount)>(Api(RR::Methods::Unity::ApiMethodParamCount));
+        apiReady = domainGet && assemblyOpen && assemblyImage && classFromName && fieldFromName &&
+                   runtimeInvoke && classType && typeObject && methodIsGeneric && methodParamCount;
+        if (!apiReady) {
+            Log("[Theme] il2cpp API gates unavailable; themes disabled");
+        }
+        return apiReady;
+    }
+    // MethodInfo's code-pointer slot. This client's MethodInfo is not laid out with
+    // methodPointer at +0 (hooking +0 gave MH_ERROR_NOT_EXECUTABLE in duo 47433889362).
+    // Pick the slot whose value is executable GameAssembly code and differs across
+    // several void() methods; the invoker slot is shared by identical signatures.
+    static int codeSlot = -1;
+    static bool InGameCode(void* p) {
+        static uintptr_t lo = 0, hi = 0;
+        if (!lo) {
+            auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"GameAssembly.dll"));
+            if (!base) {
+                return false;
+            }
+            auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+            auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+            lo = base;
+            hi = base + nt->OptionalHeader.SizeOfImage;
+        }
+        auto a = reinterpret_cast<uintptr_t>(p);
+        if (a < lo || a >= hi) {
+            return false;
+        }
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(p, &mbi, sizeof(mbi))) {
+            return false;
+        }
+        return (mbi.Protect &
+                (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+    }
+    static void FindCodeSlot(void* const* mis, int n) {
+        for (int slot = 0; slot < 12 && codeSlot < 0; ++slot) {
+            bool ok = true;
+            for (int i = 0; i < n && ok; ++i) {
+                void* v = mis[i] ? reinterpret_cast<void* const*>(mis[i])[slot] : nullptr;
+                if (!v || !InGameCode(v)) {
+                    ok = false;
+                }
+                for (int j = 0; j < i && ok; ++j) {
+                    if (reinterpret_cast<void* const*>(mis[j])[slot] == v) {
+                        ok = false;
+                    }
+                }
+            }
+            if (ok) {
+                codeSlot = slot;
+            }
+        }
+        Log("[Theme] MethodInfo code slot=%d", codeSlot);
+    }
+    static bool HookMethod(void* methodInfo, void* callback, void** original, const char* name) {
+        void* target =
+            (methodInfo && codeSlot >= 0) ? reinterpret_cast<void**>(methodInfo)[codeSlot] : nullptr;
+        if (!target) {
+            Log("[Theme] %s not found", name);
+            return false;
+        }
+        auto r = MH_CreateHook(target, callback, original);
+        if (r == MH_OK) {
+            r = MH_EnableHook(target);
+        }
+        if (r != MH_OK) {
+            Log("[Theme] hook %s failed status=%d", name, r);
+        }
+        return r == MH_OK;
+    }
+    static void* TypeOf(void* klass) {
+        return klass ? typeObject(classType(klass)) : nullptr;
+    }
+
+    // Called once from a main-thread hook after IL2CPP is initialized.
+    static void Start() {
+        if (!apiReady || InterlockedCompareExchange(&started, 1, 0) != 0) {
+            return;
+        }
+        __try {
+            void* core = Image("UnityEngine.CoreModule");
+            void* ui = Image("UnityEngine.UI");
+            void* tmp = Image("Unity.TextMeshPro");
+            if (!core || !ui || !tmp) {
+                Log("[Theme] images missing core=%d ui=%d tmp=%d", !!core, !!ui, !!tmp);
+                return;
+            }
+            cObject = classFromName(core, "UnityEngine", "Object");
+            cComponent = classFromName(core, "UnityEngine", "Component");
+            cGameObject = classFromName(core, "UnityEngine", "GameObject");
+            cTransform = classFromName(core, "UnityEngine", "Transform");
+            cRectTransform = classFromName(core, "UnityEngine", "RectTransform");
+            cGraphic = classFromName(ui, "UnityEngine.UI", "Graphic");
+            cImage = classFromName(ui, "UnityEngine.UI", "Image");
+            cRawImage = classFromName(ui, "UnityEngine.UI", "RawImage");
+            cButton = classFromName(ui, "UnityEngine.UI", "Button");
+            cSelectable = classFromName(ui, "UnityEngine.UI", "Selectable");
+            cCanvasRegistry = classFromName(ui, "UnityEngine.UI", "CanvasUpdateRegistry");
+            cTmpText = classFromName(tmp, "TMPro", "TMP_Text");
+            cTmpUgui = classFromName(tmp, "TMPro", "TextMeshProUGUI");
+
+            fCachedPtr = FieldOffset(cObject, "m_CachedPtr");
+            fColor = FieldOffset(cGraphic, "m_Color");
+            fSprite = FieldOffset(cImage, "m_Sprite");
+            fImageType = FieldOffset(cImage, "m_Type");
+            fFontColor = FieldOffset(cTmpText, "m_fontColor");
+            fFontColor32 = FieldOffset(cTmpText, "m_fontColor32");
+            fText = FieldOffset(cTmpText, "m_text");
+
+            mGetGameObject = Method(cComponent, "get_gameObject", 0);
+            mGetTransform = Method(cComponent, "get_transform", 0);
+            mGetParent = Method(cTransform, "get_parent", 0);
+            mSetParent = Method(cTransform, "SetParent", 2);
+            mGetSibling = Method(cTransform, "GetSiblingIndex", 0);
+            mSetSibling = Method(cTransform, "SetSiblingIndex", 1);
+            mChildCount = Method(cTransform, "get_childCount", 0);
+            mGetChild = Method(cTransform, "GetChild", 1);
+            mGoTransform = Method(cGameObject, "get_transform", 0);
+            mSetActive = Method(cGameObject, "SetActive", 1);
+            mGetComponents = Method(cGameObject, "GetComponentsInternal", 6);
+            mAddComponent = Method(cGameObject, "AddComponent", 1);
+            mSetName = Method(cObject, "set_name", 1);
+            mGetName = Method(cObject, "get_name", 0);
+            mClone = Method(cObject, "Internal_CloneSingle", 1);
+            mDestroy = Method(cObject, "Destroy", 1);
+            mDestroyImmediate = Method(cObject, "DestroyImmediate", 1);
+            mFindObjects = Method(cObject, "FindObjectsOfType", 2);
+            mTmpSetText = Method(cTmpText, "set_text", 1);
+            mTmpSetColor = Method(cTmpText, "set_color", 1);
+            mSetColor = Method(cGraphic, "set_color", 1);
+            mGetRect = Method(cRectTransform, "get_rect", 0);
+            mRawGetTexture = Method(cRawImage, "get_texture", 0);
+            Log("[Theme] rect=%d rawtex=%d", !!mGetRect, !!mRawGetTexture);
+            mSetTransition = Method(cSelectable, "set_transition", 1);
+            tGraphic = TypeOf(cGraphic);
+            tComponent = TypeOf(cComponent);
+            tTmpText = TypeOf(cTmpText);
+            tButton = TypeOf(cButton);
+
+            Log("[Theme] resolved fields color=%d fontColor=%d text=%d cached=%d imageType=%d", fColor,
+                fFontColor, fText, fCachedPtr, fImageType);
+            bool methodsOk = mGetGameObject && mGetTransform && mGetParent && mSetParent && mGetSibling &&
+                             mSetSibling && mChildCount && mGetChild && mGoTransform && mSetActive &&
+                             mGetComponents && mAddComponent && mSetName && mGetName && mClone && mDestroy &&
+                             mDestroyImmediate && mFindObjects && mTmpSetText && mTmpSetColor && mSetColor &&
+                             mSetTransition && tGraphic && tComponent && tTmpText && tButton && fColor >= 0 &&
+                             fFontColor >= 0 && fText >= 0 && fCachedPtr >= 0;
+            if (!methodsOk) {
+                Log("[Theme] missing: go=%d tr=%d par=%d setp=%d gsib=%d ssib=%d cc=%d gc=%d gotr=%d act=%d "
+                    "comps=%d add=%d "
+                    "name=%d gname=%d clone=%d des=%d desi=%d find=%d tmpset=%d tmpcol=%d col=%d trans=%d",
+                    !!mGetGameObject, !!mGetTransform, !!mGetParent, !!mSetParent, !!mGetSibling,
+                    !!mSetSibling, !!mChildCount, !!mGetChild, !!mGoTransform, !!mSetActive, !!mGetComponents,
+                    !!mAddComponent, !!mSetName, !!mGetName, !!mClone, !!mDestroy, !!mDestroyImmediate,
+                    !!mFindObjects, !!mTmpSetText, !!mTmpSetColor, !!mSetColor, !!mSetTransition);
+                return;
+            }
+            Load();
+            {
+                voi

@@ -1,0 +1,296 @@
+} else if (i == 1) {
+            r = x;
+            g = c;
+        } else if (i == 2) {
+            g = c;
+            b = x;
+        } else if (i == 3) {
+            g = x;
+            b = c;
+        } else if (i == 4) {
+            r = x;
+            b = c;
+        } else {
+            r = c;
+            b = x;
+        }
+        return {r + m, g + m, b + m, a};
+    }
+    static float AccentHue() {
+        switch (current) {
+        case 3:
+            return 0.565f; // Flux Rec logo blue
+        case 4:
+            return fmodf(float(GetTickCount64() % 1000000) * 0.00006f, 1.f); // Animated: hue drifts over time
+        case 5:
+            return 0.76f;
+        case 6:
+            return 0.38f;
+        case 7:
+            return 0.9f;
+        default:
+            return -1.f;
+        }
+    }
+    static bool IsAccent(const Color& c) {
+        float h, s, v;
+        ToHsv(c, h, s, v);
+        return s >= 0.35f && v >= 0.35f && (h <= 0.14f || h >= 0.95f);
+    }
+    // Graphic roles: how a colour is themed.
+    enum Role { RPlain = 0, RIcon = 1, RPanel = 2, RText = 3 };
+    // accentOnly: used for the game's own runtime colour writes, which must stay idempotent.
+    static Color Map(const Color& c, int role, bool accentOnly) {
+        float h, s, v;
+        ToHsv(c, h, s, v);
+        if (role == RIcon && s < 0.03f && v > 0.97f) {
+            return c; // white-tinted full-colour icons
+        }
+        float hue = AccentHue();
+        if (s >= 0.35f && v >= 0.35f && (h <= 0.14f || h >= 0.95f)) {
+            return hue < 0 ? c : FromHsv(hue, s * 0.95f, v, c.a);
+        }
+        if (accentOnly) {
+            return c;
+        }
+        if (role == RText) {
+            // Text is never treated as a surface (that made white labels vanish in Dark).
+            // Dark: dark/mid ink becomes near-white; light text stays as it is.
+            if (current == 2 && v < 0.6f) {
+                return FromHsv(h, s * 0.3f, 0.92f, c.a);
+            }
+            return c;
+        }
+        bool surface = s < 0.3f && v > 0.72f, ink = v < 0.38f;
+        if (current == 2) { // Dark: panels/buttons (9-slice sprites included) go dark slate
+            if (surface) {
+                return FromHsv(0.62f, 0.14f, role == RPanel ? 0.12f + (1 - v) * 0.9f : 0.10f + (1 - v) * 0.9f,
+                               c.a);
+            }
+            if (ink) {
+                return role == RIcon ? FromHsv(h, s * 0.3f, 0.92f - v * 0.3f, c.a)
+                                     : c; // dark icons go light; dark bars stay dark
+            }
+            return FromHsv(h, s * 0.5f, 0.62f - (v - 0.38f) * 0.6f, c.a);
+        }
+        if (current == 1) {
+            return surface ? FromHsv(h, s * 0.15f, (std::min)(1.f, v + 0.05f), c.a) : c; // Light
+        }
+        if (hue >= 0) {
+            // Colour themes cover everything: surfaces become a clear light tint of the theme
+            // colour (dark ink stays readable on them); greys/mid tones shift hue too.
+            if (surface) {
+                return FromHsv(hue, role == RPanel ? 0.30f : 0.22f,
+                               (std::min)(v, role == RPanel ? 0.90f : 0.95f), c.a);
+            }
+            if (!ink && s < 0.35f) {
+                return FromHsv(hue, (std::max)(s, 0.40f), v, c.a);
+            }
+            if (ink && role != RIcon) {
+                return FromHsv(hue, 0.55f, (std::max)(v, 0.16f), c.a); // dark bars: deep theme colour
+            }
+        }
+        return c;
+    }
+    static bool Same(const Color& a, const Color& b) {
+        return fabsf(a.r - b.r) < 0.004f && fabsf(a.g - b.g) < 0.004f && fabsf(a.b - b.b) < 0.004f &&
+               fabsf(a.a - b.a) < 0.004f;
+    }
+
+    // ---- persistence ---------------------------------------------------------
+    static std::wstring ThemeFile() {
+        wchar_t base[MAX_PATH]{};
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+        std::wstring dir = (n && n < MAX_PATH) ? std::wstring(base) + L"\\FluxRec" : L".";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        return dir + L"\\theme.txt";
+    }
+    // Reads the saved theme. Logs where it looked and what it found, so a theme that
+    // does not apply can be traced from the log (duo runs showed 'Default' with a seeded file).
+    static void Load() {
+        std::wstring path = ThemeFile();
+        FILE* f = _wfsopen(path.c_str(), L"r", _SH_DENYNO);
+        if (!f) {
+            Log("[Theme] no theme file at %ls (errno=%d); theme stays Default", path.c_str(), errno);
+            return;
+        }
+        char buf[64]{};
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) {
+            buf[--n] = 0;
+        }
+        bool matched = false;
+        for (int i = 0; i < NameCount; ++i) {
+            if (!_stricmp(buf, Names[i])) {
+                current = i;
+                matched = true;
+            }
+        }
+        Log("[Theme] read '%s' from %ls -> %s", buf, path.c_str(),
+            matched ? "applied" : "unknown name, theme stays Default");
+    }
+    static void Save() {
+        FILE* f = _wfsopen(ThemeFile().c_str(), L"w", _SH_DENYNO);
+        if (!f) {
+            return;
+        }
+        fputs(Names[current], f);
+        fclose(f);
+    }
+
+    // ---- recolour ---------------------------------------------------------------
+    // RawImage is photos/room images/avatars, except full-screen backgrounds (the Watch's
+    // tiled logo pattern), which are recognised by their GameObject name and themed as panels.
+    // THEMES_V4_SAFE_UI: protect generated Flux controls, thumbnails and photos from the global sweep.
+    static std::map<void*, int> rawKind; // RawImage -> 0 photo, 1 background
+    static bool NameLooksLikeContent(void* name) {
+        static const wchar_t* keys[] = {L"thumbnail",
+                                        L"preview",
+                                        L"photo",
+                                        L"avatar",
+                                        L"portrait",
+                                        L"screenshot",
+                                        L"roomimage",
+                                        L"room image",
+                                        /* THEMES_V8_MEDIA */ L"profileimage",
+                                        L"profile image",
+                                        L"iconimage",
+                                        L"itemimage",
+                                        L"snapshot",
+                                        L"imagecontent",
+                                        L"itemthumb",
+                                        L"cardimage",
+                                        L"item image",
+                                        L"inventionimage",
+                                        L"imagecontainer"};
+        for (auto k : keys) {
+            if (StrHas(name, k)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    static bool IsOwnUi(void* graphic) {
+        void* go = GameObjectOf(graphic);
+        void* t = go ? Call(mGoTransform, go, {}) : nullptr;
+        for (int depth = 0; t && depth < 12; ++depth, t = TransformParent(t)) {
+            void* n = Call(mGetName, GameObjectOf(t), {});
+            if (StrStarts(n, L"FluxThemesCard") || StrStarts(n, L"FluxOpt")) {
+                return true;
+            }
+        }
+        return false;
+    }
+    static bool NameLooksLikeBackground(void* name);
+
+    static bool IsImageContent(void* graphic) {
+        if (objectClass(graphic) != cImage) {
+            return false;
+        }
+        void* go = GameObjectOf(graphic);
+        void* name = go ? Call(mGetName, go, {}) : nullptr;
+        void* par = go ? TransformParent(Call(mGoTransform, go, {})) : nullptr;
+        void* pn = par ? Call(mGetName, GameObjectOf(par), {}) : nullptr;
+        if (NameLooksLikeContent(name) || NameLooksLikeContent(pn)) {
+            return true;
+        }
+        // THEMES_V6_SURFACE_GUARD: large background/fill surfaces are chrome,
+        // not photos. Without this they were skipped and stayed beige/orange.
+        if (NameLooksLikeBackground(name) || StrHas(name, L"fill")) {
+            return false;
+        }
+        float w, h;
+        SizeOf(graphic, w, h);
+        w = fabsf(w);
+        h = fabsf(h);
+        int32_t type = fImageType >= 0 ? At<int32_t>(graphic, fImageType) : 0;
+        // Large non-sliced near-square images are visual content, not chrome.
+        return type == 0 && w >= 96.f && h >= 96.f && w / h > 0.55f && w / h < 1.82f;
+    }
+    static int rawLogged = 0;
+    static bool NameLooksLikeBackground(void* name) {
+        static const wchar_t* keys[] = {L"Background", L"background", L"BG",       L"Bg",
+                                        L"Tiling",     L"Pattern",    L"Backdrop", L"Panel"};
+        for (auto k : keys) {
+            if (StrHas(name, k)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    static int skipLogged = 0; // THEMES_V6_SKIP_LOG
+    static void LogSkippedBig(void* graphic) {
+        if (skipLogged >= 40 || current == 0) {
+            return;
+        }
+        float w = 0, h = 0;
+        SizeOf(graphic, w, h);
+        if (fabsf(w) < 300.f && fabsf(h) < 300.f) {
+            return;
+        }
+        void* go = GameObjectOf(graphic);
+        void* nm = go ? Call(mGetName, go, {}) : nullptr;
+        char buf[96]{};
+        NameAscii(nm, buf, 96);
+        ++skipLogged;
+        Log("[Theme] skipped big image '%s' %.0fx%.0f", buf, fabsf(w), fabsf(h));
+    }
+
+    static bool Skip(void* graphic) {
+        if (IsOwnUi(graphic)) {
+            return true;
+        }
+        void* k = objectClass(graphic);
+        if (k == cImage && IsImageContent(graphic)) {
+            LogSkippedBig(graphic);
+            return true;
+        }
+        if (k != cRawImage) {
+            return false;
+        }
+        auto it = rawKind.find(graphic);
+        if (it != rawKind.end()) {
+            return it->second == 0;
+        }
+        if (rawKind.size() > 4000) {
+            rawKind.clear();
+        }
+        void* go = GameObjectOf(graphic);
+        void* name = go ? Call(mGetName, go, {}) : nullptr;
+        int kind = NameLooksLikeBackground(name) ? 1 : 0;
+        if (!kind && mRawGetTexture) {
+            // Generic names ("Raw Image"): decide by the texture (tiling/pattern/bg textures).
+            void* tex = Call(mRawGetTexture, graphic, {});
+            void* tn = tex ? Call(mGetName, tex, {}) : nullptr;
+            if (NameLooksLikeBackground(tn) || StrHas(tn, L"tile") || StrHas(tn, L"logo_pattern")) {
+                kind = 1;
+            }
+        }
+        rawKind[graphic] = kind;
+        if (rawLogged < 40 && name) {
+            ++rawLogged;
+            char buf[128]{};
+            int32_t len = (std::min)(At<int32_t>(name, 0x10), 120);
+            const wchar_t* w = reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14);
+            for (int32_t i = 0; i < len; ++i) {
+                buf[i] = w[i] < 128 ? char(w[i]) : '?';
+            }
+            Log("[Theme] RawImage '%s' -> %s", buf, kind ? "background" : "photo (kept)");
+        }
+        return kind == 0;
+    }
+    // Image with a sprite: Sliced/Tiled (9-slice) = panel or button background; Simple/Filled = icon.
+    static int RoleOf(void* graphic) {
+        if (objectClass(graphic) == cRawImage) {
+            return RPanel;
+        }
+        if (objectClass(graphic) != cImage || fSprite < 0 || At<void*>(graphic, fSprite) == nullptr) {
+            return RPlain;
+        }
+        int32_t type = fImageType >= 0 ? At<int32_t>(graphic, fImageType) : 0;
+        return (type == 1 || type == 2) ? RPanel : RIcon;
+    }
+    // Some large Watch/Home surfaces (bottom nav bar, Home panel) are orange/beige INSIDE
+    // the sprite artwork. A tint multiplies, so it can only darken that art, never turn it
+    // blue. For those big white-
