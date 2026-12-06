@@ -19,113 +19,103 @@ jobs:
         run: |
           from pathlib import Path
           p = Path('2026Patch/src/RR/Patching/Themes.inc')
-          s = p.read_text(encoding='utf-8')
+          s = p.read_text(encoding='utf-8').replace('\r\n', '\n')
+          report = []
 
-          old = '''    static bool SurfaceName(void* name) {
+          def sub(label, old, new):
+              global s
+              if new in s:
+                  report.append(label + ': already applied')
+                  return
+              if old not in s:
+                  report.append(label + ': ANCHOR MISSING')
+                  raise SystemExit(label + ' anchor missing')
+              s = s.replace(old, new, 1)
+              report.append(label + ': applied')
+
+          sub('SurfaceName keys',
+          '''    static bool SurfaceName(void* name) {
         static const wchar_t* keys[] = {L"background", L"backdrop",   L"navigation", L"navbar", L"nav bar",
                                         L"bottombar",  L"bottom bar", L"footer",     L"header", L"panel",
-                                        L"surface",    L"container",  L"menu",       L"bar"};'''
-          new = '''    static bool SurfaceName(void* name) {
-        // Watch and Maker Pen use generated names (BottomRow, BackgroundFill,
+                                        L"surface",    L"container",  L"menu",       L"bar"};''',
+          '''    static bool SurfaceName(void* name) {
+        // THEMES_V7: Watch and Maker Pen use generated names (BottomRow, BackgroundFill,
         // ImageTemplate) as well as the older nav/header names.
         static const wchar_t* keys[] = {L"background", L"backdrop",   L"navigation", L"navbar", L"nav bar",
                                         L"bottombar",  L"bottom bar", L"bottomrow",  L"bottom row",
                                         L"footer",     L"header",     L"panel",      L"surface",
-                                        L"container",  L"menu",       L"bar",        L"imagetemplate"};'''
-          if old not in s:
-              raise SystemExit('SurfaceName anchor missing')
-          s = s.replace(old, new, 1)
+                                        L"container",  L"menu",       L"bar",        L"imagetemplate"};''')
 
-          old = '''        float h, sat, v;
+          sub('tint gate',
+          '''        float h, sat, v;
         ToHsv(tint, h, sat, v);
         if (sat > 0.10f || v < 0.80f) {
             return; // only white-tinted artwork
         }
-        float w, hh;'''
-          new = '''        float h, sat, v;
+        float w, hh;''',
+          '''        float h, sat, v;
         ToHsv(tint, h, sat, v);
-        // Baked Watch chrome is not consistently white-tinted. Some screens use
-        // opaque orange/peach/beige tints, so the old white-only gate left the
-        // exact header, footer and tab bars visible in colour themes.
+        // THEMES_V7: baked Watch chrome is not consistently white-tinted. Some screens use
+        // opaque orange/peach/beige tints, so the old white-only gate left the exact
+        // header, footer and tab bars orange in colour themes.
         const bool neutralTint = sat <= 0.18f && v >= 0.72f;
         const bool orangeTint = sat >= 0.18f && v >= 0.45f && (h <= 0.16f || h >= 0.97f);
         if (!neutralTint && !orangeTint) {
             return;
         }
-        float w, hh;'''
-          if old not in s:
-              raise SystemExit('tint gate anchor missing')
-          s = s.replace(old, new, 1)
+        float w, hh;''')
 
-          old = '''        bool fullWidth = w >= 780.f;
+          sub('surface selection',
+          '''        bool fullWidth = w >= 780.f;
         if (!fullWidth && !SurfaceName(name) && !SurfaceName(parentName)) {
             return;
-        }'''
-          new = '''        bool fullWidth = w >= 780.f;
+        }''',
+          '''        bool fullWidth = w >= 780.f;
         const bool namedSurface = SurfaceName(name) || SurfaceName(parentName);
         // Full-width bars are authoritative. Narrower Watch tab rows still need
         // a chrome name so ordinary orange icons are never replaced.
         if (!fullWidth && !namedSurface) {
             return;
-        }'''
-          if old not in s:
-              raise SystemExit('surface selection anchor missing')
-          s = s.replace(old, new, 1)
+        }''')
 
-          old = '''    static void ApplyTo(void* g, bool isTmp) {
-        int32_t off = isTmp ? fFontColor : fColor;
-        if (off < 0 || Skip(g)) {
-            return;
-        }
-        Color now = At<Color>(g, off), orig = now;
+          sub('ApplyTo original colour before neutralise',
+          '''        Color now = At<Color>(g, off), orig = now;
         if (!isTmp) {
             NeutralizeBakedSurface(g, orig);
         }
-        auto it = tracked.find(g);'''
-          new = '''    static void ApplyTo(void* g, bool isTmp) {
-        int32_t off = isTmp ? fFontColor : fColor;
-        if (off < 0 || Skip(g)) {
-            return;
-        }
-        Color now = At<Color>(g, off), orig = now;
         auto it = tracked.find(g);
-        // On a live theme switch, `now` is the colour applied by the previous
-        // theme. Neutralisation and remapping must use the stored original or
-        // Pink/Green can repeatedly remap an already themed colour.
+        if (it != tracked.end() && Same(now, it->second.second)) {
+            orig = it->second.first;
+        }
+        int role = isTmp ? RText : RoleOf(g);''',
+          '''        Color now = At<Color>(g, off), orig = now;
+        auto it = tracked.find(g);
+        // THEMES_V7: on a live theme switch `now` is the colour the previous theme applied.
+        // Neutralisation and remapping must use the stored original, otherwise Pink/Green
+        // keep remapping an already themed colour.
         if (it != tracked.end() && Same(now, it->second.second)) {
             orig = it->second.first;
         }
         if (!isTmp) {
             NeutralizeBakedSurface(g, orig);
-        }'''
-          if old not in s:
-              raise SystemExit('ApplyTo anchor missing')
-          s = s.replace(old, new, 1)
-
-          old = '''        auto it = tracked.find(g);
-        if (it != tracked.end() && Same(now, it->second.second)) {
-            orig = it->second.first;
         }
-        int role = isTmp ? RText : RoleOf(g);'''
-          # The block now occurs immediately before neutralisation; delete only
-          # the remaining duplicate directly after it.
-          idx = s.find(new)
-          dup = s.find(old, idx + len(new))
-          if dup < 0:
-              raise SystemExit('duplicate original-colour block missing')
-          s = s[:dup] + '''        int role = isTmp ? RText : RoleOf(g);''' + s[dup + len(old):]
+        int role = isTmp ? RText : RoleOf(g);''')
 
           p.write_text(s, encoding='utf-8')
-          print('Themes v7 patch applied')
+          Path('themes-v7-report.txt').write_text('\n'.join(report) + '\n', encoding='utf-8')
+          print('\n'.join(report))
       - name: Format and commit source
+        if: always()
         shell: bash
         run: |
           set -e
           sudo apt-get update -qq && sudo apt-get install -y clang-format >/dev/null 2>&1 || true
-          clang-format -i 2026Patch/src/RR/Patching/Themes.inc || true
+          if grep -q THEMES_V7 2026Patch/src/RR/Patching/Themes.inc; then
+            clang-format -i 2026Patch/src/RR/Patching/Themes.inc || true
+          fi
           git config user.name riporipoteam-ctrl
           git config user.email 252334652+riporipoteam-ctrl@users.noreply.github.com
-          git add 2026Patch/src/RR/Patching/Themes.inc
+          git add -A 2026Patch/src/RR/Patching/Themes.inc themes-v7-report.txt
           if git diff --cached --quiet; then
             echo 'No source changes'
             exit 0
