@@ -396,7 +396,7 @@ namespace Themes {
         bool matched = false;
         for (int i = 0; i < NameCount; ++i) {
             if (!_stricmp(buf, Names[i])) {
-                current = i;
+                // Themes removed by the owner (2026-12-06): the saved pick is ignored, stock look only.
                 matched = true;
             }
         }
@@ -1133,6 +1133,10 @@ namespace Themes {
 #include "DevOnly.inc"
 
     static void BuildCard(void* label) {
+        // Owner request 2026-12-06: no Themes card and no Flux Rec Plus card in Settings.
+        if (label) {
+            return;
+        }
         void* srcCard = SourceCard(label);
         if (!srcCard) {
             Log("[Theme] Graphics Quality card not found");
