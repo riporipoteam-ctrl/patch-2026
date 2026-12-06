@@ -54,9 +54,9 @@ namespace Themes {
     static void (*buttonPressOriginal)(void*, void*) = nullptr;
     static void (*performUpdateOriginal)(void*, void*) = nullptr;
 
-    static const char* const Names[] = {"Default",  "Light",  "Dark",  "Flux Rec",
-                                        "Animated", "Purple", "Green", "Pink"};
-    static constexpr int NameCount = 8;
+    // THEMES_V9: only Light (the stock 2026 UI, untouched) and Dark (full recolour).
+    static const char* const Names[] = {"Light", "Dark"};
+    static constexpr int NameCount = 2;
     static int current = 0;
     static void* pendingLabel = nullptr; // a "Graphics Quality" label that just enabled
     static void* card = nullptr;         // our cloned card GameObject
@@ -305,20 +305,7 @@ namespace Themes {
         return {r + m, g + m, b + m, a};
     }
     static float AccentHue() {
-        switch (current) {
-        case 3:
-            return 0.565f; // Flux Rec logo blue
-        case 4:
-            return fmodf(float(GetTickCount64() % 1000000) * 0.00006f, 1.f); // Animated: hue drifts over time
-        case 5:
-            return 0.76f;
-        case 6:
-            return 0.38f;
-        case 7:
-            return 0.9f;
-        default:
-            return -1.f;
-        }
+        return -1.f; // THEMES_V9: colour themes removed
     }
     static bool IsAccent(const Color& c) {
         float h, s, v;
@@ -344,13 +331,14 @@ namespace Themes {
         if (role == RText) {
             // Text is never treated as a surface (that made white labels vanish in Dark).
             // Dark: dark/mid ink becomes near-white; light text stays as it is.
-            if (current == 2 && v < 0.6f) {
-                return FromHsv(h, s * 0.3f, 0.92f, c.a);
+            if (current == 1) { // THEMES_V9: Dark = every label white
+                return FromHsv(h, s * 0.15f, 0.96f, c.a);
             }
             return c;
         }
-        bool surface = s < 0.3f && v > 0.72f, ink = v < 0.38f;
-        if (current == 2) { // Dark: panels/buttons (9-slice sprites included) go dark slate
+        // THEMES_V9: beige/peach/cream panels count as surfaces too, so Dark covers them.
+        bool surface = (s < 0.3f && v > 0.72f) || (s < 0.45f && v > 0.62f), ink = v < 0.38f;
+        if (current == 1) { // Dark: panels/buttons (9-slice sprites included) go dark slate
             if (surface) {
                 return FromHsv(0.62f, 0.14f, role == RPanel ? 0.12f + (1 - v) * 0.9f : 0.10f + (1 - v) * 0.9f,
                                c.a);
@@ -360,9 +348,6 @@ namespace Themes {
                                      : c; // dark icons go light; dark bars stay dark
             }
             return FromHsv(h, s * 0.5f, 0.62f - (v - 0.38f) * 0.6f, c.a);
-        }
-        if (current == 1) {
-            return surface ? FromHsv(h, s * 0.15f, (std::min)(1.f, v + 0.05f), c.a) : c; // Light
         }
         if (hue >= 0) {
             // Colour themes cover everything: surfaces become a clear light tint of the theme
@@ -646,8 +631,25 @@ namespace Themes {
             }
         }
     }
+    // THEMES_V9: original sprite of each neutralised surface, so Light puts the art back.
+    static std::map<void*, std::pair<void*, int32_t>> originalSprites;
+    static void RestoreBakedSurface(void* g) {
+        auto it = originalSprites.find(g);
+        if (it == originalSprites.end()) {
+            return;
+        }
+        if (mImgSetSprite && it->second.first) {
+            Call(mImgSetSprite, g, {it->second.first});
+            if (mImgSetType) {
+                int32_t t = it->second.second;
+                Call(mImgSetType, g, {&t});
+            }
+        }
+        originalSprites.erase(it);
+        neutralizedSurfaces.erase(g);
+    }
     static void NeutralizeBakedSurface(void* g, const Color& tint) {
-        if (current == 0 || current == 1 || !neutralPanelSprite || !mImgSetSprite) {
+        if (current == 0 || !neutralPanelSprite || !mImgSetSprite) {
             return;
         }
         if (objectClass(g) != cImage || fSprite < 0 || fImageType < 0) {
@@ -695,6 +697,7 @@ namespace Themes {
         if (!fullWidth && !SurfaceName(name) && !SurfaceName(parentName)) {
             return;
         }
+        originalSprites[g] = {spr, type};
         Call(mImgSetSprite, g, {neutralPanelSprite});
         if (mImgSetType) {
             int32_t sliced = 1;
@@ -702,6 +705,7 @@ namespace Themes {
         }
         if (neutralizedSurfaces.size() > 2000) {
             neutralizedSurfaces.clear();
+            originalSprites.clear();
         }
         neutralizedSurfaces[g] = true;
         char nm[96]{};
@@ -732,7 +736,11 @@ namespace Themes {
             orig = it->second.first;
         }
         if (!isTmp) {
-            NeutralizeBakedSurface(g, orig);
+            if (current == 0) {
+                RestoreBakedSurface(g);
+            } else {
+                NeutralizeBakedSurface(g, orig);
+            }
         }
         int role = isTmp ? RText : RoleOf(g);
         Color mapped = current == 0 ? orig : Map(orig, role, false);
@@ -744,10 +752,8 @@ namespace Themes {
                 SizeOf(g, w, hh);
                 if (w >= 700.f || (w >= 300.f && hh >= 300.f) || (w >= 500.f && hh >= 60.f)) {
                     float hue = AccentHue();
-                    if (current == 2) {
-                        mapped = FromHsv(0.62f, 0.18f, 0.26f, orig.a); // Dark: slate
-                    } else if (current == 1) {
-                        mapped = orig; // Light: keep
+                    if (current == 1) {
+                        mapped = FromHsv(0.62f, 0.18f, 0.16f, orig.a); // Dark: slate
                     } else if (hue >= 0) {
                         mapped = FromHsv(hue, 0.42f, 1.0f, orig.a); // colour themes
                     }
@@ -959,6 +965,59 @@ namespace Themes {
     // Clones the game's Graphics Quality card into `container` at `index`, titled `title`,
     // with `n` options laid out `perRow` per row. Option GameObjects are named
     // "FluxOpt<tag><i>" so Button.Press can route clicks. Returns the card GameObject.
+    // THEMES_V9: hide the grey box drawn behind each option (and the title): any non-text
+    // graphic at least 90x36 that is not the radio indicator becomes fully transparent but
+    // stays a raycast target, so the option is still clickable.
+    static void ClearBoxes(void* go, bool includeSelf) {
+        void* arr = ComponentsIn(go, tGraphic);
+        for (size_t j = 0; j < ArrayLen(arr); ++j) {
+            void* g = ArrayAt(arr, j);
+            if (!g || IsTmpNs(objectClass(g)) || fColor < 0) {
+                continue;
+            }
+            void* gGo = GameObjectOf(g);
+            if (!includeSelf && gGo == go) {
+                continue;
+            }
+            if (IsIndicator(Call(mGetName, gGo, {}))) {
+                continue;
+            }
+            float w, h;
+            SizeOf(g, w, h);
+            if (fabsf(w) < 90.f || fabsf(h) < 36.f) {
+                continue;
+            }
+            Color c = At<Color>(g, fColor);
+            c.a = 0.f;
+            inSetColor = true;
+            Call(mSetColor, g, {&c});
+            inSetColor = false;
+        }
+    }
+    static void ClearOptionBoxes(void* opt) {
+        __try {
+            ClearBoxes(opt, true);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    static void ClearTitleBox(void* titleLabel) {
+        __try {
+            void* tp = titleLabel ? TransformParent(Transform(titleLabel)) : nullptr;
+            float tw = 0, th = 0;
+            if (tp) {
+                void* tpGo = GameObjectOf(tp);
+                void* gs = ComponentsIn(tpGo, tGraphic, false);
+                void* g0 = ArrayLen(gs) ? ArrayAt(gs, 0) : nullptr;
+                if (g0) {
+                    SizeOf(g0, tw, th);
+                }
+                if (g0 && fabsf(tw) < 420.f) {
+                    ClearBoxes(tpGo, true); // grey box behind "Themes"
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
     static void* CloneOptionCard(void* srcCard, void* container, int32_t index, const char* marker,
                                  const char* title, const char* const* names, int n, int perRow, char tag,
                                  std::vector<void*>& outOpts, std::vector<void*>& outLabels,
@@ -979,6 +1038,7 @@ namespace Themes {
         StripGameBehaviours(cardGo);
         void* titleLabel = LabelUnder(cardGo, L"Graphics Quality");
         SetText(titleLabel, title);
+        ClearTitleBox(titleLabel);
         if (outTitle) {
             *outTitle = titleLabel;
         }
@@ -1037,7 +1097,11 @@ namespace Themes {
             }
             void* parent = rowList[r];
             void* opt;
-            if (i % perRow == 0) {
+            if (i == 0) {
+                // THEMES_V9: the kept template itself. GetChild(0) could return a sibling that
+                // Destroy() had only scheduled, which left a stray "Low" option on screen.
+                opt = GameObjectOf(tmpl);
+            } else if (i % perRow == 0) {
                 int32_t zero = 0;
                 opt = GameObjectOf(Call(mGetChild, parent, {&zero}));
             } else {
@@ -1055,14 +1119,19 @@ namespace Themes {
             Call(mSetActive, opt, {&on});
             void* labels = ComponentsIn(opt, tTmpText);
             void* lbl = ArrayLen(labels) ? ArrayAt(labels, 0) : nullptr;
-            SetText(lbl, names[i]);
+            for (size_t k = 0; k < ArrayLen(labels); ++k) {
+                SetText(ArrayAt(labels, k), names[i]); // every label: no leftover "Low"
+            }
             MakeClickable(opt);
+            ClearOptionBoxes(opt);
             outOpts.push_back(opt);
             outLabels.push_back(lbl);
         }
         Log("[FluxUi] built card '%s' with %zu options", title, outOpts.size());
         return cardGo;
     }
+#include "DevOnly.inc"
+
     static void BuildCard(void* label) {
         void* srcCard = SourceCard(label);
         if (!srcCard) {
@@ -1078,6 +1147,11 @@ namespace Themes {
         // compact row; the stock horizontal layout then reserves the same height as every setting.
         card = CloneOptionCard(srcCard, container, index, "FluxThemesCard", "Themes", Names, NameCount,
                                NameCount, 'T', options, themeLabels, nullptr);
+        __try {
+            DevOnly::BuildPlus(srcCard, container, index + 1);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[Plus] card build fault");
+        }
         themeLabelBase.clear();
         for (void* l : themeLabels) {
             themeLabelBase.push_back(l && fFontColor >= 0 ? At<Color>(l, fFontColor) : Color{1, 1, 1, 1});
@@ -1085,7 +1159,6 @@ namespace Themes {
         RefreshSelection();
     }
 
-#include "DevOnly.inc"
 
     // ---- hooks -------------------------------------------------------------------
     static void GraphicOnEnable(void* g, void* method) {
@@ -1216,6 +1289,13 @@ namespace Themes {
                 current = pick;
                 if (fromUser) {
                     Save();
+                }
+                // THEMES_V9: never touch a picker that the Settings page already destroyed.
+                if (!card || !Alive(card)) {
+                    card = nullptr;
+                    options.clear();
+                    themeLabels.clear();
+                    themeLabelBase.clear();
                 }
                 // RecolorAll owns only its managed array for this frame and fault-isolates every item.
                 // Do not mutate/destroy the picker hierarchy during the sweep.

@@ -7,9 +7,10 @@
 // worker thread (WinHTTP); results are applied on the main thread by the pump.
 
 namespace DevOnly {
-    static const char* const ToolNames[] = {"+10,000 Tokens", "+5 Room Boosts", "Online Players", "Refresh"};
+    static const char* const ToolNames[] = {"+10,000 Tokens", "+5 Room Boosts", "+5 Levels (XP)", "Refresh"};
     static const char* const ActionNames[] = {"Moderator", "Developer", "Remove Rank", "+1,000 Tokens", "Send Gift",
-                                              "Timeout 1h", "Ban", "Unban", "Voice Ban 1h", "Remove Voice Ban"};
+                                              "Timeout 1h", "Ban", "Unban", "Voice Ban 1h", "Remove Voice Ban",
+                                              "+5 Room Boosts", "+5 Levels (XP)"};
     static constexpr int PlayerSlots = 8;
     static const char* const SlotNames[PlayerSlots] = {"-", "-", "-", "-", "-", "-", "-", "-"};
 
@@ -27,7 +28,12 @@ namespace DevOnly {
 
     struct Result { int kind; int code; std::string body; std::string ok; };
     static std::vector<Result> results;       // guarded by lock
-    enum { KWhoami = 1, KOnline = 2, KAction = 3 };
+    enum { KWhoami = 1, KOnline = 2, KAction = 3, KPlusPrice = 4, KPlusBuy = 5 };
+    // Flux Rec Plus buy card (every player): Settings > Visuals, under Themes.
+    static const char* const PlusNames[] = {"Buy Flux Rec Plus", "Refresh Price"};
+    static void *plusCard = nullptr, *plusTitle = nullptr;
+    static std::vector<void*> plusOpts, plusLabels;
+    static int plusPrice = 10000;
 
     // ---- capture (called from the HTTP Send hook, main thread) -----------------
     static void* mHeader = nullptr;
@@ -110,6 +116,11 @@ namespace DevOnly {
             std::lock_guard<std::mutex> g(lock);
             job->base = apiBase; job->auth = authHeader;
         }
+        // Econ routes (Flux Rec Plus) live on the econ host next to api.
+        if (kind == KPlusPrice || kind == KPlusBuy) {
+            size_t at = job->base.find("://api.");
+            if (at != std::string::npos) job->base.replace(at + 3, 4, "econ.");
+        }
         if (job->base.empty() || job->auth.empty()) { delete job; Log("[Owner] api base/token not seen yet"); return; }
         HANDLE t = CreateThread(nullptr, 0, Worker, job, 0, nullptr);
         if (t) CloseHandle(t); else delete job;
@@ -169,7 +180,7 @@ namespace DevOnly {
         playersCard = CloneOptionCard(src, page, at + 1, "FluxOwnerPlayers", "Players online", SlotNames, PlayerSlots, 4,
                                       'P', playerOpts, playerLabels, &playersTitle);
         actionsCard = CloneOptionCard(src, page, at + 2, "FluxOwnerActions", "Player Actions (pick a player)", ActionNames,
-                                      10, 4, 'A', actionOpts, actionLabels, &actionsTitle);
+                                      12, 4, 'A', actionOpts, actionLabels, &actionsTitle);
         ShowPlayers();
         Send("GET", "/api/admin/v1/players/online", "", KOnline, "");
     }
@@ -178,12 +189,14 @@ namespace DevOnly {
         Send("POST", std::string("/api/admin/v1/") + path, body, KAction, ok);
     }
     static void Click(char tag, int idx) {
+        if (tag == 'B') { PlusClick(idx); return; }
         if (ownerState != 1) return;
         std::string self = me.empty() ? "Ripo6000" : me;
         if (tag == 'O') {
             switch (idx) {
                 case 0: Post("tokens/grant", "{\"username\":\"" + Esc(self) + "\",\"amount\":10000}", "+10,000 tokens for you"); break;
                 case 1: Post("boosts/grant", "{\"username\":\"" + Esc(self) + "\",\"count\":5}", "+5 Room Boosts for you"); break;
+                case 2: Post("progression/set", "{\"username\":\"" + Esc(self) + "\",\"add_levels\":5}", "+5 levels for you"); break;
                 default: Send("GET", "/api/admin/v1/players/online", "", KOnline, ""); break;
             }
         } else if (tag == 'P') {
@@ -205,7 +218,42 @@ namespace DevOnly {
                 case 7: Post("bans/lift", "{" + u + "}", "@" + selected + " unbanned"); break;
                 case 8: Post("voiceban/set", "{" + u + ",\"duration_minutes\":60}", "@" + selected + " voice banned for 1 hour"); break;
                 case 9: Post("voiceban/set", "{" + u + ",\"duration_minutes\":-1}", "@" + selected + " voice ban removed"); break;
+                case 10: Post("boosts/grant", "{" + u + ",\"count\":5}", "+5 Room Boosts to @" + selected); break;
+                case 11: Post("progression/set", "{" + u + ",\"add_levels\":5}", "+5 levels to @" + selected); break;
             }
+        }
+    }
+    static void PlusStatus(const std::string& msg) {
+        Log("[Plus] %s", msg.c_str());
+        if (plusTitle && Alive(plusTitle)) SetText(plusTitle, msg.c_str());
+    }
+    static void PlusRefresh() {
+        Send("GET", "/api/subscriptions/v1/prices", "", KPlusPrice, "");
+    }
+    static void PlusPriceTitle() {
+        char t[96];
+        sprintf_s(t, "Flux Rec Plus - %d tokens / 30 days%s", plusPrice, plusPrice < 10000 ? " (weekly deal!)" : "");
+        PlusStatus(t);
+        if (!plusLabels.empty() && Alive(plusLabels[0])) {
+            char b[48];
+            sprintf_s(b, "Buy (%d)", plusPrice);
+            SetText(plusLabels[0], b);
+        }
+    }
+    // Built by Themes::BuildCard right under the Themes card.
+    static void BuildPlus(void* srcCard, void* container, int32_t index) {
+        if (plusCard && Alive(plusCard)) return;
+        plusCard = CloneOptionCard(srcCard, container, index, "FluxPlusCard", "Flux Rec Plus", PlusNames, 2, 2, 'B',
+                                   plusOpts, plusLabels, &plusTitle);
+        PlusPriceTitle();
+        PlusRefresh();
+    }
+    static void PlusClick(int idx) {
+        if (idx == 0) {
+            PlusStatus("Buying Flux Rec Plus...");
+            Send("POST", "/api/CampusCard/v1/PurchaseWithTokens", "{}", KPlusBuy, "");
+        } else {
+            PlusRefresh();
         }
     }
     static void OnFpsLabel(void* label) {
@@ -254,6 +302,20 @@ namespace DevOnly {
                 }
                 ShowPlayers();
                 Status(std::to_string(players.size()) + " online");
+            } else if (r.kind == KPlusPrice) {
+                size_t at = r.body.find("\"TokenPrice\"");
+                if (r.code == 200 && at != std::string::npos) {
+                    size_t c = r.body.find(':', at);
+                    if (c != std::string::npos) plusPrice = atoi(r.body.c_str() + c + 1);
+                }
+                PlusPriceTitle();
+            } else if (r.kind == KPlusBuy) {
+                if (r.code == 200) PlusStatus("Flux Rec Plus bought! Sign in again to activate it.");
+                else {
+                    std::string e = JsonStr(r.body, "error_description");
+                    if (e.empty()) e = JsonStr(r.body, "error");
+                    PlusStatus("Could not buy: " + (e.empty() ? "HTTP " + std::to_string(r.code) : e));
+                }
             } else if (r.kind == KAction) {
                 if (r.code == 200) Status(r.ok + " - done");
                 else { std::string e = JsonStr(r.body, "error"); Status("Failed: " + (e.empty() ? "HTTP " + std::to_string(r.code) : e)); }
