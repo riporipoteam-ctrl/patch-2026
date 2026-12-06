@@ -1,27 +1,5 @@
 
----
-00001: // Flux Rec themes for the 2026 client (included inside namespace RR::Patches,
-00002: // after Gate/Api/classMethods/methodName/objectClass/stringNew are defined).
-00003: //
-00004: // Native port of the plugin-era FluxThemes/FluxUi design:
-00005: //  - Settings > Visuals gets a "Themes" card right under Graphics Quality, cloned
-00006: //    from the game's own Graphics Quality card (same look, same radio buttons).
-00007: //  - Recolouring is EVENT-DRIVEN, never a per-frame scan: Graphic.OnEnable and
-00008: //    TextMeshProUGUI.OnEnable remap the serialized colour as each graphic appears,
-00009: //    Graphic.set_color remaps the game's own accent writes, and one
-00010: //    FindObjectsOfType pass runs only when the player picks a theme.
-00011: //  - Everything is resolved BY NAME through the il2cpp API in UnityPlayer's table
-00012: //    (slot map read from the live, decrypted UnityPlayer of 20260323.14), so no
-00013: //    hand-found UI RVAs are needed.
-00014: //  - The pick is stored in %LOCALAPPDATA%\FluxRec\theme.txt.
-00015: 
-00016: namespace Themes {
-00017:     // ---- il2cpp API (UnityPlayer ApiTable slots, verified on 20260323.14) ----
-00018:     static void* (*domainGet)() = nullptr;                                    // 19
-00019:     static void* (*assemblyOpen)(void*, const char*) = nullptr;               // 142
-00020:     static void* (*assemblyImage)(void*) = nullptr;                           // 15
-00021:     static void* (*classFromName)(void*, const char*, const char*) = nullptr; // 104
-00022:     static void* (*fieldFromName)(void*, const char*) = nullptr;              // 86
+===== LINES 23-144 =====
 00023:     static void* (*runtimeInvoke)(void*, void*, void**, void**) = nullptr;    // 125
 00024:     static void* (*classType)(void*) = nullptr;                               // 89
 00025:     static void* (*typeObject)(void*) = nullptr;                              // 116
@@ -71,8 +49,37 @@
 00069:     // ---- helpers ----------------------------------------------------------
 00070:     template <class T> static T& At(void* obj, int32_t off) {
 00071:         return *reinterpret_cast<T*>(reinterpret_cast<uintptr_t>(obj) + off);
-
----
+00072:     }
+00073:     // Il2CppClass/FieldInfo are not laid out like stock IL2CPP in this client (MethodInfo's
+00074:     // code pointer is slot 11), so names and offsets go through the API table.
+00075:     static const char* ClassName(void* klass) {
+00076:         using Fn = const char* (*)(void*);
+00077:         static Fn f = reinterpret_cast<Fn>(Api(112));
+00078:         const char* r = (klass && f) ? f(klass) : nullptr;
+00079:         return r ? r : "";
+00080:     }
+00081:     static const char* ClassNs(void* klass) {
+00082:         using Fn = const char* (*)(void*);
+00083:         static Fn f = reinterpret_cast<Fn>(Api(113));
+00084:         const char* r = (klass && f) ? f(klass) : nullptr;
+00085:         return r ? r : "";
+00086:     }
+00087:     static bool Alive(void* obj) {
+00088:         return obj && fCachedPtr >= 0 && At<void*>(obj, fCachedPtr) != nullptr;
+00089:     }
+00090: 
+00091:     static void* Image(const char* assembly) {
+00092:         void* a = assemblyOpen(domainGet(), assembly);
+00093:         return a ? assemblyImage(a) : nullptr;
+00094:     }
+00095:     static int32_t FieldOffset(void* klass, const char* name) {
+00096:         void* f = klass ? fieldFromName(klass, name) : nullptr;
+00097:         using Fn = size_t (*)(void*);
+00098:         static Fn off = reinterpret_cast<Fn>(Api(63));
+00099:         return f ? (off ? int32_t(off(f)) : *reinterpret_cast<int32_t*>((uintptr_t)f + 0x18)) : -1;
+00100:     }
+00101:     // Non-generic method by name and parameter count (overload-safe for the calls used here).
+00102:     static void* Method(void* klass, const char* name, uint32_t argc) {
 00103:         if (!klass) {
 00104:             return nullptr;
 00105:         }
@@ -105,8 +112,26 @@
 00132:     }
 00133:     static void* Str(const char* s) {
 00134:         return stringNew(s);
+00135:     }
+00136:     static bool StrEq(void* s, const wchar_t* w) {
+00137:         if (!s) {
+00138:             return false;
+00139:         }
+00140:         int32_t len = At<int32_t>(s, 0x10);
+00141:         const wchar_t* chars = reinterpret_cast<const wchar_t*>((uintptr_t)s + 0x14);
+00142:         size_t wl = wcslen(w);
+00143:         if ((size_t)len < wl) {
+00144:             return false;
 
----
+===== LINES 174-279 =====
+00174:         }
+00175:         return false;
+00176:     }
+00177:     static bool StrSame(void* a, void* b) {
+00178:         if (!a || !b) {
+00179:             return false;
+00180:         }
+00181:         int32_t la = At<int32_t>(a, 0x10), lb = At<int32_t>(b, 0x10);
 00182:         return la == lb && la < 4096 &&
 00183:                wmemcmp(reinterpret_cast<const wchar_t*>((uintptr_t)a + 0x14),
 00184:                        reinterpret_cast<const wchar_t*>((uintptr_t)b + 0x14), size_t(la)) == 0;
@@ -133,8 +158,15 @@
 00205:         }
 00206:         w = At<float>(boxed, 0x18);
 00207:         h = At<float>(boxed, 0x1C);
-
----
+00208:     }
+00209:     static void NameAscii(void* name, char* buf, int cap) {
+00210:         buf[0] = 0;
+00211:         if (!name) {
+00212:             return;
+00213:         }
+00214:         int32_t len = (std::min)(At<int32_t>(name, 0x10), cap - 1);
+00215:         const wchar_t* w = reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14);
+00216:         for (int32_t i = 0; i < len; ++i) {
 00217:             buf[i] = w[i] < 128 ? char(w[i]) : '?';
 00218:         }
 00219:         buf[len < 0 ? 0 : len] = 0;
@@ -176,23 +208,41 @@
 00255:     }
 00256: 
 00257:     // ---- colour mapping (same roles as the plugin's FluxThemes.Map) ---------
+00258:     static void ToHsv(const Color& c, float& h, float& s, float& v) {
+00259:         float mx = (std::max)({c.r, c.g, c.b}), mn = (std::min)({c.r, c.g, c.b}), d = mx - mn;
+00260:         v = mx;
+00261:         s = mx > 0 ? d / mx : 0;
+00262:         h = 0;
+00263:         if (d > 0) {
+00264:             if (mx == c.r) {
+00265:                 h = fmodf((c.g - c.b) / d, 6.f);
+00266:             } else if (mx == c.g) {
+00267:                 h = (c.b - c.r) / d + 2.f;
+00268:             } else {
+00269:                 h = (c.r - c.g) / d + 4.f;
+00270:             }
+00271:             h /= 6.f;
+00272:             if (h < 0) {
+00273:                 h += 1.f;
+00274:             }
+00275:         }
+00276:     }
+00277:     static Color FromHsv(float h, float s, float v, float a) {
+00278:         h = fmodf(h, 1.f);
+00279:         if (h < 0) {
 
----
-00413:     }
-00414: 
-00415:     // ---- recolour ---------------------------------------------------------------
-00416:     // RawImage is photos/room images/avatars, except full-screen backgrounds (the Watch's
-00417:     // tiled logo pattern), which are recognised by their GameObject name and themed as panels.
-00418:     // THEMES_V4_SAFE_UI: protect generated Flux controls, thumbnails and photos from the global sweep.
-00419:     static std::map<void*, int> rawKind; // RawImage -> 0 photo, 1 background
-00420:     static bool NameLooksLikeContent(void* name) {
-00421:         static const wchar_t* keys[] = {L"thumbnail",
-00422:                                         L"preview",
-00423:                                         L"photo",
-00424:                                         L"avatar",
-00425:                                         L"portrait",
-
----
+===== LINES 433-568 =====
+00433:                                         L"snapshot",
+00434:                                         L"imagecontent",
+00435:                                         L"itemthumb",
+00436:                                         L"cardimage",
+00437:                                         L"item image",
+00438:                                         L"inventionimage",
+00439:                                         L"imagecontainer"};
+00440:         for (auto k : keys) {
+00441:             if (StrHas(name, k)) {
+00442:                 return true;
+00443:             }
 00444:         }
 00445:         return false;
 00446:     }
@@ -225,8 +275,31 @@
 00473:         if (NameLooksLikeBackground(name) || StrHas(name, L"fill")) {
 00474:             return false;
 00475:         }
-
----
+00476:         float w, h;
+00477:         SizeOf(graphic, w, h);
+00478:         w = fabsf(w);
+00479:         h = fabsf(h);
+00480:         int32_t type = fImageType >= 0 ? At<int32_t>(graphic, fImageType) : 0;
+00481:         // Large non-sliced near-square images are visual content, not chrome.
+00482:         return type == 0 && w >= 96.f && h >= 96.f && w / h > 0.55f && w / h < 1.82f;
+00483:     }
+00484:     static int rawLogged = 0;
+00485:     static bool NameLooksLikeBackground(void* name) {
+00486:         static const wchar_t* keys[] = {L"Background", L"background", L"BG",       L"Bg",
+00487:                                         L"Tiling",     L"Pattern",    L"Backdrop", L"Panel"};
+00488:         for (auto k : keys) {
+00489:             if (StrHas(name, k)) {
+00490:                 return true;
+00491:             }
+00492:         }
+00493:         return false;
+00494:     }
+00495:     static int skipLogged = 0; // THEMES_V6_SKIP_LOG
+00496:     static void LogSkippedBig(void* graphic) {
+00497:         if (skipLogged >= 40 || current == 0) {
+00498:             return;
+00499:         }
+00500:         float w = 0, h = 0;
 00501:         SizeOf(graphic, w, h);
 00502:         if (fabsf(w) < 300.f && fabsf(h) < 300.f) {
 00503:             return;
@@ -252,8 +325,8 @@
 00523:             return false;
 00524:         }
 00525:         auto it = rawKind.find(graphic);
-
----
+00526:         if (it != rawKind.end()) {
+00527:             return it->second == 0;
 00528:         }
 00529:         if (rawKind.size() > 4000) {
 00530:             rawKind.clear();
@@ -273,8 +346,13 @@
 00544:         if (rawLogged < 40 && name) {
 00545:             ++rawLogged;
 00546:             char buf[128]{};
-
----
+00547:             int32_t len = (std::min)(At<int32_t>(name, 0x10), 120);
+00548:             const wchar_t* w = reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14);
+00549:             for (int32_t i = 0; i < len; ++i) {
+00550:                 buf[i] = w[i] < 128 ? char(w[i]) : '?';
+00551:             }
+00552:             Log("[Theme] RawImage '%s' -> %s", buf, kind ? "background" : "photo (kept)");
+00553:         }
 00554:         return kind == 0;
 00555:     }
 00556:     // Image with a sprite: Sliced/Tiled (9-slice) = panel or button background; Simple/Filled = icon.
@@ -290,39 +368,19 @@
 00566:     }
 00567:     // Some large Watch/Home surfaces (bottom nav bar, Home panel) are orange/beige INSIDE
 00568:     // the sprite artwork. A tint multiplies, so it can only darken that art, never turn it
-00569:     // blue. For those big white-tinted Simple images we swap in one of the game's own
 
----
-00609:         }
-00610:         for (size_t i = 0; i < ArrayLen(arr); ++i) {
-00611:             __try {
-00612:                 void* g = ArrayAt(arr, i);
-00613:                 if (!g || !Alive(g) || objectClass(g) != cImage) {
-00614:                     continue;
-00615:                 }
-00616:                 int32_t type = At<int32_t>(g, fImageType);
-00617:                 Color c = At<Color>(g, fColor);
-00618:                 float h, sat, v;
-00619:                 ToHsv(c, h, sat, v);
-00620:                 if (type == 1 && sat < 0.08f && v > 0.82f && At<void*>(g, fSprite)) {
-00621:                     float w, hh;
-
----
-00651:     static void NeutralizeBakedSurface(void* g, const Color& tint) {
-00652:         if (current == 0 || !neutralPanelSprite || !mImgSetSprite) {
-00653:             return;
-00654:         }
-00655:         if (objectClass(g) != cImage || fSprite < 0 || fImageType < 0) {
-00656:             return;
-00657:         }
-00658:         if (neutralizedSurfaces.count(g)) {
-00659:             return;
-00660:         }
-00661:         void* spr = At<void*>(g, fSprite);
-00662:         if (!spr || spr == neutralPanelSprite) {
-00663:             return;
-
----
+===== LINES 674-748 =====
+00674:         if (!neutralTint && !orangeTint) {
+00675:             return;
+00676:         }
+00677:         float w, hh;
+00678:         SizeOf(g, w, hh);
+00679:         w = fabsf(w);
+00680:         hh = fabsf(hh);
+00681:         // 2026 Watch headers/footers can be very wide but only 40-55 px high.
+00682:         /* THEMES_V8_SHAPES */
+00683:         bool barShape = w >= 400.f && hh >= 20.f && hh <= 420.f;
+00684:         bool panelShape = w >= 320.f && hh >= 160.f;
 00685:         bool buttonShape = w >= 120.f && hh >= 22.f && hh <= 180.f;
 00686:         if (!barShape && !panelShape && !buttonShape) {
 00687:             return;
@@ -339,13 +397,56 @@
 00698:             return;
 00699:         }
 00700:         originalSprites[g] = {spr, type};
+00701:         Call(mImgSetSprite, g, {neutralPanelSprite});
+00702:         if (mImgSetType) {
+00703:             int32_t sliced = 1;
+00704:             Call(mImgSetType, g, {&sliced});
+00705:         }
+00706:         if (neutralizedSurfaces.size() > 2000) {
+00707:             neutralizedSurfaces.clear();
+00708:             originalSprites.clear();
+00709:         }
+00710:         neutralizedSurfaces[g] = true;
+00711:         char nm[96]{};
+00712:         NameAscii(name, nm, 96);
+00713:         Log("[Theme] neutralized baked surface '%s' %.0fx%.0f", nm, w, hh);
+00714:     }
+00715:     // Only TextMeshProUGUI is text; other TMPro graphics (TMP_SubMeshUI) are not TMP_Text
+00716:     // and must never get TMP_Text calls or m_fontColor reads (suspected pick crash).
+00717:     static bool IsTmpNs(void* k) {
+00718:         return !strcmp(ClassNs(k), "TMPro");
+00719:     }
+00720:     static void Remember(void* g, const Color& orig, const Color& applied) {
+00721:         if (tracked.size() > 40000) {
+00722:             tracked.clear();
+00723:         }
+00724:         tracked[g] = {orig, applied};
+00725:     }
+00726:     static void ApplyTo(void* g, bool isTmp) {
+00727:         int32_t off = isTmp ? fFontColor : fColor;
+00728:         if (off < 0 || Skip(g)) {
+00729:             return;
+00730:         }
+00731:         Color now = At<Color>(g, off), orig = now;
+00732:         auto it = tracked.find(g);
+00733:         // THEMES_V7_ORIGINAL: on a live switch `now` is the previous theme's colour;
+00734:         // neutralise and remap from the stored original, not the already themed colour.
+00735:         if (it != tracked.end() && Same(now, it->second.second)) {
+00736:             orig = it->second.first;
+00737:         }
+00738:         if (!isTmp) {
+00739:             if (current == 0) {
+00740:                 RestoreBakedSurface(g);
+00741:             } else {
+00742:                 NeutralizeBakedSurface(g, orig);
+00743:             }
+00744:         }
+00745:         int role = isTmp ? RText : RoleOf(g);
+00746:         Color mapped = current == 0 ? orig : Map(orig, role, false);
+00747:         if (current != 0 && !isTmp && Same(mapped, orig)) {
+00748:             float h, sat, v;
 
----
-00780:         __try {
-00781:             if (!Alive(g)) {
-00782:                 return true;
-00783:             }
-00784:             void* k = objectClass(g);
+===== LINES 785-861 =====
 00785:             if (IsTmpNs(k)) {
 00786:                 if (k != cTmpUgui) {
 00787:                     return true; // TMP_SubMeshUI etc.
@@ -354,8 +455,9 @@
 00790:             } else {
 00791:                 ApplyTo(g, false);
 00792:             }
-
----
+00793:             return true;
+00794:         } __except (EXCEPTION_EXECUTE_HANDLER) {
+00795:             return false;
 00796:         }
 00797:     }
 00798:     static void RecolorAll() {
@@ -369,8 +471,12 @@
 00806:                 if (++faults <= 3) {
 00807:                     Log("[Theme] graphic %zu faulted; skipped", i);
 00808:                 }
-
----
+00809:             }
+00810:         }
+00811:         // Diagnostics: the big graphics (backgrounds/bars) with their colours, so a theme that
+00812:         // misses one can be fixed from the log.
+00813:         static int diagRuns = 0;
+00814:         if (diagRuns++ < 2) {
 00815:             int logged = 0;
 00816:             for (size_t i = 0; i < n && logged < 60; ++i) {
 00817:                 __try {
@@ -399,8 +505,32 @@
 00840:                 }
 00841:             }
 00842:         }
+00843:         Log("[Theme] recoloured %zu graphics for '%s' (%zu faults)", n, Names[current], faults);
+00844:     }
+00845: 
+00846:     // ---- the Settings card ---------------------------------------------------------
+00847:     static void SetText(void* tmp, const char* text) {
+00848:         if (tmp) {
+00849:             Call(mTmpSetText, tmp, {Str(text)});
+00850:         }
+00851:     }
+00852:     static void SetName(void* obj, const char* name) {
+00853:         Call(mSetName, obj, {Str(name)});
+00854:     }
+00855:     static void* Clone(void* obj) {
+00856:         return Call(mClone, nullptr, {obj});
+00857:     }
+00858:     static std::vector<void*> themeLabels;
+00859:     static std::vector<Color> themeLabelBase;
+00860:     static bool loggedOption = false;
+00861:     // Selection = the option's own indicator child (named like Selected/Check/Dot/Mark/Indicator)
 
----
+===== LINES 869-1175 =====
+00869:     static void RefreshSelectionUnsafe();
+00870:     static void RefreshSelectionUnsafe() {
+00871:         Color on = current == 0 ? Color{0.91f, 0.36f, 0.18f, 1} : Map({0.91f, 0.36f, 0.18f, 1}, RPlain, true);
+00872:         for (size_t i = 0; i < options.size(); ++i) {
+00873:             void* opt = options[i];
 00874:             if (!Alive(opt)) {
 00875:                 continue;
 00876:             }
@@ -431,8 +561,20 @@
 00901:             if (i < themeLabels.size() && Alive(themeLabels[i])) {
 00902:                 Color base = i < themeLabelBase.size() ? themeLabelBase[i] : Color{1, 1, 1, 1};
 00903:                 Color c = sel ? on : (current == 0 ? base : Map(base, RText, false));
-
----
+00904:                 inSetColor = true;
+00905:                 Call(mTmpSetColor, themeLabels[i], {&c});
+00906:                 inSetColor = false;
+00907:                 tracked.erase(themeLabels[i]);
+00908:             }
+00909:         }
+00910:         loggedOption = true;
+00911:     }
+00912: 
+00913:     static void RefreshSelection() {
+00914:         __try {
+00915:             RefreshSelectionUnsafe();
+00916:         } __except (EXCEPTION_EXECUTE_HANDLER) {
+00917:             Log("[Theme] selection refresh faulted");
 00918:         }
 00919:     }
 00920: 
@@ -506,8 +648,16 @@
 00988:                 continue;
 00989:             }
 00990:             Color c = At<Color>(g, fColor);
-
----
+00991:             c.a = 0.f;
+00992:             inSetColor = true;
+00993:             Call(mSetColor, g, {&c});
+00994:             inSetColor = false;
+00995:         }
+00996:     }
+00997:     static void ClearOptionBoxes(void* opt) {
+00998:         __try {
+00999:             ClearBoxes(opt, true);
+01000:         } __except (EXCEPTION_EXECUTE_HANDLER) {
 01001:         }
 01002:     }
 01003:     static void ClearTitleBox(void* titleLabel) {
@@ -525,8 +675,11 @@
 01015:                     ClearBoxes(tpGo, true); // grey box behind "Themes"
 01016:                 }
 01017:             }
-
----
+01018:         } __except (EXCEPTION_EXECUTE_HANDLER) {
+01019:         }
+01020:     }
+01021:     static void* CloneOptionCard(void* srcCard, void* container, int32_t index, const char* marker,
+01022:                                  const char* title, const char* const* names, int n, int perRow, char tag,
 01023:                                  std::vector<void*>& outOpts, std::vector<void*>& outLabels,
 01024:                                  void** outTitle) {
 01025:         outOpts.clear();
@@ -546,8 +699,11 @@
 01039:         void* titleLabel = LabelUnder(cardGo, L"Graphics Quality");
 01040:         SetText(titleLabel, title);
 01041:         ClearTitleBox(titleLabel);
-
----
+01042:         if (outTitle) {
+01043:             *outTitle = titleLabel;
+01044:         }
+01045:         void* low = LabelUnder(cardGo, L"Low");
+01046:         void* high = LabelUnder(cardGo, L"High");
 01047:         if (!low || !high) {
 01048:             Log("[FluxUi] option labels not found");
 01049:             return cardGo;
@@ -569,8 +725,7 @@
 01065:             Log("[FluxUi] option row not found");
 01066:             return cardGo;
 01067:         }
-
----
+01068:         int32_t count = Unbox<int32_t>(Call(mChildCount, row, {}), 0);
 01069:         for (int32_t i = count - 1; i >= 0; --i) {
 01070:             void* ch = Call(mGetChild, row, {&i});
 01071:             if (ch && ch != tmpl) {
@@ -595,8 +750,12 @@
 01090:             Call(mSetSibling, extra, {&ri});
 01091:             rowList.push_back(extra);
 01092:         }
-
----
+01093:         for (int i = 0; i < n; ++i) {
+01094:             size_t r = size_t(i / perRow);
+01095:             if (r >= rowList.size()) {
+01096:                 break;
+01097:             }
+01098:             void* parent = rowList[r];
 01099:             void* opt;
 01100:             if (i == 0) {
 01101:                 // THEMES_V9: the kept template itself. GetChild(0) could return a sibling that
@@ -627,8 +786,18 @@
 01126:             ClearOptionBoxes(opt);
 01127:             outOpts.push_back(opt);
 01128:             outLabels.push_back(lbl);
-
----
+01129:         }
+01130:         Log("[FluxUi] built card '%s' with %zu options", title, outOpts.size());
+01131:         return cardGo;
+01132:     }
+01133: #include "DevOnly.inc"
+01134: 
+01135:     static void BuildCard(void* label) {
+01136:         // Owner request 2026-12-06: no Themes card and no Flux Rec Plus card in Settings.
+01137:         if (label) {
+01138:             return;
+01139:         }
+01140:         void* srcCard = SourceCard(label);
 01141:         if (!srcCard) {
 01142:             Log("[Theme] Graphics Quality card not found");
 01143:             return;
@@ -642,8 +811,16 @@
 01151:         // compact row; the stock horizontal layout then reserves the same height as every setting.
 01152:         card = CloneOptionCard(srcCard, container, index, "FluxThemesCard", "Themes", Names, NameCount,
 01153:                                NameCount, 'T', options, themeLabels, nullptr);
-
----
+01154:         __try {
+01155:             DevOnly::BuildPlus(srcCard, container, index + 1);
+01156:         } __except (EXCEPTION_EXECUTE_HANDLER) {
+01157:             Log("[Plus] card build fault");
+01158:         }
+01159:         themeLabelBase.clear();
+01160:         for (void* l : themeLabels) {
+01161:             themeLabelBase.push_back(l && fFontColor >= 0 ? At<Color>(l, fFontColor) : Color{1, 1, 1, 1});
+01162:         }
+01163:         RefreshSelection();
 01164:     }
 01165: 
 01166: 
@@ -656,37 +833,19 @@
 01173:                     At<Color>(g, fColor) = m;
 01174:                     Remember(g, c, m);
 01175:                 }
-01176:             }
-01177:         } __except (EXCEPTION_EXECUTE_HANDLER) {
-01178:         }
-01179:         graphicOnEnableOriginal(g, method);
-01180:     }
-01181:     static void TmpOnEnable(void* t, void* method) {
-01182:         __try {
-01183:             if (active) {
-01184:                 if (!card || !Alive(card)) {
-01185:                     if (StrEq(TmpText(t), L"Graphics Quality")) {
-01186:                         pendingLabel = t;
-01187:                     }
-01188:                 }
-01189:                 if (StrHas(TmpText(t), L"FPS")) {
 
----
-01208:                 }
-01209:             }
-01210:         } __except (EXCEPTION_EXECUTE_HANDLER) {
-01211:         }
-01212:         tmpOnEnableOriginal(t, method);
-01213:     }
-01214:     static void SetColor(void* g, Color c, void* method) {
-01215:         // The game's own runtime colour writes (hover/selection/state): accent-only remap,
+===== LINES 1216-1313 =====
 01216:         // which is idempotent, so the game and the theme never fight.
 01217:         if (active && current != 0 && !inSetColor) {
 01218:             __try {
 01219:                 // Never let hover/selection writes recolour the theme picker itself or visual content.
 01220:                 if (!Skip(g) && !IsOwnUi(g) && IsAccent(c)) {
-
----
+01221:                     c = Map(c, RPlain, true);
+01222:                 }
+01223:             } __except (EXCEPTION_EXECUTE_HANDLER) {
+01224:             }
+01225:         }
+01226:         setColorOriginal(g, c, method);
 01227:     }
 01228:     static void ButtonPress(void* button, void* method) {
 01229:         __try {
@@ -701,8 +860,18 @@
 01238:                         int idx = 0;
 01239:                         for (int32_t i = 8; i < len && w[i] >= L'0' && w[i] <= L'9'; ++i) {
 01240:                             idx = idx * 10 + (w[i] - L'0');
-
----
+01241:                         }
+01242:                         if (tag == L'T') {
+01243:                             if (idx < NameCount) {
+01244:                                 pendingPick = idx;
+01245:                             }
+01246:                         } else {
+01247:                             DevOnly::Click(char(tag), idx);
+01248:                         }
+01249:                     }
+01250:                     return; // our own option: no game action attached
+01251:                 }
+01252:             }
 01253:         } __except (EXCEPTION_EXECUTE_HANDLER) {
 01254:         }
 01255:         buttonPressOriginal(button, method);
@@ -716,8 +885,13 @@
 01263:             return;
 01264:         }
 01265:         if (pendingLabel) {
-
----
+01266:             void* label = pendingLabel;
+01267:             pendingLabel = nullptr;
+01268:             __try {
+01269:                 if (Alive(label) && (!card || !Alive(card))) {
+01270:                     BuildCard(label);
+01271:                 }
+01272:             } __except (EXCEPTION_EXECUTE_HANDLER) {
 01273:                 Log("[Theme] card build fault");
 01274:             }
 01275:         }
@@ -733,40 +907,45 @@
 01285:             if (!fromUser) {
 01286:                 pick -= 100;
 01287:             }
+01288:             __try {
+01289:                 if (pick < 0 || pick >= NameCount) {
+01290:                     Log("[Theme] invalid pick %d", pick);
+01291:                     return;
+01292:                 }
+01293:                 current = pick;
+01294:                 if (fromUser) {
+01295:                     Save();
+01296:                 }
+01297:                 // THEMES_V9: never touch a picker that the Settings page already destroyed.
+01298:                 if (!card || !Alive(card)) {
+01299:                     card = nullptr;
+01300:                     options.clear();
+01301:                     themeLabels.clear();
+01302:                     themeLabelBase.clear();
+01303:                 }
+01304:                 // RecolorAll owns only its managed array for this frame and fault-isolates every item.
+01305:                 // Do not mutate/destroy the picker hierarchy during the sweep.
+01306:                 RecolorAll();
+01307:                 Log("[Theme] recolour done");
+01308:                 RefreshSelection();
+01309:                 Log("[Theme] picked '%s'", Names[current]);
+01310:             } __except (EXCEPTION_EXECUTE_HANDLER) {
+01311:                 Log("[Theme] pick fault");
+01312:             }
+01313:         }
 
----
-01319:         assemblyOpen = reinterpret_cast<decltype(assemblyOpen)>(Api(142));
-01320:         assemblyImage = reinterpret_cast<decltype(assemblyImage)>(Api(15));
-01321:         classFromName = reinterpret_cast<decltype(classFromName)>(Api(104));
-01322:         fieldFromName = reinterpret_cast<decltype(fieldFromName)>(Api(86));
-01323:         runtimeInvoke = reinterpret_cast<decltype(runtimeInvoke)>(Api(125));
-01324:         classType = reinterpret_cast<decltype(classType)>(Api(89));
-01325:         typeObject = reinterpret_cast<decltype(typeObject)>(Api(116));
-01326:         methodIsGeneric =
-01327:             reinterpret_cast<decltype(methodIsGeneric)>(Api(RR::Methods::Unity::ApiMethodIsGeneric));
-01328:         methodParamCount =
-01329:             reinterpret_cast<decltype(methodParamCount)>(Api(RR::Methods::Unity::ApiMethodParamCount));
-01330:         apiReady = domainGet && assemblyOpen && assemblyImage && classFromName && fieldFromName &&
-01331:                    runtimeInvoke && classType && typeObject && methodIsGeneric && methodParamCount;
-01332:         if (!apiReady) {
-01333:             Log("[Theme] il2cpp API gates unavailable; themes disabled");
-01334:         }
-01335:         return apiReady;
-01336:     }
-01337:     // MethodInfo's code-pointer slot. This client's MethodInfo is not laid out with
-01338:     // methodPointer at +0 (hooking +0 gave MH_ERROR_NOT_EXECUTABLE in duo 47433889362).
-01339:     // Pick the slot whose value is executable GameAssembly code and differs across
-01340:     // several void() methods; the invoker slot is shared by identical signatures.
-01341:     static int codeSlot = -1;
-01342:     static bool InGameCode(void* p) {
-01343:         static uintptr_t lo = 0, hi = 0;
-01344:         if (!lo) {
-01345:             auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"GameAssembly.dll"));
-01346:             if (!base) {
-01347:                 return false;
-01348:             }
-
----
+===== LINES 1390-1515 =====
+01390:             return false;
+01391:         }
+01392:         auto r = MH_CreateHook(target, callback, original);
+01393:         if (r == MH_OK) {
+01394:             r = MH_EnableHook(target);
+01395:         }
+01396:         if (r != MH_OK) {
+01397:             Log("[Theme] hook %s failed status=%d", name, r);
+01398:         }
+01399:         return r == MH_OK;
+01400:     }
 01401:     static void* TypeOf(void* klass) {
 01402:         return klass ? typeObject(classType(klass)) : nullptr;
 01403:     }
@@ -780,8 +959,7 @@
 01411:             void* core = Image("UnityEngine.CoreModule");
 01412:             void* ui = Image("UnityEngine.UI");
 01413:             void* tmp = Image("Unity.TextMeshPro");
-
----
+01414:             if (!core || !ui || !tmp) {
 01415:                 Log("[Theme] images missing core=%d ui=%d tmp=%d", !!core, !!ui, !!tmp);
 01416:                 return;
 01417:             }
@@ -798,8 +976,11 @@
 01428:             cCanvasRegistry = classFromName(ui, "UnityEngine.UI", "CanvasUpdateRegistry");
 01429:             cTmpText = classFromName(tmp, "TMPro", "TMP_Text");
 01430:             cTmpUgui = classFromName(tmp, "TMPro", "TextMeshProUGUI");
-
----
+01431: 
+01432:             fCachedPtr = FieldOffset(cObject, "m_CachedPtr");
+01433:             fColor = FieldOffset(cGraphic, "m_Color");
+01434:             fSprite = FieldOffset(cImage, "m_Sprite");
+01435:             fImageType = FieldOffset(cImage, "m_Type");
 01436:             fFontColor = FieldOffset(cTmpText, "m_fontColor");
 01437:             fFontColor32 = FieldOffset(cTmpText, "m_fontColor32");
 01438:             fText = FieldOffset(cTmpText, "m_text");
@@ -871,3 +1052,12 @@
 01504:                     Method(cCanvasRegistry, "PerformUpdate", 0), reinterpret_cast<void*>(PerformUpdate),
 01505:                     reinterpret_cast<void**>(&performUpdateOriginal), "CanvasUpdateRegistry.PerformUpdate");
 01506:             active = hooks;
+01507:             Log("[Theme] %s; theme '%s'", hooks ? "ready" : "hooks failed", Names[current]);
+01508:             if (active && current != 0) {
+01509:                 pendingPick = 100 + current; // one recolour pass for already-live UI
+01510:             }
+01511:         } __except (EXCEPTION_EXECUTE_HANDLER) {
+01512:             Log("[Theme] startup fault; themes disabled");
+01513:         }
+01514:     }
+01515: }
