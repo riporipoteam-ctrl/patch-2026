@@ -1,0 +1,135 @@
+name: Apply themes v7 Watch chrome and safe live switch
+on:
+  push:
+    branches: [fix/themes-v7-watch-live-switch]
+    paths: [.github/workflows/apply-themes-v7-watch-live-switch.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/themes-v7-watch-live-switch
+          fetch-depth: 0
+      - name: Apply targeted Themes v7 changes
+        shell: python
+        run: |
+          from pathlib import Path
+          p = Path('2026Patch/src/RR/Patching/Themes.inc')
+          s = p.read_text(encoding='utf-8')
+
+          old = '''    static bool SurfaceName(void* name) {
+        static const wchar_t* keys[] = {L"background", L"backdrop",   L"navigation", L"navbar", L"nav bar",
+                                        L"bottombar",  L"bottom bar", L"footer",     L"header", L"panel",
+                                        L"surface",    L"container",  L"menu",       L"bar"};'''
+          new = '''    static bool SurfaceName(void* name) {
+        // Watch and Maker Pen use generated names (BottomRow, BackgroundFill,
+        // ImageTemplate) as well as the older nav/header names.
+        static const wchar_t* keys[] = {L"background", L"backdrop",   L"navigation", L"navbar", L"nav bar",
+                                        L"bottombar",  L"bottom bar", L"bottomrow",  L"bottom row",
+                                        L"footer",     L"header",     L"panel",      L"surface",
+                                        L"container",  L"menu",       L"bar",        L"imagetemplate"};'''
+          if old not in s:
+              raise SystemExit('SurfaceName anchor missing')
+          s = s.replace(old, new, 1)
+
+          old = '''        float h, sat, v;
+        ToHsv(tint, h, sat, v);
+        if (sat > 0.10f || v < 0.80f) {
+            return; // only white-tinted artwork
+        }
+        float w, hh;'''
+          new = '''        float h, sat, v;
+        ToHsv(tint, h, sat, v);
+        // Baked Watch chrome is not consistently white-tinted. Some screens use
+        // opaque orange/peach/beige tints, so the old white-only gate left the
+        // exact header, footer and tab bars visible in colour themes.
+        const bool neutralTint = sat <= 0.18f && v >= 0.72f;
+        const bool orangeTint = sat >= 0.18f && v >= 0.45f && (h <= 0.16f || h >= 0.97f);
+        if (!neutralTint && !orangeTint) {
+            return;
+        }
+        float w, hh;'''
+          if old not in s:
+              raise SystemExit('tint gate anchor missing')
+          s = s.replace(old, new, 1)
+
+          old = '''        bool fullWidth = w >= 780.f;
+        if (!fullWidth && !SurfaceName(name) && !SurfaceName(parentName)) {
+            return;
+        }'''
+          new = '''        bool fullWidth = w >= 780.f;
+        const bool namedSurface = SurfaceName(name) || SurfaceName(parentName);
+        // Full-width bars are authoritative. Narrower Watch tab rows still need
+        // a chrome name so ordinary orange icons are never replaced.
+        if (!fullWidth && !namedSurface) {
+            return;
+        }'''
+          if old not in s:
+              raise SystemExit('surface selection anchor missing')
+          s = s.replace(old, new, 1)
+
+          old = '''    static void ApplyTo(void* g, bool isTmp) {
+        int32_t off = isTmp ? fFontColor : fColor;
+        if (off < 0 || Skip(g)) {
+            return;
+        }
+        Color now = At<Color>(g, off), orig = now;
+        if (!isTmp) {
+            NeutralizeBakedSurface(g, orig);
+        }
+        auto it = tracked.find(g);'''
+          new = '''    static void ApplyTo(void* g, bool isTmp) {
+        int32_t off = isTmp ? fFontColor : fColor;
+        if (off < 0 || Skip(g)) {
+            return;
+        }
+        Color now = At<Color>(g, off), orig = now;
+        auto it = tracked.find(g);
+        // On a live theme switch, `now` is the colour applied by the previous
+        // theme. Neutralisation and remapping must use the stored original or
+        // Pink/Green can repeatedly remap an already themed colour.
+        if (it != tracked.end() && Same(now, it->second.second)) {
+            orig = it->second.first;
+        }
+        if (!isTmp) {
+            NeutralizeBakedSurface(g, orig);
+        }'''
+          if old not in s:
+              raise SystemExit('ApplyTo anchor missing')
+          s = s.replace(old, new, 1)
+
+          old = '''        auto it = tracked.find(g);
+        if (it != tracked.end() && Same(now, it->second.second)) {
+            orig = it->second.first;
+        }
+        int role = isTmp ? RText : RoleOf(g);'''
+          # The block now occurs immediately before neutralisation; delete only
+          # the remaining duplicate directly after it.
+          idx = s.find(new)
+          dup = s.find(old, idx + len(new))
+          if dup < 0:
+              raise SystemExit('duplicate original-colour block missing')
+          s = s[:dup] + '''        int role = isTmp ? RText : RoleOf(g);''' + s[dup + len(old):]
+
+          p.write_text(s, encoding='utf-8')
+          print('Themes v7 patch applied')
+      - name: Format and commit source
+        shell: bash
+        run: |
+          set -e
+          sudo apt-get update -qq && sudo apt-get install -y clang-format >/dev/null 2>&1 || true
+          clang-format -i 2026Patch/src/RR/Patching/Themes.inc || true
+          git config user.name riporipoteam-ctrl
+          git config user.email 252334652+riporipoteam-ctrl@users.noreply.github.com
+          git add 2026Patch/src/RR/Patching/Themes.inc
+          if git diff --cached --quiet; then
+            echo 'No source changes'
+            exit 0
+          fi
+          git commit -m 'Themes v7: recolour baked Watch chrome and stabilise live switching'
+          git push origin HEAD:fix/themes-v7-watch-live-switch
+          git push -f origin HEAD:style/themes-v7-build
