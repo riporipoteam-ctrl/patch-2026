@@ -17,102 +17,59 @@ jobs:
       - name: Apply targeted Themes v7 changes
         shell: python
         run: |
+          import re
           from pathlib import Path
           p = Path('2026Patch/src/RR/Patching/Themes.inc')
           s = p.read_text(encoding='utf-8').replace('\r\n', '\n')
           report = []
 
+          def loose(text):
+              # Match regardless of clang-format spacing/line breaks.
+              return re.compile(r'\s+'.join(re.escape(t) for t in text.split()))
+
           def sub(label, old, new):
               global s
-              if new in s:
-                  report.append(label + ': already applied')
-                  return
-              if old not in s:
-                  report.append(label + ': ANCHOR MISSING')
-                  raise SystemExit(label + ' anchor missing')
-              s = s.replace(old, new, 1)
+              if 'THEMES_V7_' + label.upper().replace(' ', '_') in s:
+                  report.append(label + ': already applied'); return
+              m = loose(old).search(s)
+              if not m:
+                  report.append(label + ': ANCHOR MISSING'); return
+              s = s[:m.start()] + new + s[m.end():]
               report.append(label + ': applied')
 
-          sub('SurfaceName keys',
-          '''    static bool SurfaceName(void* name) {
-        static const wchar_t* keys[] = {L"background", L"backdrop",   L"navigation", L"navbar", L"nav bar",
-                                        L"bottombar",  L"bottom bar", L"footer",     L"header", L"panel",
-                                        L"surface",    L"container",  L"menu",       L"bar"};''',
-          '''    static bool SurfaceName(void* name) {
-        // THEMES_V7: Watch and Maker Pen use generated names (BottomRow, BackgroundFill,
-        // ImageTemplate) as well as the older nav/header names.
-        static const wchar_t* keys[] = {L"background", L"backdrop",   L"navigation", L"navbar", L"nav bar",
-                                        L"bottombar",  L"bottom bar", L"bottomrow",  L"bottom row",
-                                        L"footer",     L"header",     L"panel",      L"surface",
-                                        L"container",  L"menu",       L"bar",        L"imagetemplate"};''')
+          sub('keys',
+          'L"bottombar", L"bottom bar", L"footer", L"header", L"panel", L"surface", L"container", L"menu", L"bar"};',
+          '/* THEMES_V7_KEYS */ L"bottombar", L"bottom bar", L"bottomrow", L"bottom row", L"footer", L"header", L"panel", L"surface", L"container", L"menu", L"bar", L"imagetemplate"};')
 
-          sub('tint gate',
-          '''        float h, sat, v;
-        ToHsv(tint, h, sat, v);
-        if (sat > 0.10f || v < 0.80f) {
-            return; // only white-tinted artwork
-        }
-        float w, hh;''',
-          '''        float h, sat, v;
-        ToHsv(tint, h, sat, v);
-        // THEMES_V7: baked Watch chrome is not consistently white-tinted. Some screens use
-        // opaque orange/peach/beige tints, so the old white-only gate left the exact
-        // header, footer and tab bars orange in colour themes.
-        const bool neutralTint = sat <= 0.18f && v >= 0.72f;
-        const bool orangeTint = sat >= 0.18f && v >= 0.45f && (h <= 0.16f || h >= 0.97f);
-        if (!neutralTint && !orangeTint) {
-            return;
-        }
-        float w, hh;''')
+          sub('tint',
+          'if (sat > 0.10f || v < 0.80f) { return; // only white-tinted artwork\n }',
+          '/* THEMES_V7_TINT: baked Watch chrome can be orange/peach/beige tinted, not only white */\n'
+          '        const bool neutralTint = sat <= 0.18f && v >= 0.72f;\n'
+          '        const bool orangeTint = sat >= 0.18f && v >= 0.45f && (h <= 0.16f || h >= 0.97f);\n'
+          '        if (!neutralTint && !orangeTint) {\n            return;\n        }')
 
-          sub('surface selection',
-          '''        bool fullWidth = w >= 780.f;
-        if (!fullWidth && !SurfaceName(name) && !SurfaceName(parentName)) {
-            return;
-        }''',
-          '''        bool fullWidth = w >= 780.f;
-        const bool namedSurface = SurfaceName(name) || SurfaceName(parentName);
-        // Full-width bars are authoritative. Narrower Watch tab rows still need
-        // a chrome name so ordinary orange icons are never replaced.
-        if (!fullWidth && !namedSurface) {
-            return;
-        }''')
-
-          sub('ApplyTo original colour before neutralise',
-          '''        Color now = At<Color>(g, off), orig = now;
-        if (!isTmp) {
-            NeutralizeBakedSurface(g, orig);
-        }
-        auto it = tracked.find(g);
-        if (it != tracked.end() && Same(now, it->second.second)) {
-            orig = it->second.first;
-        }
-        int role = isTmp ? RText : RoleOf(g);''',
-          '''        Color now = At<Color>(g, off), orig = now;
-        auto it = tracked.find(g);
-        // THEMES_V7: on a live theme switch `now` is the colour the previous theme applied.
-        // Neutralisation and remapping must use the stored original, otherwise Pink/Green
-        // keep remapping an already themed colour.
-        if (it != tracked.end() && Same(now, it->second.second)) {
-            orig = it->second.first;
-        }
-        if (!isTmp) {
-            NeutralizeBakedSurface(g, orig);
-        }
-        int role = isTmp ? RText : RoleOf(g);''')
+          sub('original',
+          'Color now = At<Color>(g, off), orig = now; if (!isTmp) { NeutralizeBakedSurface(g, orig); } auto it = tracked.find(g); if (it != tracked.end() && Same(now, it->second.second)) { orig = it->second.first; }',
+          'Color now = At<Color>(g, off), orig = now;\n'
+          '        auto it = tracked.find(g);\n'
+          '        // THEMES_V7_ORIGINAL: on a live switch `now` is the previous theme\'s colour;\n'
+          '        // neutralise and remap from the stored original, not the already themed colour.\n'
+          '        if (it != tracked.end() && Same(now, it->second.second)) {\n'
+          '            orig = it->second.first;\n'
+          '        }\n'
+          '        if (!isTmp) {\n'
+          '            NeutralizeBakedSurface(g, orig);\n'
+          '        }')
 
           p.write_text(s, encoding='utf-8')
           Path('themes-v7-report.txt').write_text('\n'.join(report) + '\n', encoding='utf-8')
           print('\n'.join(report))
-      - name: Format and commit source
-        if: always()
+      - name: Format and commit source and report
         shell: bash
         run: |
           set -e
           sudo apt-get update -qq && sudo apt-get install -y clang-format >/dev/null 2>&1 || true
-          if grep -q THEMES_V7 2026Patch/src/RR/Patching/Themes.inc; then
-            clang-format -i 2026Patch/src/RR/Patching/Themes.inc || true
-          fi
+          clang-format -i 2026Patch/src/RR/Patching/Themes.inc || true
           git config user.name riporipoteam-ctrl
           git config user.email 252334652+riporipoteam-ctrl@users.noreply.github.com
           git add -A 2026Patch/src/RR/Patching/Themes.inc themes-v7-report.txt
@@ -120,6 +77,8 @@ jobs:
             echo 'No source changes'
             exit 0
           fi
-          git commit -m 'Themes v7: recolour baked Watch chrome and stabilise live switching'
+          git commit -m 'Themes v7: recolour orange-tinted Watch chrome, remap live switches from originals'
           git push origin HEAD:fix/themes-v7-watch-live-switch
-          git push -f origin HEAD:style/themes-v7-build
+          if ! grep -q 'ANCHOR MISSING' themes-v7-report.txt; then
+            git push -f origin HEAD:style/themes-v7-build
+          fi
