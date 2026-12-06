@@ -1,0 +1,475 @@
+
+===== 2026Patch/src/RR/Patching/Patches.cpp LINES 60-190 =====
+00060:         if (!VirtualProtect(gate, 32, PAGE_EXECUTE_READWRITE, &old)) {
+00061:             return nullptr;
+00062:         }
+00063:         memcpy(gate, code, sizeof(code));
+00064:         FlushInstructionCache(GetCurrentProcess(), gate, sizeof(code));
+00065:         VirtualProtect(gate, 32, old, &ignored);
+00066:         return gate;
+00067:     }
+00068:     static void* Api(unsigned slot) {
+00069:         // Unity's table can exist before its IL2CPP entries are populated. Only
+00070:         // create a gate for a pointer inside the verified GameAssembly image;
+00071:         // the startup wait below is bounded and does not authorize other modules.
+00072:         auto source = reinterpret_cast<void**>(unity + RR::Methods::Unity::ApiTable)[slot];
+00073:         const uintptr_t address = reinterpret_cast<uintptr_t>(source);
+00074:         return address >= game && address < game + RR::Methods::GameAssembly::ImageSize ? Gate(source)
+00075:                                                                                         : nullptr;
+00076:     }
+00077:     static void* (*stringNew)(const char*) = nullptr;
+00078:     static void* (*objectClass)(void*) = nullptr;
+00079:     static void* (*objectNew)(void*) = nullptr;
+00080:     static DesktopCapture::Bounds* (*desktopBounds)(DesktopCapture::Bounds*, int, void*) = nullptr;
+00081:     static void* (*byteArrayNew)(void*, size_t) = nullptr;
+00082:     static void* byteArrayClass = nullptr;
+00083:     static void (*resolveCaptureType)(void**) = nullptr;
+00084:     static void (*initializeClass)(void*) = nullptr;
+00085:     static void (*writeBarrier)(void**, void*) = nullptr;
+00086:     static void* (*sendFriendRequest)(int32_t, int32_t, void*) = nullptr;
+00087:     static void* (*friendRequestOriginal)(void*, int32_t, int32_t, bool, void*) = nullptr;
+00088:     static void* FriendRequest(void* instance, int32_t playerId, int32_t source, bool showFeedback,
+00089:                                void* method) {
+00090:         // 20260323.14 live schema + read-only runtime verification: YJKLVDJUOMK
+00091:         // WFCTJYRUBPY (2065C70) unconditionally displays "Friend requests are
+00092:         // disabled." and returns a rejected promise, ignoring all three inputs.
+00093:         // RecNet.Relationships.ZDBIOZVXKET (953F250) still sends the ordinary
+00094:         // request and updates the relationship cache through its native promise.
+00095:         // RRUI.TrySendOrAcceptFriendRequest retains pending/friend checks and its
+00096:         // acceptance path through FKBZEVTMEAM (2065B40 -> 953CCD0).
+00097:         // Use the acceptance wrapper's type slot/init; the caller owns feedback.
+00098:         if (!instance || playerId <= 0) {
+00099:             return friendRequestOriginal(instance, playerId, source, showFeedback, method);
+00100:         }
+00101:         __try {
+00102:             auto slot = reinterpret_cast<void**>(game + RR::Methods::Metadata::RelationshipsTypeSlot);
+00103:             resolveCaptureType(slot);
+00104:             initializeClass(*slot);
+00105:             LogVerbose("[Friends] dispatching native friend request source=%d", source);
+00106:             return sendFriendRequest(playerId, source, nullptr);
+00107:         } __except (EXCEPTION_EXECUTE_HANDLER) {
+00108:             Log("[Friends] native request fault; retaining original failure response");
+00109:         }
+00110:         return friendRequestOriginal(instance, playerId, source, showFeedback, method);
+00111:     }
+00112:     static void (*importSelectedOriginal)(void*, void*) = nullptr;
+00113:     static void (*importCleanup)(void*, void*) = nullptr;
+00114:     static void (*importError)(void*, void*, void*) = nullptr;
+00115:     static bool (*importIsSelected)(void*, int32_t, void*) = nullptr;
+00116:     static void (*importToggleSelected)(void*, int32_t, void*) = nullptr;
+00117:     static void (*importEventInvoke)(void*, int32_t, void*) = nullptr;
+00118:     static void (*importActionConstructor)(void*, void*, void*, void*) = nullptr;
+00119:     static void (*importErrorActionConstructor)(void*, void*, void*, void*) = nullptr;
+00120:     static void (*allPromiseConstructor)(void*, void*, void*) = nullptr;
+00121:     static void* (*promiseThen)(void*, void*, void*) = nullptr;
+00122:     static void* (*promiseError)(void*, void*, void*) = nullptr;
+00123:     static void* (*classMethods)(void*, void**) = nullptr;
+00124:     static const char* (*methodName)(void*) = nullptr;
+00125: #include "Themes.inc"
+00126:     static std::mutex importLock;
+00127:     // The native promise delegates retain the model. This map contains only
+00128:     // the selected IDs/count snapshot; it owns no unrooted managed references.
+00129:     static std::map<void*, std::vector<int32_t>> pendingImports;
+00130: 
+00131:     static void* ImportMetadata(uintptr_t offset) {
+00132:         auto slot = reinterpret_cast<void**>(game + offset);
+00133:         resolveCaptureType(slot);
+00134:         return *slot;
+00135:     }
+00136:     static void ImportSucceededWork(void* model) {
+00137:         std::vector<int32_t> ids;
+00138:         {
+00139:             std::lock_guard<std::mutex> guard(importLock);
+00140:             auto pending = pendingImports.find(model);
+00141:             if (pending == pendingImports.end()) {
+00142:                 return;
+00143:             }
+00144:             ids = std::move(pending->second);
+00145:             pendingImports.erase(pending);
+00146:         }
+00147:         // Remove only the dispatched selections, retaining any newly selected
+00148:         // accounts. The original toggle emits the model's change notification.
+00149:         for (auto id : ids) {
+00150:             if (importIsSelected(model, id, nullptr)) {
+00151:                 importToggleSelected(model, id, nullptr);
+00152:             }
+00153:         }
+00154:         importCleanup(model, nullptr);
+00155:         auto klass = ImportMetadata(RR::Methods::Metadata::FriendImportTypeSlot);
+00156:         initializeClass(klass);
+00157:         auto fields = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(klass) +
+00158:                                                 RR::Offsets::FriendImport::StaticFields);
+00159:         auto event = *reinterpret_cast<void**>(fields);
+00160:         void* iterator = nullptr;
+00161:         void* invoke = nullptr;
+00162:         while (auto candidate = classMethods(objectClass(event), &iterator)) {
+00163:             if (!strcmp(methodName(candidate), "Invoke") &&
+00164:                 *reinterpret_cast<uintptr_t*>(reinterpret_cast<uintptr_t>(candidate) +
+00165:                                               RR::Offsets::MethodInfo::Body) ==
+00166:                     game + RR::Methods::Friends::ImportEventInvoke) {
+00167:                 invoke = candidate;
+00168:                 break;
+00169:             }
+00170:         }
+00171:         if (!invoke) {
+00172:             Log("[Friends] import completed but completion event method unavailable");
+00173:             return;
+00174:         }
+00175:         Log("[Friends] import requests completed count=%zu", ids.size());
+00176:         // OnFriendsImported is DQCNOGDGYBL<int>, not System.Action. Its
+00177:         // inflated Invoke reads MethodInfo's generic context, so retain it.
+00178:         importEventInvoke(event, static_cast<int32_t>(ids.size()), invoke);
+00179:     }
+00180:     static void ImportSucceeded(void* model, void*) {
+00181:         __try {
+00182:             ImportSucceededWork(model);
+00183:         } __except (EXCEPTION_EXECUTE_HANDLER) {
+00184:             Log("[Friends] import completion fault");
+00185:         }
+00186:     }
+00187:     static void ImportFailedWork(void* model, void* error) {
+00188:         {
+00189:             std::lock_guard<std::mutex> guard(importLock);
+00190:             pendingImports.erase(model);
+
+===== 2026Patch/src/RR/Patching/Patches.cpp LINES 783-1041 =====
+00783:             }
+00784:         } catch (...) {
+00785:             LogVerbose("[Roomie] URI redirect failed; original retained");
+00786:         }
+00787:         roomieUriCtorOriginal(instance, text, method);
+00788:     }
+00789:     // Runtime schema and disassembly verify this static signature on 20260323.14.
+00790:     // Observe the reason before the client discards its message; preserve shutdown.
+00791:     static void (*fatalQuitOriginal)(int, void*, void*) = nullptr;
+00792:     static void FatalQuit(int reason, void* message, void* method) {
+00793:         Log("[Exit] SessionManager.FatalApplicationQuit reason=%d", reason);
+00794:         void* frames[16]{};
+00795:         const USHORT count = CaptureStackBackTrace(0, 16, frames, nullptr);
+00796:         for (USHORT i = 0; i < count; ++i) {
+00797:             const auto address = reinterpret_cast<uintptr_t>(frames[i]);
+00798:             if (address >= game && address < game + RR::Methods::GameAssembly::ImageSize) {
+00799:                 Log("[Exit] caller GameAssembly+%llX", address - game);
+00800:             }
+00801:         }
+00802:         fatalQuitOriginal(reason, message, method);
+00803:     }
+00804:     // 20260323.14 module-scan closure: +0x10 holds the module list; its only
+00805:     // action is FatalApplicationQuit(533223478, list). Live tracing confirmed this
+00806:     // exit during development room entry. Replace only this
+00807:     // callback; all other fatal reasons and user-requested exits retain their flow.
+00808:     static void ModuleScanDetected(void*, void*) {
+00809:         static LONG logged = 0;
+00810:         if (InterlockedCompareExchange(&logged, 1, 0) == 0) {
+00811:             Log("[Exit] patch module-scan exit suppressed (533223478)");
+00812:         }
+00813:     }
+00814:     // Ported from recflare/patch-2025's SuppressDuidMismatch. When the stored
+00815:     // device ID differs from the runtime one, a true result sends the client
+00816:     // down a PlayerReporting/v1/deviceId migration that hangs launch / Create
+00817:     // Account against archival servers. Forcing false skips it; matching machines
+00818:     // already return false. This is a workaround and does not repair the stored ID.
+00819:     // Metadata gives bool(self, String** mismatched, String** actual, MethodInfo*):
+00820:     // four register arguments, so the MinHook trampoline is called directly. The
+00821:     // original runs once per call for the logged outcome (the 2025 analysis found
+00822:     // it only compares; the hang is in the caller), under SEH because its entry is
+00823:     // a relocated stolen-prologue jump. Out-params are cleared, as in 2025; null
+00824:     // stores need no write barrier. Device IDs are identifiers and are not logged.
+00825:     static bool (*duidMismatchOriginal)(void*, void**, void**, void*) = nullptr;
+00826:     static bool DuidMismatch(void* instance, void** mismatched, void** actual, void* method) {
+00827:         bool original = false;
+00828:         __try {
+00829:             original = duidMismatchOriginal(instance, mismatched, actual, method);
+00830:         } __except (EXCEPTION_EXECUTE_HANDLER) {
+00831:             original = false;
+00832:         }
+00833:         static LONG logged = 0, loggedMismatch = 0;
+00834:         if (InterlockedCompareExchange(&logged, 1, 0) == 0 ||
+00835:             (original && InterlockedCompareExchange(&loggedMismatch, 1, 0) == 0)) {
+00836:             Log("[DUID] CheatManager.CheckForDUIDMismatch original=%d; forcing false", original);
+00837:         }
+00838:         if (mismatched) {
+00839:             *mismatched = nullptr;
+00840:         }
+00841:         if (actual) {
+00842:             *actual = nullptr;
+00843:         }
+00844:         return false;
+00845:     }
+00846:     static void* Send(void* request, void* method) {
+00847:         // First RecNet request runs on the main thread after IL2CPP init: set up themes once.
+00848:         Themes::Start();
+00849:         // Preserve the client's Uri type and constructor semantics. Replacing
+00850:         // the managed reference also requires IL2CPP's write barrier; a raw field
+00851:         // store alone can make the new object invisible to the collector.
+00852:         // C++ catch contains C++ failures here, not access violations under /EHsc.
+00853:         try {
+00854:             auto field = reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(request) +
+00855:                                                   RR::Offsets::HTTPRequest::Uri);
+00856:             if (request && *field) {
+00857:                 std::string url;
+00858:                 if (StringUtf8(uriString(*field, nullptr), url)) {
+00859:                     const bool rewritten = networkConfig.Rewrite(url);
+00860:                     if (rewritten) {
+00861:                         void* value = stringNew(url.c_str());
+00862:                         void* replacement = objectNew(objectClass(*field));
+00863:                         if (value && replacement) {
+00864:                             uriCtor(replacement, value, nullptr);
+00865:                             *field = replacement;
+00866:                             writeBarrier(field, replacement);
+00867:                             LogVerbose("[HTTP] redirected configured endpoint");
+00868:                         }
+00869:                     }
+00870:                     // Paths, queries and headers may contain account data.
+00871:                     RR::Config::Url parsed;
+00872:                     if (RR::Config::ParseUrl(url, parsed)) {
+00873:                         LogVerbose("[HTTP] host=%s", parsed.host.c_str());
+00874:                     }
+00875:                     Themes::DevOnly::Capture(request, url);
+00876:                 }
+00877:             }
+00878:         } catch (...) {
+00879:             LogVerbose("[HTTP] rewrite failed; request forwarded");
+00880:         }
+00881:         return sendOriginal(request, method);
+00882:     }
+00883:     // TargetUri +0x20 is verified by the runtime field capture. Keep the client's
+00884:     // original certificate policy for hosts outside the configured service domain.
+00885:     static void Certificate(void* instance, void* certificate, void* method) {
+00886:         try {
+00887:             void* uri = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(instance) +
+00888:                                                   RR::Offsets::TlsAuthentication::TargetUri);
+00889:             std::string url;
+00890:             if (uri && StringUtf8(uriString(uri, nullptr), url) && networkConfig.disableCertificatePinning &&
+00891:                 networkConfig.Owns(url)) {
+00892:                 return;
+00893:             }
+00894:         } catch (...) {
+00895:             Log("[TLS] target unreadable; original policy retained");
+00896:         }
+00897:         certificateOriginal(instance, certificate, method);
+00898:     }
+00899:     static void Callback(void* request, void* method) {
+00900:         try {
+00901:             auto address = reinterpret_cast<uintptr_t>(request);
+00902:             if (!request) {
+00903:                 callbackOriginal(request, method);
+00904:                 return;
+00905:             }
+00906:             auto response = *reinterpret_cast<uintptr_t*>(address + RR::Offsets::HTTPRequest::Response);
+00907:             auto uri = *reinterpret_cast<void**>(address + RR::Offsets::HTTPRequest::Uri);
+00908:             std::string url;
+00909:             if (uri && StringUtf8(uriString(uri, nullptr), url)) {
+00910:                 const int status =
+00911:                     response ? *reinterpret_cast<int*>(response + RR::Offsets::HTTPResponse::StatusCode) : -1;
+00912:                 LogVerbose("[Response] status=%d", status);
+00913:                 // Endpoint inventory: log each distinct (status, host+path) once, with
+00914:                 // digits masked and the query dropped, so missing/failing RecNet calls
+00915:                 // can be diffed against the server routes without leaking account data.
+00916:                 {
+00917:                     static std::mutex seenLock;
+00918:                     static std::map<std::string, bool> seen;
+00919:                     std::string key = url.substr(0, url.find('?'));
+00920:                     const auto scheme = key.find("://");
+00921:                     if (scheme != std::string::npos) key = key.substr(scheme + 3);
+00922:                     for (auto& ch : key) {
+00923:                         if (ch >= '0' && ch <= '9') ch = '#';
+00924:                     }
+00925:                     key = std::to_string(status) + " " + key;
+00926:                     std::lock_guard<std::mutex> guard(seenLock);
+00927:                     if (seen.size() < 2000 && seen.emplace(key, true).second) {
+00928:                         Log("[Endpoint] %s", key.c_str());
+00929:                     }
+00930:                 }
+00931:                 // 20260323.14 caches case detail and run category lists separately.
+00932:                 // Successful writes previously invalidated only the detail, leaving
+00933:                 // the run's old TestCases until the whole menu was reopened. Clear
+00934:                 // both native caches before delivering the completion to the UI.
+00935:                 const std::string path = url.substr(0, url.find_first_of("?#"));
+00936:                 RR::Config::Url parsed;
+00937:                 const bool configured = RR::Config::ParseUrl(path, parsed) && networkConfig.Owns(path);
+00938:                 const std::string route = configured ? path.substr(parsed.authorityEnd) : std::string();
+00939:                 const std::string casePrefix = "/api/testcasemanagement/v1/testcase/";
+00940:                 const auto action = path.substr(path.find_last_of('/') + 1);
+00941:                 if (status >= 200 && status < 300 && configured &&
+00942:                     route.compare(0, casePrefix.size(), casePrefix) == 0 &&
+00943:                     (action == "claim" || action == "unclaim" || action == "status" || action == "comment") &&
+00944:                     clearTestCasesAndRuns && invalidateTestPlans) {
+00945:                     clearTestCasesAndRuns(nullptr);
+00946:                     invalidateTestPlans(nullptr);
+00947:                     LogVerbose("[TCM] successful %s invalidated case, run and plan caches", action.c_str());
+00948:                 }
+00949:             }
+00950:         } catch (...) {
+00951:             Log("[Response] diagnostic unavailable");
+00952:         }
+00953:         callbackOriginal(request, method);
+00954:     }
+00955:     // RecNet.Images.BNYRIKRSADD(byte[], byte[]) is the build's private RSA verifier.
+00956:     // Optional compatibility mode for images not signed by the retired service.
+00957:     static bool ImageVerify(void* data, void*, void*) {
+00958:         return data != nullptr;
+00959:     }
+00960:     static bool Hook(uintptr_t rva, void* callback, void** original, const char* name) {
+00961:         // Create and queue only; callbacks must not run while their dependencies
+00962:         // are still being resolved. Initialize applies the queue at the end.
+00963:         // Failure before application removes created hooks via MH_Uninitialize.
+00964:         auto target = reinterpret_cast<void*>(game + rva);
+00965:         auto result = MH_CreateHook(target, callback, original);
+00966:         if (result == MH_OK) {
+00967:             result = MH_QueueEnableHook(target);
+00968:         }
+00969:         if (result != MH_OK) {
+00970:             Log("[Hook] %s failed status=%d", name, result);
+00971:         } else {
+00972:             LogVerbose("[Hook] %s rva=%llX status=%d", name, rva, result);
+00973:         }
+00974:         return result == MH_OK;
+00975:     }
+00976:     DWORD Initialize(const RR::Config::Settings& settings) {
+00977:         // main.cpp has validated this snapshot and the loaded fingerprints. Copy
+00978:         // configuration before resolving or enabling callbacks; initialization
+00979:         // is once per process, with no concurrent settings reload or live unload.
+00980:         networkConfig = settings.network;
+00981:         tachyonPublicKey = settings.voiceKeyXml;
+00982:         screenShareFps = settings.framesPerSecond;
+00983:         suppressDuidMismatch = settings.suppressDuidMismatch;
+00984:         game = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"GameAssembly.dll"));
+00985:         unity = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"UnityPlayer.dll"));
+00986:         if (!game || !unity) {
+00987:             return 2;
+00988:         }
+00989:         if (verboseLogging) {
+00990:             AddVectoredExceptionHandler(1, NativeFault);
+00991:         }
+00992:         // Injection can arrive during IL2CPP startup. Wait at most five seconds
+00993:         // for the known string allocator slot, then validate each API separately.
+00994:         // This native worker is not an attached managed thread: do not initialize
+00995:         // capture metadata or allocate managed capture objects here.
+00996:         auto table = reinterpret_cast<uintptr_t*>(unity + RR::Methods::Unity::ApiTable);
+00997:         auto deadline = GetTickCount64() + 5000;
+00998:         while ((table[176] < game || table[176] >= game + RR::Methods::GameAssembly::ImageSize) &&
+00999:                GetTickCount64() < deadline) {
+01000:             Sleep(1);
+01001:         }
+01002:         stringNew = reinterpret_cast<decltype(stringNew)>(Api(176));
+01003:         objectClass = reinterpret_cast<decltype(objectClass)>(Api(132));
+01004:         objectNew = reinterpret_cast<decltype(objectNew)>(Api(135));
+01005:         writeBarrier = reinterpret_cast<decltype(writeBarrier)>(
+01006:             Gate(reinterpret_cast<void*>(game + RR::Methods::Il2Cpp::WriteBarrier)));
+01007:         uriString = reinterpret_cast<decltype(uriString)>(
+01008:             Gate(reinterpret_cast<void*>(game + RR::Methods::Uri::ToString)));
+01009:         uriCtor = reinterpret_cast<decltype(uriCtor)>(
+01010:             Gate(reinterpret_cast<void*>(game + RR::Methods::Uri::Constructor)));
+01011:         // Runtime schema and disassembly: XLTUBXECNWL.Clear clears both
+01012:         // case/run dictionaries; TIDOPNTGJQL expires the plan-list timestamp.
+01013:         clearTestCasesAndRuns = reinterpret_cast<decltype(clearTestCasesAndRuns)>(
+01014:             Gate(reinterpret_cast<void*>(game + RR::Methods::TestCases::ClearCasesAndRuns)));
+01015:         invalidateTestPlans = reinterpret_cast<decltype(invalidateTestPlans)>(
+01016:             Gate(reinterpret_cast<void*>(game + RR::Methods::TestCases::InvalidatePlans)));
+01017:         if (!writeBarrier || !stringNew || !objectClass || !objectNew || !uriString || !uriCtor ||
+01018:             !clearTestCasesAndRuns || !invalidateTestPlans) {
+01019:             Log("[Build] API gates unavailable");
+01020:             return 3;
+01021:         }
+01022:         if (MH_Initialize() != MH_OK) {
+01023:             return 4;
+01024:         }
+01025:         // Fresh live schema: HFPKPTLHCFN.PLWVBUBSAGX(int display,int width,int quality)
+01026:         // returns JPEG byte[]. LRXOTPJJTEJ returns plain Rectangle(x,y,w,h).
+01027:         // MemoryStream.ToArray at 8A8CF70 verifies Byte[] type slot FCCC8F0,
+01028:         // metadata resolver C400D0 and array allocator C3F460 on this fingerprint.
+01029:         desktopBounds = reinterpret_cast<decltype(desktopBounds)>(
+01030:             Gate(reinterpret_cast<void*>(game + RR::Methods::DesktopCapture::Bounds)));
+01031:         byteArrayNew = reinterpret_cast<decltype(byteArrayNew)>(
+01032:             Gate(reinterpret_cast<void*>(game + RR::Methods::Il2Cpp::ByteArrayNew)));
+01033:         resolveCaptureType = reinterpret_cast<decltype(resolveCaptureType)>(
+01034:             Gate(reinterpret_cast<void*>(game + RR::Methods::Il2Cpp::ResolveType)));
+01035:         initializeClass = reinterpret_cast<decltype(initializeClass)>(
+01036:             Gate(reinterpret_cast<void*>(game + RR::Methods::Il2Cpp::InitializeClass)));
+01037:         sendFriendRequest = reinterpret_cast<decltype(sendFriendRequest)>(
+01038:             Gate(reinterpret_cast<void*>(game + RR::Methods::Friends::SendRequest)));
+01039:         receiveGestureFriend = reinterpret_cast<decltype(receiveGestureFriend)>(
+01040:             Gate(reinterpret_cast<void*>(game + RR::Methods::Friends::ReceiveGestureRequest)));
+01041:         gestureOwnedLocally = reinterpret_cast<decltype(gestureOwnedLocally)>(
+
+===== 2026Patch/src/RR/Patching/Patches.cpp LINES 1156-1234 =====
+01156:                   reinterpret_cast<void**>(&sendScreenChunkOriginal), "DesktopCapture.SendChunk") ||
+01157:             !Hook(RR::Methods::DesktopCapture::SerializeArray, reinterpret_cast<void*>(SerializeScreenArray),
+01158:                   reinterpret_cast<void**>(&serializeArrayOriginal), "DesktopCapture.BulkByteArray")) {
+01159:             MH_Uninitialize();
+01160:             return 5;
+01161:         }
+01162:         sendScreenChunkOriginal = reinterpret_cast<decltype(sendScreenChunkOriginal)>(
+01163:             Gate(reinterpret_cast<void*>(sendScreenChunkOriginal)));
+01164:         serializeArrayOriginal = reinterpret_cast<decltype(serializeArrayOriginal)>(
+01165:             Gate(reinterpret_cast<void*>(serializeArrayOriginal)));
+01166:         if (!sendScreenChunkOriginal || !serializeArrayOriginal) {
+01167:             MH_Uninitialize();
+01168:             return 5;
+01169:         }
+01170:         if (settings.verbose) {
+01171:             if (!Hook(RR::Methods::DesktopCapture::ReceiveFrame, reinterpret_cast<void*>(ReceiveScreenFrame),
+01172:                       reinterpret_cast<void**>(&receiveScreenFrameOriginal),
+01173:                       "DesktopCapture.ReceiveFrameTiming")) {
+01174:                 MH_Uninitialize();
+01175:                 return 5;
+01176:             }
+01177:             receiveScreenFrameOriginal = reinterpret_cast<decltype(receiveScreenFrameOriginal)>(
+01178:                 Gate(reinterpret_cast<void*>(receiveScreenFrameOriginal)));
+01179:             if (!receiveScreenFrameOriginal) {
+01180:                 MH_Uninitialize();
+01181:                 return 5;
+01182:             }
+01183:         }
+01184:         // Zero is native behavior: do not install a refresh-rate hook at all.
+01185:         // Explicit overrides alter presets while keeping adaptive/backpressure logic.
+01186:         if (screenShareFps) {
+01187:             if (!Hook(RR::Methods::DesktopCapture::Update, reinterpret_cast<void*>(DesktopUpdate),
+01188:                       reinterpret_cast<void**>(&desktopUpdateOriginal), "DesktopCapture.RefreshRate")) {
+01189:                 MH_Uninitialize();
+01190:                 return 5;
+01191:             }
+01192:         }
+01193:         Log("[DesktopCapture] requested refresh=%d FPS (0 preserves original presets)", screenShareFps);
+01194:         // Key replacement accompanies matchmaking's endpoint and server ID; the
+01195:         // patch never overrides the room transport address.
+01196:         if (!tachyonPublicKey.empty()) {
+01197:             if (!Hook(RR::Methods::Tachyon::SetEncryptionInfo, reinterpret_cast<void*>(SetEncryptionInfo),
+01198:                       reinterpret_cast<void**>(&setEncryptionInfoOriginal),
+01199:                       "Tachyon.SetEncryptionInfo.Plaintext")) {
+01200:                 MH_Uninitialize();
+01201:                 return 9;
+01202:             }
+01203:             if (!Hook(RR::Methods::Tachyon::Constructor, reinterpret_cast<void*>(TachyonCtor),
+01204:                       reinterpret_cast<void**>(&tachyonCtorOriginal), "Tachyon.ctor.ConfiguredKey")) {
+01205:                 MH_Uninitialize();
+01206:                 return 9;
+01207:             }
+01208:             if (!Hook(RR::Methods::Tachyon::Connected, reinterpret_cast<void*>(TransportConnected),
+01209:                       reinterpret_cast<void**>(&connectedOriginal), "Tachyon.OnClientConnected") ||
+01210:                 !Hook(RR::Methods::Tachyon::Disconnected, reinterpret_cast<void*>(TransportDisconnected),
+01211:                       reinterpret_cast<void**>(&disconnectedOriginal), "Tachyon.OnClientDisconnected") ||
+01212:                 !Hook(RR::Methods::Tachyon::Failure, reinterpret_cast<void*>(TransportFailure),
+01213:                       reinterpret_cast<void**>(&transportFailureOriginal), "Tachyon.OnTransportFailure")) {
+01214:                 MH_Uninitialize();
+01215:                 return 8;
+01216:             }
+01217:         }
+01218:         // All function pointers, configuration and endpoint preparation are now
+01219:         // complete. Apply queued hooks together. A failed apply is reported; the
+01220:         // return value must not be interpreted as a transactional rollback guarantee.
+01221:         // Themes resolve by name later (Themes::Start); only gate the il2cpp API now.
+01222:         Themes::ResolveApi();
+01223:         auto result = MH_ApplyQueued();
+01224:         Log("[Build] hooks enabled status=%d", result);
+01225:         const bool hookReady = result == MH_OK;
+01226:         if (hookReady && !tachyonPublicKey.empty()) {
+01227:             Log("[Networking] Tachyon public key configured; matchmaking supplies the endpoint");
+01228:             Log("[Networking] room transport connects during room join; title-screen Photon:none is expected "
+01229:                 "before that connection");
+01230:         }
+01231:         return hookReady ? 0 : 6;
+01232:     }
+01233: 
+01234: }

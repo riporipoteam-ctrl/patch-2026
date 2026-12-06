@@ -1,5 +1,5 @@
 
-===== LINES 25-103 =====
+===== 2026Patch/src/RR/Patching/Themes.inc LINES 25-103 =====
 00025:     static void* (*typeObject)(void*) = nullptr;                              // 116
 00026:     static bool (*methodIsGeneric)(void*) = nullptr;
 00027:     static uint32_t (*methodParamCount)(void*) = nullptr;
@@ -80,7 +80,7 @@
 00102:     static void* Method(void* klass, const char* name, uint32_t argc) {
 00103:         if (!klass) {
 
-===== LINES 167-262 =====
+===== 2026Patch/src/RR/Patching/Themes.inc LINES 167-262 =====
 00167:         int32_t len = At<int32_t>(s, 0x10);
 00168:         const wchar_t* chars = reinterpret_cast<const wchar_t*>((uintptr_t)s + 0x14);
 00169:         int32_t wl = int32_t(wcslen(w));
@@ -178,7 +178,7 @@
 00261:         s = mx > 0 ? d / mx : 0;
 00262:         h = 0;
 
-===== LINES 426-554 =====
+===== 2026Patch/src/RR/Patching/Themes.inc LINES 426-554 =====
 00426:                                         L"screenshot",
 00427:                                         L"roomimage",
 00428:                                         L"room image",
@@ -309,7 +309,7 @@
 00553:         }
 00554:         return kind == 0;
 
-===== LINES 667-740 =====
+===== 2026Patch/src/RR/Patching/Themes.inc LINES 667-740 =====
 00667:             return; // only Simple images carry baked full art
 00668:         }
 00669:         float h, sat, v;
@@ -385,7 +385,7 @@
 00739:             if (current == 0) {
 00740:                 RestoreBakedSurface(g);
 
-===== LINES 778-849 =====
+===== 2026Patch/src/RR/Patching/Themes.inc LINES 778-849 =====
 00778:     // taking the whole pick (and the game) down.
 00779:     static bool SafeApply(void* g) {
 00780:         __try {
@@ -459,7 +459,7 @@
 00848:         if (tmp) {
 00849:             Call(mTmpSetText, tmp, {Str(text)});
 
-===== LINES 856-1142 =====
+===== 2026Patch/src/RR/Patching/Themes.inc LINES 856-1142 =====
 00856:         return Call(mClone, nullptr, {obj});
 00857:     }
 00858:     static std::vector<void*> themeLabels;
@@ -748,7 +748,7 @@
 01141:         if (!srcCard) {
 01142:             Log("[Theme] Graphics Quality card not found");
 
-===== LINES 1209-1253 =====
+===== 2026Patch/src/RR/Patching/Themes.inc LINES 1209-1253 =====
 01209:             }
 01210:         } __except (EXCEPTION_EXECUTE_HANDLER) {
 01211:         }
@@ -795,7 +795,7 @@
 01252:             }
 01253:         } __except (EXCEPTION_EXECUTE_HANDLER) {
 
-===== LINES 1428-1507 =====
+===== 2026Patch/src/RR/Patching/Themes.inc LINES 1428-1507 =====
 01428:             cCanvasRegistry = classFromName(ui, "UnityEngine.UI", "CanvasUpdateRegistry");
 01429:             cTmpText = classFromName(tmp, "TMPro", "TMP_Text");
 01430:             cTmpUgui = classFromName(tmp, "TMPro", "TextMeshProUGUI");
