@@ -1,0 +1,44 @@
+name: Apply Maker Pen runtime diagnostic
+on:
+  push:
+    branches: [fix/makerpen-props-grid]
+    paths:
+      - '2026Patch/src/RR/Patching/MakerPenUI.inc'
+      - '.github/workflows/apply-makerpen-runtime-diagnostic.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Wire diagnostic
+        shell: pwsh
+        run: |
+          $p='2026Patch/src/RR/Patching/Themes.inc'
+          $s=Get-Content $p -Raw
+          if(-not $s.Contains('#include "MakerPenUI.inc"')) {
+            $anchor='    // ---- setup -------------------------------------------------------------------'
+            if(-not $s.Contains($anchor)){ throw 'setup anchor missing' }
+            $s=$s.Replace($anchor,"#include `"MakerPenUI.inc`"`r`n`r`n$anchor")
+          }
+          if(-not $s.Contains('MakerPenUI::Dump();')) {
+            $anchor='        if (pendingPick >= 0) {'
+            if(-not $s.Contains($anchor)){ throw 'update anchor missing' }
+            $s=$s.Replace($anchor,"        MakerPenUI::Dump();`r`n        if (pendingPick >= 0) {")
+          }
+          Set-Content $p $s -NoNewline
+      - name: Format
+        shell: pwsh
+        run: |
+          if(Test-Path .\format.ps1){ .\format.ps1 }
+      - name: Commit
+        shell: bash
+        run: |
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add 2026Patch/src/RR/Patching/Themes.inc 2026Patch/src/RR/Patching/MakerPenUI.inc
+          git diff --cached --quiet || git commit -m 'feat: wire Maker Pen runtime hierarchy dump'
+          git push
