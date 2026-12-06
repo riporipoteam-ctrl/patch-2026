@@ -1278,6 +1278,7 @@ namespace Themes {
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             Log("[Owner] pump fault");
         }
+        MakerPenUI::Dump();
         if (pendingPick >= 0) {
             int pick = pendingPick;
             pendingPick = -1;
@@ -1312,6 +1313,8 @@ namespace Themes {
             }
         }
     }
+
+#include "MakerPenUI.inc"
 
     // ---- setup -------------------------------------------------------------------
     static bool ResolveApi() {
