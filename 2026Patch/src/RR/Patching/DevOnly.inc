@@ -34,6 +34,7 @@ namespace DevOnly {
     static void *plusCard = nullptr, *plusTitle = nullptr;
     static std::vector<void*> plusOpts, plusLabels;
     static int plusPrice = 10000;
+    static void PlusClick(int idx);
 
     // ---- capture (called from the HTTP Send hook, main thread) -----------------
     static void* mHeader = nullptr;
