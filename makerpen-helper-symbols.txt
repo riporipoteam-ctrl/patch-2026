@@ -1,0 +1,873 @@
+
+---
+00001: // Flux Rec themes for the 2026 client (included inside namespace RR::Patches,
+00002: // after Gate/Api/classMethods/methodName/objectClass/stringNew are defined).
+00003: //
+00004: // Native port of the plugin-era FluxThemes/FluxUi design:
+00005: //  - Settings > Visuals gets a "Themes" card right under Graphics Quality, cloned
+00006: //    from the game's own Graphics Quality card (same look, same radio buttons).
+00007: //  - Recolouring is EVENT-DRIVEN, never a per-frame scan: Graphic.OnEnable and
+00008: //    TextMeshProUGUI.OnEnable remap the serialized colour as each graphic appears,
+00009: //    Graphic.set_color remaps the game's own accent writes, and one
+00010: //    FindObjectsOfType pass runs only when the player picks a theme.
+00011: //  - Everything is resolved BY NAME through the il2cpp API in UnityPlayer's table
+00012: //    (slot map read from the live, decrypted UnityPlayer of 20260323.14), so no
+00013: //    hand-found UI RVAs are needed.
+00014: //  - The pick is stored in %LOCALAPPDATA%\FluxRec\theme.txt.
+00015: 
+00016: namespace Themes {
+00017:     // ---- il2cpp API (UnityPlayer ApiTable slots, verified on 20260323.14) ----
+00018:     static void* (*domainGet)() = nullptr;                                    // 19
+00019:     static void* (*assemblyOpen)(void*, const char*) = nullptr;               // 142
+00020:     static void* (*assemblyImage)(void*) = nullptr;                           // 15
+00021:     static void* (*classFromName)(void*, const char*, const char*) = nullptr; // 104
+00022:     static void* (*fieldFromName)(void*, const char*) = nullptr;              // 86
+00023:     static void* (*runtimeInvoke)(void*, void*, void**, void**) = nullptr;    // 125
+00024:     static void* (*classType)(void*) = nullptr;                               // 89
+00025:     static void* (*typeObject)(void*) = nullptr;                              // 116
+00026:     static bool (*methodIsGeneric)(void*) = nullptr;
+00027:     static uint32_t (*methodParamCount)(void*) = nullptr;
+00028: 
+00029:     static bool apiReady = false;
+00030:     static volatile LONG started = 0;
+00031:     static bool active = false;
+00032: 
+00033:     struct Color {
+00034:         float r, g, b, a;
+00035:     };
+00036: 
+00037:     // classes
+00038:     static void *cObject, *cComponent, *cGameObject, *cTransform, *cGraphic, *cImage, *cRawImage, *cTmpText,
+00039:         *cTmpUgui, *cButton, *cSelectable, *cCanvasRegistry, *cRectTransform;
+00040:     // fields (offsets)
+00041:     static int32_t fCachedPtr = -1, fColor = -1, fSprite = -1, fImageType = -1, fFontColor = -1,
+00042:                    fFontColor32 = -1, fText = -1;
+00043:     // methods (MethodInfo*)
+00044:     static void *mGetGameObject, *mGetTransform, *mGetParent, *mSetParent, *mGetSibling, *mSetSibling,
+00045:         *mChildCount, *mGetChild, *mGoTransform, *mSetActive, *mSetName, *mGetName, *mClone, *mDestroy,
+00046:         *mDestroyImmediate, *mGetComponents, *mAddComponent, *mTmpSetText, *mTmpSetColor, *mSetColor,
+00047:         *mSetTransition, *mFindObjects, *mGetRect, *mRawGetTexture;
+00048:     static void *tGraphic, *tComponent, *tTmpText, *tButton;
+00049: 
+00050:     // hooks
+00051:     static void (*graphicOnEnableOriginal)(void*, void*) = nullptr;
+00052:     static void (*tmpOnEnableOriginal)(void*, void*) = nullptr;
+00053:     static void (*setColorOriginal)(void*, Color, void*) = nullptr;
+00054:     static void (*buttonPressOriginal)(void*, void*) = nullptr;
+00055:     static void (*performUpdateOriginal)(void*, void*) = nullptr;
+00056: 
+00057:     // THEMES_V9: only Light (the stock 2026 UI, untouched) and Dark (full recolour).
+00058:     static const char* const Names[] = {"Light", "Dark"};
+00059:     static constexpr int NameCount = 2;
+00060:     static int current = 0;
+00061:     static void* pendingLabel = nullptr; // a "Graphics Quality" label that just enabled
+00062:     static void* card = nullptr;         // our cloned card GameObject
+00063:     static std::vector<void*> options;   // option GameObjects
+00064:     static void* mFindAll = nullptr;
+00065:     static int pendingPick = -1;
+00066:     static std::map<void*, std::pair<Color, Color>> tracked; // graphic -> (original, applied)
+00067:     static bool inSetColor = false;
+00068: 
+00069:     // ---- helpers ----------------------------------------------------------
+00070:     template <class T> static T& At(void* obj, int32_t off) {
+00071:         return *reinterpret_cast<T*>(reinterpret_cast<uintptr_t>(obj) + off);
+
+---
+00103:         if (!klass) {
+00104:             return nullptr;
+00105:         }
+00106:         void* it = nullptr;
+00107:         while (void* m = classMethods(klass, &it)) {
+00108:             if (!strcmp(methodName(m), name) && methodParamCount(m) == argc && !methodIsGeneric(m)) {
+00109:                 return m;
+00110:             }
+00111:         }
+00112:         return nullptr;
+00113:     }
+00114:     static void* Call(void* method, void* obj, std::initializer_list<void*> args, bool* ok = nullptr) {
+00115:         void* params[8]{};
+00116:         size_t n = 0;
+00117:         for (void* a : args) {
+00118:             params[n++] = a;
+00119:         }
+00120:         void* exc = nullptr;
+00121:         void* result = method ? runtimeInvoke(method, obj, params, &exc) : nullptr;
+00122:         if (ok) {
+00123:             *ok = method && !exc;
+00124:         }
+00125:         if (exc) {
+00126:             LogVerbose("[Theme] managed exception in %s", methodName(method));
+00127:         }
+00128:         return result;
+00129:     }
+00130:     template <class T> static T Unbox(void* boxed, T fallback) {
+00131:         return boxed ? *reinterpret_cast<T*>((uintptr_t)boxed + 0x10) : fallback;
+00132:     }
+00133:     static void* Str(const char* s) {
+00134:         return stringNew(s);
+
+---
+00182:         return la == lb && la < 4096 &&
+00183:                wmemcmp(reinterpret_cast<const wchar_t*>((uintptr_t)a + 0x14),
+00184:                        reinterpret_cast<const wchar_t*>((uintptr_t)b + 0x14), size_t(la)) == 0;
+00185:     }
+00186:     static void* Transform(void* component) {
+00187:         return Call(mGetTransform, component, {});
+00188:     }
+00189:     static void* GameObjectOf(void* component) {
+00190:         return Call(mGetGameObject, component, {});
+00191:     }
+00192:     // On-screen size of a UI graphic (RectTransform.rect width/height); 0 when unknown.
+00193:     static void SizeOf(void* graphic, float& w, float& h) {
+00194:         w = h = 0;
+00195:         if (!mGetRect) {
+00196:             return;
+00197:         }
+00198:         void* t = Call(mGetTransform, graphic, {});
+00199:         if (!t || objectClass(t) != cRectTransform) {
+00200:             return;
+00201:         }
+00202:         void* boxed = Call(mGetRect, t, {});
+00203:         if (!boxed) {
+00204:             return;
+00205:         }
+00206:         w = At<float>(boxed, 0x18);
+00207:         h = At<float>(boxed, 0x1C);
+
+---
+00217:             buf[i] = w[i] < 128 ? char(w[i]) : '?';
+00218:         }
+00219:         buf[len < 0 ? 0 : len] = 0;
+00220:     }
+00221:     static void* TransformParent(void* t) {
+00222:         return Call(mGetParent, t, {});
+00223:     }
+00224:     // Components of a type under a GameObject (recursive, inactive included) as an Il2CppArray.
+00225:     static void* ComponentsIn(void* go, void* type, bool recursive = true) {
+00226:         bool asArray = true, inactive = true, reverse = false;
+00227:         return Call(mGetComponents, go, {type, &asArray, &recursive, &inactive, &reverse, nullptr});
+00228:     }
+00229:     static size_t ArrayLen(void* arr) {
+00230:         return arr ? At<size_t>(arr, 0x18) : 0;
+00231:     }
+00232:     static void* ArrayAt(void* arr, size_t i) {
+00233:         return At<void*>(arr, 0x20 + int32_t(i * 8));
+00234:     }
+00235: 
+00236:     static void* TmpText(void* tmp) {
+00237:         return fText >= 0 ? At<void*>(tmp, fText) : nullptr;
+00238:     }
+00239:     static void* LabelUnder(void* go, const wchar_t* text) {
+00240:         void* arr = ComponentsIn(go, tTmpText);
+00241:         for (size_t i = 0; i < ArrayLen(arr); ++i) {
+00242:             if (StrEq(TmpText(ArrayAt(arr, i)), text)) {
+00243:                 return ArrayAt(arr, i);
+00244:             }
+00245:         }
+00246:         return nullptr;
+00247:     }
+00248:     static bool IsChildOf(void* t, void* ancestor) {
+00249:         for (int i = 0; t && i < 64; ++i, t = TransformParent(t)) {
+00250:             if (t == ancestor) {
+00251:                 return true;
+00252:             }
+00253:         }
+00254:         return false;
+00255:     }
+00256: 
+00257:     // ---- colour mapping (same roles as the plugin's FluxThemes.Map) ---------
+
+---
+00413:     }
+00414: 
+00415:     // ---- recolour ---------------------------------------------------------------
+00416:     // RawImage is photos/room images/avatars, except full-screen backgrounds (the Watch's
+00417:     // tiled logo pattern), which are recognised by their GameObject name and themed as panels.
+00418:     // THEMES_V4_SAFE_UI: protect generated Flux controls, thumbnails and photos from the global sweep.
+00419:     static std::map<void*, int> rawKind; // RawImage -> 0 photo, 1 background
+00420:     static bool NameLooksLikeContent(void* name) {
+00421:         static const wchar_t* keys[] = {L"thumbnail",
+00422:                                         L"preview",
+00423:                                         L"photo",
+00424:                                         L"avatar",
+00425:                                         L"portrait",
+
+---
+00444:         }
+00445:         return false;
+00446:     }
+00447:     static bool IsOwnUi(void* graphic) {
+00448:         void* go = GameObjectOf(graphic);
+00449:         void* t = go ? Call(mGoTransform, go, {}) : nullptr;
+00450:         for (int depth = 0; t && depth < 12; ++depth, t = TransformParent(t)) {
+00451:             void* n = Call(mGetName, GameObjectOf(t), {});
+00452:             if (StrStarts(n, L"FluxThemesCard") || StrStarts(n, L"FluxOpt")) {
+00453:                 return true;
+00454:             }
+00455:         }
+00456:         return false;
+00457:     }
+00458:     static bool NameLooksLikeBackground(void* name);
+00459: 
+00460:     static bool IsImageContent(void* graphic) {
+00461:         if (objectClass(graphic) != cImage) {
+00462:             return false;
+00463:         }
+00464:         void* go = GameObjectOf(graphic);
+00465:         void* name = go ? Call(mGetName, go, {}) : nullptr;
+00466:         void* par = go ? TransformParent(Call(mGoTransform, go, {})) : nullptr;
+00467:         void* pn = par ? Call(mGetName, GameObjectOf(par), {}) : nullptr;
+00468:         if (NameLooksLikeContent(name) || NameLooksLikeContent(pn)) {
+00469:             return true;
+00470:         }
+00471:         // THEMES_V6_SURFACE_GUARD: large background/fill surfaces are chrome,
+00472:         // not photos. Without this they were skipped and stayed beige/orange.
+00473:         if (NameLooksLikeBackground(name) || StrHas(name, L"fill")) {
+00474:             return false;
+00475:         }
+
+---
+00501:         SizeOf(graphic, w, h);
+00502:         if (fabsf(w) < 300.f && fabsf(h) < 300.f) {
+00503:             return;
+00504:         }
+00505:         void* go = GameObjectOf(graphic);
+00506:         void* nm = go ? Call(mGetName, go, {}) : nullptr;
+00507:         char buf[96]{};
+00508:         NameAscii(nm, buf, 96);
+00509:         ++skipLogged;
+00510:         Log("[Theme] skipped big image '%s' %.0fx%.0f", buf, fabsf(w), fabsf(h));
+00511:     }
+00512: 
+00513:     static bool Skip(void* graphic) {
+00514:         if (IsOwnUi(graphic)) {
+00515:             return true;
+00516:         }
+00517:         void* k = objectClass(graphic);
+00518:         if (k == cImage && IsImageContent(graphic)) {
+00519:             LogSkippedBig(graphic);
+00520:             return true;
+00521:         }
+00522:         if (k != cRawImage) {
+00523:             return false;
+00524:         }
+00525:         auto it = rawKind.find(graphic);
+
+---
+00528:         }
+00529:         if (rawKind.size() > 4000) {
+00530:             rawKind.clear();
+00531:         }
+00532:         void* go = GameObjectOf(graphic);
+00533:         void* name = go ? Call(mGetName, go, {}) : nullptr;
+00534:         int kind = NameLooksLikeBackground(name) ? 1 : 0;
+00535:         if (!kind && mRawGetTexture) {
+00536:             // Generic names ("Raw Image"): decide by the texture (tiling/pattern/bg textures).
+00537:             void* tex = Call(mRawGetTexture, graphic, {});
+00538:             void* tn = tex ? Call(mGetName, tex, {}) : nullptr;
+00539:             if (NameLooksLikeBackground(tn) || StrHas(tn, L"tile") || StrHas(tn, L"logo_pattern")) {
+00540:                 kind = 1;
+00541:             }
+00542:         }
+00543:         rawKind[graphic] = kind;
+00544:         if (rawLogged < 40 && name) {
+00545:             ++rawLogged;
+00546:             char buf[128]{};
+
+---
+00554:         return kind == 0;
+00555:     }
+00556:     // Image with a sprite: Sliced/Tiled (9-slice) = panel or button background; Simple/Filled = icon.
+00557:     static int RoleOf(void* graphic) {
+00558:         if (objectClass(graphic) == cRawImage) {
+00559:             return RPanel;
+00560:         }
+00561:         if (objectClass(graphic) != cImage || fSprite < 0 || At<void*>(graphic, fSprite) == nullptr) {
+00562:             return RPlain;
+00563:         }
+00564:         int32_t type = fImageType >= 0 ? At<int32_t>(graphic, fImageType) : 0;
+00565:         return (type == 1 || type == 2) ? RPanel : RIcon;
+00566:     }
+00567:     // Some large Watch/Home surfaces (bottom nav bar, Home panel) are orange/beige INSIDE
+00568:     // the sprite artwork. A tint multiplies, so it can only darken that art, never turn it
+00569:     // blue. For those big white-tinted Simple images we swap in one of the game's own
+
+---
+00609:         }
+00610:         for (size_t i = 0; i < ArrayLen(arr); ++i) {
+00611:             __try {
+00612:                 void* g = ArrayAt(arr, i);
+00613:                 if (!g || !Alive(g) || objectClass(g) != cImage) {
+00614:                     continue;
+00615:                 }
+00616:                 int32_t type = At<int32_t>(g, fImageType);
+00617:                 Color c = At<Color>(g, fColor);
+00618:                 float h, sat, v;
+00619:                 ToHsv(c, h, sat, v);
+00620:                 if (type == 1 && sat < 0.08f && v > 0.82f && At<void*>(g, fSprite)) {
+00621:                     float w, hh;
+
+---
+00651:     static void NeutralizeBakedSurface(void* g, const Color& tint) {
+00652:         if (current == 0 || !neutralPanelSprite || !mImgSetSprite) {
+00653:             return;
+00654:         }
+00655:         if (objectClass(g) != cImage || fSprite < 0 || fImageType < 0) {
+00656:             return;
+00657:         }
+00658:         if (neutralizedSurfaces.count(g)) {
+00659:             return;
+00660:         }
+00661:         void* spr = At<void*>(g, fSprite);
+00662:         if (!spr || spr == neutralPanelSprite) {
+00663:             return;
+
+---
+00685:         bool buttonShape = w >= 120.f && hh >= 22.f && hh <= 180.f;
+00686:         if (!barShape && !panelShape && !buttonShape) {
+00687:             return;
+00688:         }
+00689:         void* go = GameObjectOf(g);
+00690:         void* name = go ? Call(mGetName, go, {}) : nullptr;
+00691:         void* par = go ? TransformParent(Call(mGoTransform, go, {})) : nullptr;
+00692:         void* parentName = par ? Call(mGetName, par, {}) : nullptr;
+00693:         // Shape is authoritative for full-width bars/panels because the 2026 objects often
+00694:         // use generated names that contain none of the old nav/header keywords.
+00695:         /* THEMES_V8_FULLWIDTH */
+00696:         bool fullWidth = w >= 620.f && (barShape || panelShape);
+00697:         if (!fullWidth && !SurfaceName(name) && !SurfaceName(parentName)) {
+00698:             return;
+00699:         }
+00700:         originalSprites[g] = {spr, type};
+
+---
+00780:         __try {
+00781:             if (!Alive(g)) {
+00782:                 return true;
+00783:             }
+00784:             void* k = objectClass(g);
+00785:             if (IsTmpNs(k)) {
+00786:                 if (k != cTmpUgui) {
+00787:                     return true; // TMP_SubMeshUI etc.
+00788:                 }
+00789:                 ApplyTo(g, true);
+00790:             } else {
+00791:                 ApplyTo(g, false);
+00792:             }
+
+---
+00796:         }
+00797:     }
+00798:     static void RecolorAll() {
+00799:         bool inactive = true; // the whole loaded UI, including closed Watch pages
+00800:         void* arr = Call(mFindObjects, nullptr, {tGraphic, &inactive});
+00801:         size_t n = ArrayLen(arr), faults = 0;
+00802:         FindNeutralPanelSprite(arr);
+00803:         for (size_t i = 0; i < n; ++i) {
+00804:             void* g = ArrayAt(arr, i);
+00805:             if (g && !SafeApply(g)) {
+00806:                 if (++faults <= 3) {
+00807:                     Log("[Theme] graphic %zu faulted; skipped", i);
+00808:                 }
+
+---
+00815:             int logged = 0;
+00816:             for (size_t i = 0; i < n && logged < 60; ++i) {
+00817:                 __try {
+00818:                     void* g = ArrayAt(arr, i);
+00819:                     if (!g || !Alive(g) || IsTmpNs(objectClass(g))) {
+00820:                         continue;
+00821:                     }
+00822:                     float w, hh;
+00823:                     SizeOf(g, w, hh);
+00824:                     if (w < 500.f && !(w >= 250.f && hh >= 250.f)) {
+00825:                         continue;
+00826:                     }
+00827:                     void* go = GameObjectOf(g);
+00828:                     void* par = go ? TransformParent(Call(mGoTransform, go, {})) : nullptr;
+00829:                     char nm[64], pn[64];
+00830:                     NameAscii(go ? Call(mGetName, go, {}) : nullptr, nm, 64);
+00831:                     NameAscii(par ? Call(mGetName, par, {}) : nullptr, pn, 64);
+00832:                     Color c = At<Color>(g, fColor);
+00833:                     const char* cls = objectClass(g) == cImage      ? "Image"
+00834:                                       : objectClass(g) == cRawImage ? "RawImage"
+00835:                                                                     : "Graphic";
+00836:                     Log("[Theme] big %s '%s' (in '%s') %.0fx%.0f role=%d col=%.2f,%.2f,%.2f,%.2f", cls, nm,
+00837:                         pn, w, hh, RoleOf(g), c.r, c.g, c.b, c.a);
+00838:                     ++logged;
+00839:                 } __except (EXCEPTION_EXECUTE_HANDLER) {
+00840:                 }
+00841:             }
+00842:         }
+
+---
+00874:             if (!Alive(opt)) {
+00875:                 continue;
+00876:             }
+00877:             bool sel = (int)i == current;
+00878:             void* arr = ComponentsIn(opt, tGraphic);
+00879:             for (size_t j = 0; j < ArrayLen(arr); ++j) {
+00880:                 void* g = ArrayAt(arr, j);
+00881:                 if (!g || IsTmpNs(objectClass(g))) {
+00882:                     continue;
+00883:                 }
+00884:                 void* go = GameObjectOf(g);
+00885:                 if (go == opt) {
+00886:                     continue;
+00887:                 }
+00888:                 void* name = Call(mGetName, go, {});
+00889:                 if (!loggedOption && i == 0) {
+00890:                     char buf[96]{};
+00891:                     int32_t len = name ? (std::min)(At<int32_t>(name, 0x10), 90) : 0;
+00892:                     for (int32_t k = 0; k < len; ++k) {
+00893:                         buf[k] = char(reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14)[k]);
+00894:                     }
+00895:                     Log("[Theme] option child '%s' (%s)", buf, ClassName(objectClass(g)));
+00896:                 }
+00897:                 if (IsIndicator(name)) {
+00898:                     Call(mSetActive, go, {&sel});
+00899:                 }
+00900:             }
+00901:             if (i < themeLabels.size() && Alive(themeLabels[i])) {
+00902:                 Color base = i < themeLabelBase.size() ? themeLabelBase[i] : Color{1, 1, 1, 1};
+00903:                 Color c = sel ? on : (current == 0 ? base : Map(base, RText, false));
+
+---
+00918:         }
+00919:     }
+00920: 
+00921:     // Removes the game's own behaviours from the clone so its radio buttons can't
+00922:     // change graphics quality; Unity UI/layout/TMP components are kept.
+00923:     static void StripGameBehaviours(void* go) {
+00924:         void* arr = ComponentsIn(go, tComponent);
+00925:         int removed = 0;
+00926:         for (size_t i = 0; i < ArrayLen(arr); ++i) {
+00927:             void* c = ArrayAt(arr, i);
+00928:             if (!c) {
+00929:                 continue;
+00930:             }
+00931:             const char* ns = ClassNs(objectClass(c));
+00932:             if (!strncmp(ns, "UnityEngine", 11) || !strcmp(ns, "TMPro")) {
+00933:                 continue;
+00934:             }
+00935:             Call(mDestroyImmediate, nullptr, {c});
+00936:             ++removed;
+00937:         }
+00938:         LogVerbose("[Theme] stripped %d game behaviours from the cloned card", removed);
+00939:     }
+00940:     static void MakeClickable(void* go) {
+00941:         void* arr = ComponentsIn(go, tGraphic);
+00942:         bool yes = true;
+00943:         void* raycast = Method(cGraphic, "set_raycastTarget", 1);
+00944:         for (size_t i = 0; i < ArrayLen(arr); ++i) {
+00945:             Call(raycast, ArrayAt(arr, i), {&yes});
+00946:         }
+00947:         void* buttons = ComponentsIn(go, tButton, false);
+00948:         void* btn = ArrayLen(buttons) ? ArrayAt(buttons, 0) : Call(mAddComponent, go, {tButton});
+00949:         int32_t none = 0; // Selectable.Transition.None
+00950:         if (btn) {
+00951:             Call(mSetTransition, btn, {&none});
+00952:         }
+00953:     }
+00954:     // Smallest ancestor (<= 8 up) of a "Graphics Quality" label that also holds "High":
+00955:     // the game's own radio-option card.
+00956:     static void* SourceCard(void* gqLabel) {
+00957:         int depth = 0;
+00958:         for (void* a = TransformParent(Transform(gqLabel)); a && depth < 8; a = TransformParent(a), ++depth) {
+00959:             if (LabelUnder(GameObjectOf(a), L"High")) {
+00960:                 return a;
+00961:             }
+00962:         }
+00963:         return nullptr;
+00964:     }
+00965:     // Clones the game's Graphics Quality card into `container` at `index`, titled `title`,
+00966:     // with `n` options laid out `perRow` per row. Option GameObjects are named
+00967:     // "FluxOpt<tag><i>" so Button.Press can route clicks. Returns the card GameObject.
+00968:     // THEMES_V9: hide the grey box drawn behind each option (and the title): any non-text
+00969:     // graphic at least 90x36 that is not the radio indicator becomes fully transparent but
+00970:     // stays a raycast target, so the option is still clickable.
+00971:     static void ClearBoxes(void* go, bool includeSelf) {
+00972:         void* arr = ComponentsIn(go, tGraphic);
+00973:         for (size_t j = 0; j < ArrayLen(arr); ++j) {
+00974:             void* g = ArrayAt(arr, j);
+00975:             if (!g || IsTmpNs(objectClass(g)) || fColor < 0) {
+00976:                 continue;
+00977:             }
+00978:             void* gGo = GameObjectOf(g);
+00979:             if (!includeSelf && gGo == go) {
+00980:                 continue;
+00981:             }
+00982:             if (IsIndicator(Call(mGetName, gGo, {}))) {
+00983:                 continue;
+00984:             }
+00985:             float w, h;
+00986:             SizeOf(g, w, h);
+00987:             if (fabsf(w) < 90.f || fabsf(h) < 36.f) {
+00988:                 continue;
+00989:             }
+00990:             Color c = At<Color>(g, fColor);
+
+---
+01001:         }
+01002:     }
+01003:     static void ClearTitleBox(void* titleLabel) {
+01004:         __try {
+01005:             void* tp = titleLabel ? TransformParent(Transform(titleLabel)) : nullptr;
+01006:             float tw = 0, th = 0;
+01007:             if (tp) {
+01008:                 void* tpGo = GameObjectOf(tp);
+01009:                 void* gs = ComponentsIn(tpGo, tGraphic, false);
+01010:                 void* g0 = ArrayLen(gs) ? ArrayAt(gs, 0) : nullptr;
+01011:                 if (g0) {
+01012:                     SizeOf(g0, tw, th);
+01013:                 }
+01014:                 if (g0 && fabsf(tw) < 420.f) {
+01015:                     ClearBoxes(tpGo, true); // grey box behind "Themes"
+01016:                 }
+01017:             }
+
+---
+01023:                                  std::vector<void*>& outOpts, std::vector<void*>& outLabels,
+01024:                                  void** outTitle) {
+01025:         outOpts.clear();
+01026:         outLabels.clear();
+01027:         void* cardGo = Clone(GameObjectOf(srcCard));
+01028:         if (!cardGo) {
+01029:             Log("[FluxUi] clone failed");
+01030:             return nullptr;
+01031:         }
+01032:         SetName(cardGo, marker);
+01033:         void* cardT = Call(mGoTransform, cardGo, {});
+01034:         bool keepWorld = false, on = true;
+01035:         Call(mSetParent, cardT, {container, &keepWorld});
+01036:         Call(mSetSibling, cardT, {&index});
+01037:         Call(mSetActive, cardGo, {&on});
+01038:         StripGameBehaviours(cardGo);
+01039:         void* titleLabel = LabelUnder(cardGo, L"Graphics Quality");
+01040:         SetText(titleLabel, title);
+01041:         ClearTitleBox(titleLabel);
+
+---
+01047:         if (!low || !high) {
+01048:             Log("[FluxUi] option labels not found");
+01049:             return cardGo;
+01050:         }
+01051:         void *lowT = Transform(low), *highT = Transform(high), *row = nullptr, *tmpl = nullptr;
+01052:         for (void* a = TransformParent(lowT); a; a = TransformParent(a)) {
+01053:             if (IsChildOf(highT, a)) {
+01054:                 row = a;
+01055:                 break;
+01056:             }
+01057:         }
+01058:         for (void* a = lowT; a; a = TransformParent(a)) {
+01059:             if (TransformParent(a) == row) {
+01060:                 tmpl = a;
+01061:                 break;
+01062:             }
+01063:         }
+01064:         if (!row || !tmpl) {
+01065:             Log("[FluxUi] option row not found");
+01066:             return cardGo;
+01067:         }
+
+---
+01069:         for (int32_t i = count - 1; i >= 0; --i) {
+01070:             void* ch = Call(mGetChild, row, {&i});
+01071:             if (ch && ch != tmpl) {
+01072:                 bool off = false;
+01073:                 void* chGo = GameObjectOf(ch);
+01074:                 Call(mSetActive, chGo, {&off});
+01075:                 Call(mDestroy, nullptr, {chGo});
+01076:             }
+01077:         }
+01078:         int rows = (n + perRow - 1) / perRow;
+01079:         std::vector<void*> rowList{row};
+01080:         void* rowParent = TransformParent(row);
+01081:         int32_t rowIndex = Unbox<int32_t>(Call(mGetSibling, row, {}), 0);
+01082:         for (int r = 1; r < rows; ++r) {
+01083:             void* extraGo = Clone(GameObjectOf(row));
+01084:             void* extra = extraGo ? Call(mGoTransform, extraGo, {}) : nullptr;
+01085:             if (!extra) {
+01086:                 break;
+01087:             }
+01088:             Call(mSetParent, extra, {rowParent, &keepWorld});
+01089:             int32_t ri = rowIndex + r;
+01090:             Call(mSetSibling, extra, {&ri});
+01091:             rowList.push_back(extra);
+01092:         }
+
+---
+01099:             void* opt;
+01100:             if (i == 0) {
+01101:                 // THEMES_V9: the kept template itself. GetChild(0) could return a sibling that
+01102:                 // Destroy() had only scheduled, which left a stray "Low" option on screen.
+01103:                 opt = GameObjectOf(tmpl);
+01104:             } else if (i % perRow == 0) {
+01105:                 int32_t zero = 0;
+01106:                 opt = GameObjectOf(Call(mGetChild, parent, {&zero}));
+01107:             } else {
+01108:                 opt = Clone(GameObjectOf(tmpl));
+01109:                 if (opt) {
+01110:                     Call(mSetParent, Call(mGoTransform, opt, {}), {parent, &keepWorld});
+01111:                 }
+01112:             }
+01113:             if (!opt) {
+01114:                 continue;
+01115:             }
+01116:             char name[32];
+01117:             sprintf_s(name, "FluxOpt%c%d", tag, i);
+01118:             SetName(opt, name);
+01119:             Call(mSetActive, opt, {&on});
+01120:             void* labels = ComponentsIn(opt, tTmpText);
+01121:             void* lbl = ArrayLen(labels) ? ArrayAt(labels, 0) : nullptr;
+01122:             for (size_t k = 0; k < ArrayLen(labels); ++k) {
+01123:                 SetText(ArrayAt(labels, k), names[i]); // every label: no leftover "Low"
+01124:             }
+01125:             MakeClickable(opt);
+01126:             ClearOptionBoxes(opt);
+01127:             outOpts.push_back(opt);
+01128:             outLabels.push_back(lbl);
+
+---
+01141:         if (!srcCard) {
+01142:             Log("[Theme] Graphics Quality card not found");
+01143:             return;
+01144:         }
+01145:         void* container = TransformParent(srcCard);
+01146:         if (!container) {
+01147:             return;
+01148:         }
+01149:         int32_t index = Unbox<int32_t>(Call(mGetSibling, srcCard, {}), 0) + 1;
+01150:         // Eight options across two rows overflow the stock Graphics Quality card. Keep one
+01151:         // compact row; the stock horizontal layout then reserves the same height as every setting.
+01152:         card = CloneOptionCard(srcCard, container, index, "FluxThemesCard", "Themes", Names, NameCount,
+01153:                                NameCount, 'T', options, themeLabels, nullptr);
+
+---
+01164:     }
+01165: 
+01166: 
+01167:     // ---- hooks -------------------------------------------------------------------
+01168:     static void GraphicOnEnable(void* g, void* method) {
+01169:         __try {
+01170:             if (active && current != 0 && fColor >= 0 && !Skip(g) && !IsTmpNs(objectClass(g))) {
+01171:                 Color c = At<Color>(g, fColor), m = Map(c, RoleOf(g), false);
+01172:                 if (!Same(c, m)) {
+01173:                     At<Color>(g, fColor) = m;
+01174:                     Remember(g, c, m);
+01175:                 }
+01176:             }
+01177:         } __except (EXCEPTION_EXECUTE_HANDLER) {
+01178:         }
+01179:         graphicOnEnableOriginal(g, method);
+01180:     }
+01181:     static void TmpOnEnable(void* t, void* method) {
+01182:         __try {
+01183:             if (active) {
+01184:                 if (!card || !Alive(card)) {
+01185:                     if (StrEq(TmpText(t), L"Graphics Quality")) {
+01186:                         pendingLabel = t;
+01187:                     }
+01188:                 }
+01189:                 if (StrHas(TmpText(t), L"FPS")) {
+
+---
+01208:                 }
+01209:             }
+01210:         } __except (EXCEPTION_EXECUTE_HANDLER) {
+01211:         }
+01212:         tmpOnEnableOriginal(t, method);
+01213:     }
+01214:     static void SetColor(void* g, Color c, void* method) {
+01215:         // The game's own runtime colour writes (hover/selection/state): accent-only remap,
+01216:         // which is idempotent, so the game and the theme never fight.
+01217:         if (active && current != 0 && !inSetColor) {
+01218:             __try {
+01219:                 // Never let hover/selection writes recolour the theme picker itself or visual content.
+01220:                 if (!Skip(g) && !IsOwnUi(g) && IsAccent(c)) {
+
+---
+01227:     }
+01228:     static void ButtonPress(void* button, void* method) {
+01229:         __try {
+01230:             if (active) {
+01231:                 void* go = GameObjectOf(button);
+01232:                 void* name = go ? Call(mGetName, go, {}) : nullptr;
+01233:                 if (StrStarts(name, L"FluxOpt")) {
+01234:                     int32_t len = At<int32_t>(name, 0x10);
+01235:                     const wchar_t* w = reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14);
+01236:                     if (len >= 9) {
+01237:                         wchar_t tag = w[7];
+01238:                         int idx = 0;
+01239:                         for (int32_t i = 8; i < len && w[i] >= L'0' && w[i] <= L'9'; ++i) {
+01240:                             idx = idx * 10 + (w[i] - L'0');
+
+---
+01253:         } __except (EXCEPTION_EXECUTE_HANDLER) {
+01254:         }
+01255:         buttonPressOriginal(button, method);
+01256:     }
+01257:     // Main-thread pump (CanvasUpdateRegistry.PerformUpdate, once per rendered frame).
+01258:     // Only checks two flags; builds the card / applies a pick the frame after the event,
+01259:     // outside the activation pass where hierarchy changes are not allowed.
+01260:     static void PerformUpdate(void* instance, void* method) {
+01261:         performUpdateOriginal(instance, method);
+01262:         if (!active) {
+01263:             return;
+01264:         }
+01265:         if (pendingLabel) {
+
+---
+01273:                 Log("[Theme] card build fault");
+01274:             }
+01275:         }
+01276:         __try {
+01277:             DevOnly::Pump();
+01278:         } __except (EXCEPTION_EXECUTE_HANDLER) {
+01279:             Log("[Owner] pump fault");
+01280:         }
+01281:         if (pendingPick >= 0) {
+01282:             int pick = pendingPick;
+01283:             pendingPick = -1;
+01284:             bool fromUser = pick < 100;
+01285:             if (!fromUser) {
+01286:                 pick -= 100;
+01287:             }
+
+---
+01319:         assemblyOpen = reinterpret_cast<decltype(assemblyOpen)>(Api(142));
+01320:         assemblyImage = reinterpret_cast<decltype(assemblyImage)>(Api(15));
+01321:         classFromName = reinterpret_cast<decltype(classFromName)>(Api(104));
+01322:         fieldFromName = reinterpret_cast<decltype(fieldFromName)>(Api(86));
+01323:         runtimeInvoke = reinterpret_cast<decltype(runtimeInvoke)>(Api(125));
+01324:         classType = reinterpret_cast<decltype(classType)>(Api(89));
+01325:         typeObject = reinterpret_cast<decltype(typeObject)>(Api(116));
+01326:         methodIsGeneric =
+01327:             reinterpret_cast<decltype(methodIsGeneric)>(Api(RR::Methods::Unity::ApiMethodIsGeneric));
+01328:         methodParamCount =
+01329:             reinterpret_cast<decltype(methodParamCount)>(Api(RR::Methods::Unity::ApiMethodParamCount));
+01330:         apiReady = domainGet && assemblyOpen && assemblyImage && classFromName && fieldFromName &&
+01331:                    runtimeInvoke && classType && typeObject && methodIsGeneric && methodParamCount;
+01332:         if (!apiReady) {
+01333:             Log("[Theme] il2cpp API gates unavailable; themes disabled");
+01334:         }
+01335:         return apiReady;
+01336:     }
+01337:     // MethodInfo's code-pointer slot. This client's MethodInfo is not laid out with
+01338:     // methodPointer at +0 (hooking +0 gave MH_ERROR_NOT_EXECUTABLE in duo 47433889362).
+01339:     // Pick the slot whose value is executable GameAssembly code and differs across
+01340:     // several void() methods; the invoker slot is shared by identical signatures.
+01341:     static int codeSlot = -1;
+01342:     static bool InGameCode(void* p) {
+01343:         static uintptr_t lo = 0, hi = 0;
+01344:         if (!lo) {
+01345:             auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"GameAssembly.dll"));
+01346:             if (!base) {
+01347:                 return false;
+01348:             }
+
+---
+01401:     static void* TypeOf(void* klass) {
+01402:         return klass ? typeObject(classType(klass)) : nullptr;
+01403:     }
+01404: 
+01405:     // Called once from a main-thread hook after IL2CPP is initialized.
+01406:     static void Start() {
+01407:         if (!apiReady || InterlockedCompareExchange(&started, 1, 0) != 0) {
+01408:             return;
+01409:         }
+01410:         __try {
+01411:             void* core = Image("UnityEngine.CoreModule");
+01412:             void* ui = Image("UnityEngine.UI");
+01413:             void* tmp = Image("Unity.TextMeshPro");
+
+---
+01415:                 Log("[Theme] images missing core=%d ui=%d tmp=%d", !!core, !!ui, !!tmp);
+01416:                 return;
+01417:             }
+01418:             cObject = classFromName(core, "UnityEngine", "Object");
+01419:             cComponent = classFromName(core, "UnityEngine", "Component");
+01420:             cGameObject = classFromName(core, "UnityEngine", "GameObject");
+01421:             cTransform = classFromName(core, "UnityEngine", "Transform");
+01422:             cRectTransform = classFromName(core, "UnityEngine", "RectTransform");
+01423:             cGraphic = classFromName(ui, "UnityEngine.UI", "Graphic");
+01424:             cImage = classFromName(ui, "UnityEngine.UI", "Image");
+01425:             cRawImage = classFromName(ui, "UnityEngine.UI", "RawImage");
+01426:             cButton = classFromName(ui, "UnityEngine.UI", "Button");
+01427:             cSelectable = classFromName(ui, "UnityEngine.UI", "Selectable");
+01428:             cCanvasRegistry = classFromName(ui, "UnityEngine.UI", "CanvasUpdateRegistry");
+01429:             cTmpText = classFromName(tmp, "TMPro", "TMP_Text");
+01430:             cTmpUgui = classFromName(tmp, "TMPro", "TextMeshProUGUI");
+
+---
+01436:             fFontColor = FieldOffset(cTmpText, "m_fontColor");
+01437:             fFontColor32 = FieldOffset(cTmpText, "m_fontColor32");
+01438:             fText = FieldOffset(cTmpText, "m_text");
+01439: 
+01440:             mGetGameObject = Method(cComponent, "get_gameObject", 0);
+01441:             mGetTransform = Method(cComponent, "get_transform", 0);
+01442:             mGetParent = Method(cTransform, "get_parent", 0);
+01443:             mSetParent = Method(cTransform, "SetParent", 2);
+01444:             mGetSibling = Method(cTransform, "GetSiblingIndex", 0);
+01445:             mSetSibling = Method(cTransform, "SetSiblingIndex", 1);
+01446:             mChildCount = Method(cTransform, "get_childCount", 0);
+01447:             mGetChild = Method(cTransform, "GetChild", 1);
+01448:             mGoTransform = Method(cGameObject, "get_transform", 0);
+01449:             mSetActive = Method(cGameObject, "SetActive", 1);
+01450:             mGetComponents = Method(cGameObject, "GetComponentsInternal", 6);
+01451:             mAddComponent = Method(cGameObject, "AddComponent", 1);
+01452:             mSetName = Method(cObject, "set_name", 1);
+01453:             mGetName = Method(cObject, "get_name", 0);
+01454:             mClone = Method(cObject, "Internal_CloneSingle", 1);
+01455:             mDestroy = Method(cObject, "Destroy", 1);
+01456:             mDestroyImmediate = Method(cObject, "DestroyImmediate", 1);
+01457:             mFindObjects = Method(cObject, "FindObjectsOfType", 2);
+01458:             mTmpSetText = Method(cTmpText, "set_text", 1);
+01459:             mTmpSetColor = Method(cTmpText, "set_color", 1);
+01460:             mSetColor = Method(cGraphic, "set_color", 1);
+01461:             mGetRect = Method(cRectTransform, "get_rect", 0);
+01462:             mRawGetTexture = Method(cRawImage, "get_texture", 0);
+01463:             Log("[Theme] rect=%d rawtex=%d", !!mGetRect, !!mRawGetTexture);
+01464:             mSetTransition = Method(cSelectable, "set_transition", 1);
+01465:             tGraphic = TypeOf(cGraphic);
+01466:             tComponent = TypeOf(cComponent);
+01467:             tTmpText = TypeOf(cTmpText);
+01468:             tButton = TypeOf(cButton);
+01469: 
+01470:             Log("[Theme] resolved fields color=%d fontColor=%d text=%d cached=%d imageType=%d", fColor,
+01471:                 fFontColor, fText, fCachedPtr, fImageType);
+01472:             bool methodsOk = mGetGameObject && mGetTransform && mGetParent && mSetParent && mGetSibling &&
+01473:                              mSetSibling && mChildCount && mGetChild && mGoTransform && mSetActive &&
+01474:                              mGetComponents && mAddComponent && mSetName && mGetName && mClone && mDestroy &&
+01475:                              mDestroyImmediate && mFindObjects && mTmpSetText && mTmpSetColor && mSetColor &&
+01476:                              mSetTransition && tGraphic && tComponent && tTmpText && tButton && fColor >= 0 &&
+01477:                              fFontColor >= 0 && fText >= 0 && fCachedPtr >= 0;
+01478:             if (!methodsOk) {
+01479:                 Log("[Theme] missing: go=%d tr=%d par=%d setp=%d gsib=%d ssib=%d cc=%d gc=%d gotr=%d act=%d "
+01480:                     "comps=%d add=%d "
+01481:                     "name=%d gname=%d clone=%d des=%d desi=%d find=%d tmpset=%d tmpcol=%d col=%d trans=%d",
+01482:                     !!mGetGameObject, !!mGetTransform, !!mGetParent, !!mSetParent, !!mGetSibling,
+01483:                     !!mSetSibling, !!mChildCount, !!mGetChild, !!mGoTransform, !!mSetActive, !!mGetComponents,
+01484:                     !!mAddComponent, !!mSetName, !!mGetName, !!mClone, !!mDestroy, !!mDestroyImmediate,
+01485:                     !!mFindObjects, !!mTmpSetText, !!mTmpSetColor, !!mSetColor, !!mSetTransition);
+01486:                 return;
+01487:             }
+01488:             Load();
+01489:             {
+01490:                 void* probe[4] = {Method(cGraphic, "OnEnable", 0), Method(cTmpUgui, "OnEnable", 0),
+01491:                                   Method(cButton, "Press", 0), Method(cCanvasRegistry, "PerformUpdate", 0)};
+01492:                 FindCodeSlot(probe, 4);
+01493:             }
+01494:             bool hooks =
+01495:                 HookMethod(Method(cGraphic, "OnEnable", 0), reinterpret_cast<void*>(GraphicOnEnable),
+01496:                            reinterpret_cast<void**>(&graphicOnEnableOriginal), "Graphic.OnEnable") &&
+01497:                 HookMethod(Method(cTmpUgui, "OnEnable", 0), reinterpret_cast<void*>(TmpOnEnable),
+01498:                            reinterpret_cast<void**>(&tmpOnEnableOriginal), "TextMeshProUGUI.OnEnable") &&
+01499:                 HookMethod(mSetColor, reinterpret_cast<void*>(SetColor),
+01500:                            reinterpret_cast<void**>(&setColorOriginal), "Graphic.set_color") &&
+01501:                 HookMethod(Method(cButton, "Press", 0), reinterpret_cast<void*>(ButtonPress),
+01502:                            reinterpret_cast<void**>(&buttonPressOriginal), "Button.Press") &&
+01503:                 HookMethod(
+01504:                     Method(cCanvasRegistry, "PerformUpdate", 0), reinterpret_cast<void*>(PerformUpdate),
+01505:                     reinterpret_cast<void**>(&performUpdateOriginal), "CanvasUpdateRegistry.PerformUpdate");
+01506:             active = hooks;
