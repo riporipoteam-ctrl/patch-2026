@@ -17,57 +17,74 @@ jobs:
       - name: Apply targeted Themes v8 changes
         shell: python
         run: |
+          import re
           from pathlib import Path
           p = Path('2026Patch/src/RR/Patching/Themes.inc')
           s = p.read_text(encoding='utf-8').replace('\r\n', '\n')
-          marker = '// THEMES_V8_CONTRAST_AND_WATCH_CHROME'
-          if marker in s:
-              print('already applied')
-              raise SystemExit(0)
+          report = []
 
-          # Broaden all-surface detection for the remaining room details / Watch chrome in the
-          # supplied screenshot. These are baked Images and often use generic names.
-          old = 'bool fullWidth = w >= 780.f && h >= 32.f && h <= 380.f;'
-          new = '''// THEMES_V8_CONTRAST_AND_WATCH_CHROME
-              // Watch/This Room/Maker Pen chrome can be narrower than the diagnostic 780px
-              // threshold after Canvas scaling. Keep ordinary thumbnails protected below.
-              bool fullWidth = w >= 620.f && h >= 24.f && h <= 420.f;'''
-          if old not in s:
-              raise SystemExit('fullWidth anchor missing')
-          s = s.replace(old, new, 1)
+          def loose(text):
+              # Match regardless of clang-format spacing / line breaks.
+              return re.compile(r'\s+'.join(re.escape(t) for t in text.split()))
 
-          # Protect every media-like name, including photos nested beneath generic panels.
-          old = '''StrHas(n, L"thumbnail") || StrHas(n, L"preview") || StrHas(n, L"avatar") ||
-                    StrHas(n, L"portrait") || StrHas(n, L"photo") || StrHas(n, L"icon") || StrHas(n, L"logo") ||'''
-          new = '''StrHas(n, L"thumbnail") || StrHas(n, L"preview") || StrHas(n, L"avatar") ||
-                    StrHas(n, L"portrait") || StrHas(n, L"photo") || StrHas(n, L"snapshot") ||
-                    StrHas(n, L"roomimage") || StrHas(n, L"imagecontent") || StrHas(n, L"icon") ||
-                    StrHas(n, L"logo") ||'''
-          if old not in s:
-              raise SystemExit('media guard anchor missing')
-          s = s.replace(old, new, 1)
+          def sub(label, marker, old, new):
+              global s
+              if marker in s:
+                  report.append(label + ': already applied')
+                  return
+              m = loose(old).search(s)
+              if not m:
+                  report.append(label + ': ANCHOR MISSING')
+                  return
+              s = s[:m.start()] + new + s[m.end():]
+              report.append(label + ': applied')
 
-          # The remaining orange tab/header/button shells have generic names but retain the
-          # old orange/peach tint. Permit the neutral sprite swap at smaller button sizes while
-          # excluding square media and tiny icons.
-          old = '''return nameSaysSurface && plausible && safeTint && !IsImageContent(image);'''
-          new = '''const bool buttonChrome = nameSaysSurface && w >= 120.f && h >= 22.f && h <= 180.f;
-              return (plausible || buttonChrome) && safeTint && !IsImageContent(image);'''
-          if old not in s:
-              raise SystemExit('surface return anchor missing')
-          s = s.replace(old, new, 1)
+          # 1. Watch / This Room / Maker Pen chrome is often narrower than the old
+          #    520px bar rule after Canvas scaling, and the orange tab and action
+          #    buttons are button-sized shells that never qualified at all.
+          sub('shapes', 'THEMES_V8_SHAPES',
+          'bool barShape = w >= 520.f && hh >= 36.f && hh <= 360.f; bool panelShape = w >= 420.f && hh >= 220.f; if (!barShape && !panelShape) { return; }',
+          '/* THEMES_V8_SHAPES */\n'
+          '        bool barShape = w >= 400.f && hh >= 20.f && hh <= 420.f;\n'
+          '        bool panelShape = w >= 320.f && hh >= 160.f;\n'
+          '        bool buttonShape = w >= 120.f && hh >= 22.f && hh <= 180.f;\n'
+          '        if (!barShape && !panelShape && !buttonShape) {\n'
+          '            return;\n'
+          '        }')
 
-          p.write_text(s, encoding='utf-8', newline='\n')
-      - name: Format
-        shell: pwsh
-        run: .\format.ps1
-      - name: Commit source
+          # 2. Only full-width bars/panels may skip the name check. Button-sized
+          #    shells must still match a surface name, so thumbnails and item art
+          #    can never be swapped for a blank panel.
+          sub('fullwidth', 'THEMES_V8_FULLWIDTH',
+          'bool fullWidth = w >= 780.f;',
+          '/* THEMES_V8_FULLWIDTH */\n'
+          '        bool fullWidth = w >= 620.f && (barShape || panelShape);')
+
+          # 3. More media names stay protected from the recolour sweep.
+          sub('media', 'THEMES_V8_MEDIA',
+          'L"profileimage", L"profile image", L"iconimage", L"itemimage",',
+          '/* THEMES_V8_MEDIA */ L"profileimage", L"profile image", L"iconimage", L"itemimage",\n'
+          '                                        L"snapshot", L"imagecontent", L"itemthumb", L"cardimage",')
+
+          p.write_text(s, encoding='utf-8')
+          Path('themes-v8-report.txt').write_text('\n'.join(report) + '\n', encoding='utf-8')
+          print('\n'.join(report))
+      - name: Format and commit source and report
         shell: bash
         run: |
           set -e
-          git config user.name github-actions[bot]
-          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-          git add 2026Patch/src/RR/Patching/Themes.inc
-          if git diff --cached --quiet; then exit 0; fi
-          git commit -m "fix(theme): finish Watch chrome and media contrast"
+          sudo apt-get update -qq && sudo apt-get install -y clang-format >/dev/null 2>&1 || true
+          clang-format -i 2026Patch/src/RR/Patching/Themes.inc || true
+          git config user.name riporipoteam-ctrl
+          git config user.email 252334652+riporipoteam-ctrl@users.noreply.github.com
+          git add -A 2026Patch/src/RR/Patching/Themes.inc themes-v8-report.txt
+          if git diff --cached --quiet; then
+            echo 'No source changes'
+            exit 0
+          fi
+          git commit -m 'Themes v8: narrower Watch chrome, themed button shells, wider media protection'
           git push origin HEAD:fix/themes-v8-contrast
+          if grep -q 'ANCHOR MISSING' themes-v8-report.txt; then
+            echo 'An anchor was missing - see themes-v8-report.txt'
+            exit 1
+          fi
