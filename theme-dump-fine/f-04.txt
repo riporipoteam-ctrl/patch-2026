@@ -1,0 +1,175 @@
+           }
+        }
+        return false;
+    }
+    static int skipLogged = 0; // THEMES_V6_SKIP_LOG
+    static void LogSkippedBig(void* graphic) {
+        if (skipLogged >= 40 || current == 0) {
+            return;
+        }
+        float w = 0, h = 0;
+        SizeOf(graphic, w, h);
+        if (fabsf(w) < 300.f && fabsf(h) < 300.f) {
+            return;
+        }
+        void* go = GameObjectOf(graphic);
+        void* nm = go ? Call(mGetName, go, {}) : nullptr;
+        char buf[96]{};
+        NameAscii(nm, buf, 96);
+        ++skipLogged;
+        Log("[Theme] skipped big image '%s' %.0fx%.0f", buf, fabsf(w), fabsf(h));
+    }
+
+    static bool Skip(void* graphic) {
+        if (IsOwnUi(graphic)) {
+            return true;
+        }
+        void* k = objectClass(graphic);
+        if (k == cImage && IsImageContent(graphic)) {
+            LogSkippedBig(graphic);
+            return true;
+        }
+        if (k != cRawImage) {
+            return false;
+        }
+        auto it = rawKind.find(graphic);
+        if (it != rawKind.end()) {
+            return it->second == 0;
+        }
+        if (rawKind.size() > 4000) {
+            rawKind.clear();
+        }
+        void* go = GameObjectOf(graphic);
+        void* name = go ? Call(mGetName, go, {}) : nullptr;
+        int kind = NameLooksLikeBackground(name) ? 1 : 0;
+        if (!kind && mRawGetTexture) {
+            // Generic names ("Raw Image"): decide by the texture (tiling/pattern/bg textures).
+            void* tex = Call(mRawGetTexture, graphic, {});
+            void* tn = tex ? Call(mGetName, tex, {}) : nullptr;
+            if (NameLooksLikeBackground(tn) || StrHas(tn, L"tile") || StrHas(tn, L"logo_pattern")) {
+                kind = 1;
+            }
+        }
+        rawKind[graphic] = kind;
+        if (rawLogged < 40 && name) {
+            ++rawLogged;
+            char buf[128]{};
+            int32_t len = (std::min)(At<int32_t>(name, 0x10), 120);
+            const wchar_t* w = reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14);
+            for (int32_t i = 0; i < len; ++i) {
+                buf[i] = w[i] < 128 ? char(w[i]) : '?';
+            }
+            Log("[Theme] RawImage '%s' -> %s", buf, kind ? "background" : "photo (kept)");
+        }
+        return kind == 0;
+    }
+    // Image with a sprite: Sliced/Tiled (9-slice) = panel or button background; Simple/Filled = icon.
+    static int RoleOf(void* graphic) {
+        if (objectClass(graphic) == cRawImage) {
+            return RPanel;
+        }
+        if (objectClass(graphic) != cImage || fSprite < 0 || At<void*>(graphic, fSprite) == nullptr) {
+            return RPlain;
+        }
+        int32_t type = fImageType >= 0 ? At<int32_t>(graphic, fImageType) : 0;
+        return (type == 1 || type == 2) ? RPanel : RIcon;
+    }
+    // Some large Watch/Home surfaces (bottom nav bar, Home panel) are orange/beige INSIDE
+    // the sprite artwork. A tint multiplies, so it can only darken that art, never turn it
+    // blue. For those big white-tinted Simple images we swap in one of the game's own
+    // neutral 9-slice panel sprites (captured from the live UI), then the normal tint applies.
+    static void* neutralPanelSprite = nullptr;
+    static void* mImgSetSprite = nullptr;
+    static void* mImgSetType = nullptr;
+    static std::map<void*, bool> neutralizedSurfaces;
+    static bool SurfaceName(void* name) {
+        static const wchar_t* keys[] = {L"background",
+                                        L"backdrop",
+                                        L"navigation",
+                                        L"navbar",
+                                        L"nav bar",
+                                        /* THEMES_V7_KEYS */ L"bottombar",
+                                        L"bottom bar",
+                                        L"bottomrow",
+                                        L"bottom row",
+                                        L"footer",
+                                        L"header",
+                                        L"panel",
+                                        L"surface",
+                                        L"container",
+                                        L"menu",
+                                        L"bar",
+                                        L"imagetemplate"};
+        for (auto k : keys) {
+            if (StrHas(name, k)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    static void FindNeutralPanelSprite(void* arr) {
+        if (neutralPanelSprite || fSprite < 0 || fImageType < 0 || fColor < 0) {
+            return;
+        }
+        if (!mImgSetSprite) {
+            mImgSetSprite = Method(cImage, "set_sprite", 1);
+        }
+        if (!mImgSetType) {
+            mImgSetType = Method(cImage, "set_type", 1);
+        }
+        for (size_t i = 0; i < ArrayLen(arr); ++i) {
+            __try {
+                void* g = ArrayAt(arr, i);
+                if (!g || !Alive(g) || objectClass(g) != cImage) {
+                    continue;
+                }
+                int32_t type = At<int32_t>(g, fImageType);
+                Color c = At<Color>(g, fColor);
+                float h, sat, v;
+                ToHsv(c, h, sat, v);
+                if (type == 1 && sat < 0.08f && v > 0.82f && At<void*>(g, fSprite)) {
+                    float w, hh;
+                    SizeOf(g, w, hh);
+                    if (fabsf(w) < 120.f || fabsf(hh) < 40.f) {
+                        continue; // a real panel, not a tiny chip
+                    }
+                    neutralPanelSprite = At<void*>(g, fSprite);
+                    Log("[Theme] captured neutral panel sprite (%.0fx%.0f)", w, hh);
+                    return;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
+    static void NeutralizeBakedSurface(void* g, const Color& tint) {
+        if (current == 0 || current == 1 || !neutralPanelSprite || !mImgSetSprite) {
+            return;
+        }
+        if (objectClass(g) != cImage || fSprite < 0 || fImageType < 0) {
+            return;
+        }
+        if (neutralizedSurfaces.count(g)) {
+            return;
+        }
+        void* spr = At<void*>(g, fSprite);
+        if (!spr || spr == neutralPanelSprite) {
+            return;
+        }
+        int32_t type = At<int32_t>(g, fImageType);
+        if (type != 0) {
+            return; // only Simple images carry baked full art
+        }
+        float h, sat, v;
+        ToHsv(tint, h, sat, v);
+        /* THEMES_V7_TINT: baked Watch chrome can be orange/peach/beige tinted, not only white */
+        const bool neutralTint = sat <= 0.18f && v >= 0.72f;
+        const bool orangeTint = sat >= 0.18f && v >= 0.45f && (h <= 0.16f || h >= 0.97f);
+        if (!neutralTint && !orangeTint) {
+            return;
+        }
+        float w, hh;
+        SizeOf(g, w, hh);
+        w = fabsf(w);
+        hh = fabsf(hh);
+        // 2026 Watch headers/footers can be very wide but only 40-55 px high.
+        /* THEMES_V8_S

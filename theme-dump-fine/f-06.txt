@@ -1,0 +1,164 @@
+        return Call(mClone, nullptr, {obj});
+    }
+    static std::vector<void*> themeLabels;
+    static std::vector<Color> themeLabelBase;
+    static bool loggedOption = false;
+    // Selection = the option's own indicator child (named like Selected/Check/Dot/Mark/Indicator)
+    // shown only on the current option, plus an accent label. Backgrounds are never painted
+    // (painting the first graphic gave solid ugly buttons).
+    static bool IsIndicator(void* name) {
+        return StrHas(name, L"select") || StrHas(name, L"check") || StrHas(name, L"indicator") ||
+               StrHas(name, L"dot") || StrHas(name, L"mark") || StrHas(name, L"radio") ||
+               StrHas(name, L"active");
+    }
+    static void RefreshSelectionUnsafe();
+    static void RefreshSelectionUnsafe() {
+        Color on = current == 0 ? Color{0.91f, 0.36f, 0.18f, 1} : Map({0.91f, 0.36f, 0.18f, 1}, RPlain, true);
+        for (size_t i = 0; i < options.size(); ++i) {
+            void* opt = options[i];
+            if (!Alive(opt)) {
+                continue;
+            }
+            bool sel = (int)i == current;
+            void* arr = ComponentsIn(opt, tGraphic);
+            for (size_t j = 0; j < ArrayLen(arr); ++j) {
+                void* g = ArrayAt(arr, j);
+                if (!g || IsTmpNs(objectClass(g))) {
+                    continue;
+                }
+                void* go = GameObjectOf(g);
+                if (go == opt) {
+                    continue;
+                }
+                void* name = Call(mGetName, go, {});
+                if (!loggedOption && i == 0) {
+                    char buf[96]{};
+                    int32_t len = name ? (std::min)(At<int32_t>(name, 0x10), 90) : 0;
+                    for (int32_t k = 0; k < len; ++k) {
+                        buf[k] = char(reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14)[k]);
+                    }
+                    Log("[Theme] option child '%s' (%s)", buf, ClassName(objectClass(g)));
+                }
+                if (IsIndicator(name)) {
+                    Call(mSetActive, go, {&sel});
+                }
+            }
+            if (i < themeLabels.size() && Alive(themeLabels[i])) {
+                Color base = i < themeLabelBase.size() ? themeLabelBase[i] : Color{1, 1, 1, 1};
+                Color c = sel ? on : (current == 0 ? base : Map(base, RText, false));
+                inSetColor = true;
+                Call(mTmpSetColor, themeLabels[i], {&c});
+                inSetColor = false;
+                tracked.erase(themeLabels[i]);
+            }
+        }
+        loggedOption = true;
+    }
+
+    static void RefreshSelection() {
+        __try {
+            RefreshSelectionUnsafe();
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[Theme] selection refresh faulted");
+        }
+    }
+
+    // Removes the game's own behaviours from the clone so its radio buttons can't
+    // change graphics quality; Unity UI/layout/TMP components are kept.
+    static void StripGameBehaviours(void* go) {
+        void* arr = ComponentsIn(go, tComponent);
+        int removed = 0;
+        for (size_t i = 0; i < ArrayLen(arr); ++i) {
+            void* c = ArrayAt(arr, i);
+            if (!c) {
+                continue;
+            }
+            const char* ns = ClassNs(objectClass(c));
+            if (!strncmp(ns, "UnityEngine", 11) || !strcmp(ns, "TMPro")) {
+                continue;
+            }
+            Call(mDestroyImmediate, nullptr, {c});
+            ++removed;
+        }
+        LogVerbose("[Theme] stripped %d game behaviours from the cloned card", removed);
+    }
+    static void MakeClickable(void* go) {
+        void* arr = ComponentsIn(go, tGraphic);
+        bool yes = true;
+        void* raycast = Method(cGraphic, "set_raycastTarget", 1);
+        for (size_t i = 0; i < ArrayLen(arr); ++i) {
+            Call(raycast, ArrayAt(arr, i), {&yes});
+        }
+        void* buttons = ComponentsIn(go, tButton, false);
+        void* btn = ArrayLen(buttons) ? ArrayAt(buttons, 0) : Call(mAddComponent, go, {tButton});
+        int32_t none = 0; // Selectable.Transition.None
+        if (btn) {
+            Call(mSetTransition, btn, {&none});
+        }
+    }
+    // Smallest ancestor (<= 8 up) of a "Graphics Quality" label that also holds "High":
+    // the game's own radio-option card.
+    static void* SourceCard(void* gqLabel) {
+        int depth = 0;
+        for (void* a = TransformParent(Transform(gqLabel)); a && depth < 8; a = TransformParent(a), ++depth) {
+            if (LabelUnder(GameObjectOf(a), L"High")) {
+                return a;
+            }
+        }
+        return nullptr;
+    }
+    // Clones the game's Graphics Quality card into `container` at `index`, titled `title`,
+    // with `n` options laid out `perRow` per row. Option GameObjects are named
+    // "FluxOpt<tag><i>" so Button.Press can route clicks. Returns the card GameObject.
+    static void* CloneOptionCard(void* srcCard, void* container, int32_t index, const char* marker,
+                                 const char* title, const char* const* names, int n, int perRow, char tag,
+                                 std::vector<void*>& outOpts, std::vector<void*>& outLabels,
+                                 void** outTitle) {
+        outOpts.clear();
+        outLabels.clear();
+        void* cardGo = Clone(GameObjectOf(srcCard));
+        if (!cardGo) {
+            Log("[FluxUi] clone failed");
+            return nullptr;
+        }
+        SetName(cardGo, marker);
+        void* cardT = Call(mGoTransform, cardGo, {});
+        bool keepWorld = false, on = true;
+        Call(mSetParent, cardT, {container, &keepWorld});
+        Call(mSetSibling, cardT, {&index});
+        Call(mSetActive, cardGo, {&on});
+        StripGameBehaviours(cardGo);
+        void* titleLabel = LabelUnder(cardGo, L"Graphics Quality");
+        SetText(titleLabel, title);
+        if (outTitle) {
+            *outTitle = titleLabel;
+        }
+        void* low = LabelUnder(cardGo, L"Low");
+        void* high = LabelUnder(cardGo, L"High");
+        if (!low || !high) {
+            Log("[FluxUi] option labels not found");
+            return cardGo;
+        }
+        void *lowT = Transform(low), *highT = Transform(high), *row = nullptr, *tmpl = nullptr;
+        for (void* a = TransformParent(lowT); a; a = TransformParent(a)) {
+            if (IsChildOf(highT, a)) {
+                row = a;
+                break;
+            }
+        }
+        for (void* a = lowT; a; a = TransformParent(a)) {
+            if (TransformParent(a) == row) {
+                tmpl = a;
+                break;
+            }
+        }
+        if (!row || !tmpl) {
+            Log("[FluxUi] option row not found");
+            return cardGo;
+        }
+        int32_t count = Unbox<int32_t>(Call(mChildCount, row, {}), 0);
+        for (int32_t i = count - 1; i >= 0; --i) {
+            void* ch = Call(mGetChild, row, {&i});
+            if (ch && ch != tmpl) {
+                bool off = false;
+                void* chGo = Gam

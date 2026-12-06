@@ -1,0 +1,204 @@
+d - 1] == L' ' || chars[end - 1] == L'\n' || chars[end - 1] == L'\r')) {
+            --end;
+        }
+        return (size_t)end == wl && _wcsnicmp(chars, w, wl) == 0;
+    }
+    static bool StrStarts(void* s, const wchar_t* w) {
+        if (!s) {
+            return false;
+        }
+        int32_t len = At<int32_t>(s, 0x10);
+        size_t wl = wcslen(w);
+        return (size_t)len >= wl &&
+               wcsncmp(reinterpret_cast<const wchar_t*>((uintptr_t)s + 0x14), w, wl) == 0;
+    }
+    // Case-insensitive substring test on an Il2CppString.
+    static bool StrHas(void* s, const wchar_t* w) {
+        if (!s) {
+            return false;
+        }
+        int32_t len = At<int32_t>(s, 0x10);
+        const wchar_t* chars = reinterpret_cast<const wchar_t*>((uintptr_t)s + 0x14);
+        int32_t wl = int32_t(wcslen(w));
+        for (int32_t i = 0; i + wl <= len && len < 4096; ++i) {
+            if (_wcsnicmp(chars + i, w, wl) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+    static bool StrSame(void* a, void* b) {
+        if (!a || !b) {
+            return false;
+        }
+        int32_t la = At<int32_t>(a, 0x10), lb = At<int32_t>(b, 0x10);
+        return la == lb && la < 4096 &&
+               wmemcmp(reinterpret_cast<const wchar_t*>((uintptr_t)a + 0x14),
+                       reinterpret_cast<const wchar_t*>((uintptr_t)b + 0x14), size_t(la)) == 0;
+    }
+    static void* Transform(void* component) {
+        return Call(mGetTransform, component, {});
+    }
+    static void* GameObjectOf(void* component) {
+        return Call(mGetGameObject, component, {});
+    }
+    // On-screen size of a UI graphic (RectTransform.rect width/height); 0 when unknown.
+    static void SizeOf(void* graphic, float& w, float& h) {
+        w = h = 0;
+        if (!mGetRect) {
+            return;
+        }
+        void* t = Call(mGetTransform, graphic, {});
+        if (!t || objectClass(t) != cRectTransform) {
+            return;
+        }
+        void* boxed = Call(mGetRect, t, {});
+        if (!boxed) {
+            return;
+        }
+        w = At<float>(boxed, 0x18);
+        h = At<float>(boxed, 0x1C);
+    }
+    static void NameAscii(void* name, char* buf, int cap) {
+        buf[0] = 0;
+        if (!name) {
+            return;
+        }
+        int32_t len = (std::min)(At<int32_t>(name, 0x10), cap - 1);
+        const wchar_t* w = reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14);
+        for (int32_t i = 0; i < len; ++i) {
+            buf[i] = w[i] < 128 ? char(w[i]) : '?';
+        }
+        buf[len < 0 ? 0 : len] = 0;
+    }
+    static void* TransformParent(void* t) {
+        return Call(mGetParent, t, {});
+    }
+    // Components of a type under a GameObject (recursive, inactive included) as an Il2CppArray.
+    static void* ComponentsIn(void* go, void* type, bool recursive = true) {
+        bool asArray = true, inactive = true, reverse = false;
+        return Call(mGetComponents, go, {type, &asArray, &recursive, &inactive, &reverse, nullptr});
+    }
+    static size_t ArrayLen(void* arr) {
+        return arr ? At<size_t>(arr, 0x18) : 0;
+    }
+    static void* ArrayAt(void* arr, size_t i) {
+        return At<void*>(arr, 0x20 + int32_t(i * 8));
+    }
+
+    static void* TmpText(void* tmp) {
+        return fText >= 0 ? At<void*>(tmp, fText) : nullptr;
+    }
+    static void* LabelUnder(void* go, const wchar_t* text) {
+        void* arr = ComponentsIn(go, tTmpText);
+        for (size_t i = 0; i < ArrayLen(arr); ++i) {
+            if (StrEq(TmpText(ArrayAt(arr, i)), text)) {
+                return ArrayAt(arr, i);
+            }
+        }
+        return nullptr;
+    }
+    static bool IsChildOf(void* t, void* ancestor) {
+        for (int i = 0; t && i < 64; ++i, t = TransformParent(t)) {
+            if (t == ancestor) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ---- colour mapping (same roles as the plugin's FluxThemes.Map) ---------
+    static void ToHsv(const Color& c, float& h, float& s, float& v) {
+        float mx = (std::max)({c.r, c.g, c.b}), mn = (std::min)({c.r, c.g, c.b}), d = mx - mn;
+        v = mx;
+        s = mx > 0 ? d / mx : 0;
+        h = 0;
+        if (d > 0) {
+            if (mx == c.r) {
+                h = fmodf((c.g - c.b) / d, 6.f);
+            } else if (mx == c.g) {
+                h = (c.b - c.r) / d + 2.f;
+            } else {
+                h = (c.r - c.g) / d + 4.f;
+            }
+            h /= 6.f;
+            if (h < 0) {
+                h += 1.f;
+            }
+        }
+    }
+    static Color FromHsv(float h, float s, float v, float a) {
+        h = fmodf(h, 1.f);
+        if (h < 0) {
+            h += 1.f;
+        }
+        s = (std::max)(0.f, (std::min)(1.f, s));
+        v = (std::max)(0.f, (std::min)(1.f, v));
+        float c = v * s, x = c * (1 - fabsf(fmodf(h * 6.f, 2.f) - 1)), m = v - c, r = 0, g = 0, b = 0;
+        int i = int(h * 6.f) % 6;
+        if (i == 0) {
+            r = c;
+            g = x;
+        } else if (i == 1) {
+            r = x;
+            g = c;
+        } else if (i == 2) {
+            g = c;
+            b = x;
+        } else if (i == 3) {
+            g = x;
+            b = c;
+        } else if (i == 4) {
+            r = x;
+            b = c;
+        } else {
+            r = c;
+            b = x;
+        }
+        return {r + m, g + m, b + m, a};
+    }
+    static float AccentHue() {
+        switch (current) {
+        case 3:
+            return 0.565f; // Flux Rec logo blue
+        case 4:
+            return fmodf(float(GetTickCount64() % 1000000) * 0.00006f, 1.f); // Animated: hue drifts over time
+        case 5:
+            return 0.76f;
+        case 6:
+            return 0.38f;
+        case 7:
+            return 0.9f;
+        default:
+            return -1.f;
+        }
+    }
+    static bool IsAccent(const Color& c) {
+        float h, s, v;
+        ToHsv(c, h, s, v);
+        return s >= 0.35f && v >= 0.35f && (h <= 0.14f || h >= 0.95f);
+    }
+    // Graphic roles: how a colour is themed.
+    enum Role { RPlain = 0, RIcon = 1, RPanel = 2, RText = 3 };
+    // accentOnly: used for the game's own runtime colour writes, which must stay idempotent.
+    static Color Map(const Color& c, int role, bool accentOnly) {
+        float h, s, v;
+        ToHsv(c, h, s, v);
+        if (role == RIcon && s < 0.03f && v > 0.97f) {
+            return c; // white-tinted full-colour icons
+        }
+        float hue = AccentHue();
+        if (s >= 0.35f && v >= 0.35f && (h <= 0.14f || h >= 0.95f)) {
+            return hue < 0 ? c : FromHsv(hue, s * 0.95f, v, c.a);
+        }
+        if (accentOnly) {
+            return c;
+        }
+        if (role == RText) {
+            // Text is never treated as a surface (that made white labels vanish in Dark).
+            // Dark: dark/mid ink becomes near-white; light text stays as it is.
+            if (current == 2 && v < 0.6f) {
+                return FromHsv(h, s * 0.3f, 0.92f, c.a);
+            }
+            return c;
+        }
