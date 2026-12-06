@@ -433,10 +433,25 @@ namespace Themes {
     // THEMES_V4_SAFE_UI: protect generated Flux controls, thumbnails and photos from the global sweep.
     static std::map<void*, int> rawKind; // RawImage -> 0 photo, 1 background
     static bool NameLooksLikeContent(void* name) {
-        static const wchar_t* keys[] = {L"thumbnail",    L"preview",        L"photo",         L"avatar",
-                                        L"portrait",     L"screenshot",     L"roomimage",     L"room image",
-                                        L"profileimage", L"profile image",  L"iconimage",     L"itemimage",
-                                        L"item image",   L"inventionimage", L"imagecontainer"};
+        static const wchar_t* keys[] = {L"thumbnail",
+                                        L"preview",
+                                        L"photo",
+                                        L"avatar",
+                                        L"portrait",
+                                        L"screenshot",
+                                        L"roomimage",
+                                        L"room image",
+                                        /* THEMES_V8_MEDIA */ L"profileimage",
+                                        L"profile image",
+                                        L"iconimage",
+                                        L"itemimage",
+                                        L"snapshot",
+                                        L"imagecontent",
+                                        L"itemthumb",
+                                        L"cardimage",
+                                        L"item image",
+                                        L"inventionimage",
+                                        L"imagecontainer"};
         for (auto k : keys) {
             if (StrHas(name, k)) {
                 return true;
@@ -662,9 +677,11 @@ namespace Themes {
         w = fabsf(w);
         hh = fabsf(hh);
         // 2026 Watch headers/footers can be very wide but only 40-55 px high.
-        bool barShape = w >= 520.f && hh >= 36.f && hh <= 360.f;
-        bool panelShape = w >= 420.f && hh >= 220.f;
-        if (!barShape && !panelShape) {
+        /* THEMES_V8_SHAPES */
+        bool barShape = w >= 400.f && hh >= 20.f && hh <= 420.f;
+        bool panelShape = w >= 320.f && hh >= 160.f;
+        bool buttonShape = w >= 120.f && hh >= 22.f && hh <= 180.f;
+        if (!barShape && !panelShape && !buttonShape) {
             return;
         }
         void* go = GameObjectOf(g);
@@ -673,7 +690,8 @@ namespace Themes {
         void* parentName = par ? Call(mGetName, par, {}) : nullptr;
         // Shape is authoritative for full-width bars/panels because the 2026 objects often
         // use generated names that contain none of the old nav/header keywords.
-        bool fullWidth = w >= 780.f;
+        /* THEMES_V8_FULLWIDTH */
+        bool fullWidth = w >= 620.f && (barShape || panelShape);
         if (!fullWidth && !SurfaceName(name) && !SurfaceName(parentName)) {
             return;
         }
