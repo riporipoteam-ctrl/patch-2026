@@ -845,7 +845,9 @@ namespace RR::Patches {
     }
     static void* Send(void* request, void* method) {
         // First RecNet request runs on the main thread after IL2CPP init: set up themes once.
-        Themes::Start();
+        // Themes scrapped (owner, 2026-12-08): their Graphic/TMP/Button/Canvas hooks stay off so
+        // they cannot recolour or swallow game UI such as the Maker Pen palette.
+        // Themes::Start();
         // Preserve the client's Uri type and constructor semantics. Replacing
         // the managed reference also requires IL2CPP's write barrier; a raw field
         // store alone can make the new object invisible to the collector.
