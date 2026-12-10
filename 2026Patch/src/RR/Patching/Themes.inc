@@ -1363,7 +1363,10 @@ namespace Themes {
                 (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
     }
     static void FindCodeSlot(void* const* mis, int n) {
-        for (int slot = 0; slot < 12 && codeSlot < 0; ++slot) {
+        // Scan from the top: slot 11 is the verified methodPointer on 20260323.14. A low slot (3)
+        // also holds distinct game-code pointers -- the invoker -- and hooking that crashed the
+        // client at boot (v1.1.15: unrelated calls hit the Quit hook, Application.Quit x3).
+        for (int slot = 11; slot >= 0 && codeSlot < 0; --slot) {
             bool ok = true;
             for (int i = 0; i < n && ok; ++i) {
                 void* v = mis[i] ? reinterpret_cast<void* const*>(mis[i])[slot] : nullptr;
