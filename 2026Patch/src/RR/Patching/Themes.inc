@@ -1569,3 +1569,72 @@ namespace QuitFix {
         }
     }
 }
+
+// New-player flow text (fix/flow-ui, 2026-12-10). The end of account creation shows a
+// "Play Rec Room" button. Rename that one label to "Play Flux Rec": hook
+// TMPro.TMP_Text.set_text(string) and TextMeshProUGUI.OnEnable (for text baked into the
+// prefab, which never goes through set_text). Exact, case-insensitive match only, so no
+// other "Rec Room" text is touched.
+namespace FlowText {
+    using namespace Themes;
+    static void (*setTextOriginal)(void*, void*, void*) = nullptr;
+    static void (*onEnableOriginal)(void*, void*) = nullptr;
+    static void* mSetText = nullptr;
+    static int32_t fTextOff = -1;
+    static volatile LONG started = 0, logged = 0;
+    static bool Match(void* s) {
+        return s && (StrEq(s, L"Play Rec Room") || StrEq(s, L"Play Rec Room!"));
+    }
+    static void* Replacement() {
+        if (InterlockedCompareExchange(&logged, 1, 0) == 0) {
+            Log("[Flow] renamed 'Play Rec Room' label to 'Play Flux Rec'");
+        }
+        return Str("Play Flux Rec");
+    }
+    static void SetText(void* self, void* value, void* method) {
+        __try {
+            if (Match(value)) {
+                if (void* r = Replacement()) {
+                    value = r;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        setTextOriginal(self, value, method);
+    }
+    static void OnEnable(void* self, void* method) {
+        __try {
+            if (fTextOff >= 0 && setTextOriginal && Match(At<void*>(self, fTextOff))) {
+                if (void* r = Replacement()) {
+                    setTextOriginal(self, r, mSetText);
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        onEnableOriginal(self, method);
+    }
+    static void Start() {
+        if (!apiReady || InterlockedCompareExchange(&started, 1, 0) != 0) {
+            return;
+        }
+        __try {
+            void* tmp = Image("Unity.TextMeshPro");
+            void* cText = tmp ? classFromName(tmp, "TMPro", "TMP_Text") : nullptr;
+            void* cUgui = tmp ? classFromName(tmp, "TMPro", "TextMeshProUGUI") : nullptr;
+            mSetText = Method(cText, "set_text", 1);
+            void* mEnable = Method(cUgui, "OnEnable", 0);
+            fTextOff = FieldOffset(cText, "m_text");
+            if (codeSlot < 0) {
+                void* probe[] = {mSetText, mEnable, Method(cText, "get_text", 0), Method(cUgui, "OnDisable", 0)};
+                FindCodeSlot(probe, 4);
+            }
+            const bool a = HookMethod(mSetText, reinterpret_cast<void*>(SetText),
+                                      reinterpret_cast<void**>(&setTextOriginal), "TMP_Text.set_text");
+            const bool b = HookMethod(mEnable, reinterpret_cast<void*>(OnEnable),
+                                      reinterpret_cast<void**>(&onEnableOriginal), "TextMeshProUGUI.OnEnable");
+            Log("[Flow] text hooks set_text=%d onEnable=%d m_text=%d", a, b, fTextOff);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[Flow] text hook setup fault");
+        }
+    }
+}

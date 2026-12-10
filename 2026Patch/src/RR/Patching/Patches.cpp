@@ -843,12 +843,33 @@ namespace RR::Patches {
         }
         return false;
     }
+    // Request timing (fix/flow-ui, 2026-12-10): Send stamps each BestHTTP request, the
+    // response Callback logs "[Timing] <local hh:mm:ss.mmm> <ms>ms <status> <host/path>"
+    // (digits masked, query dropped) so slow or retried RecNet calls on the watch
+    // pages and room loads can be measured from 2026patch.log. Capped at 8000 lines.
+    static std::mutex timingLock;
+    static std::map<void*, ULONGLONG> timingStart;
+    static void TimingStamp(void* request) {
+        if (!request) return;
+        std::lock_guard<std::mutex> guard(timingLock);
+        if (timingStart.size() > 4096) timingStart.clear();
+        timingStart[request] = GetTickCount64();
+    }
+    static long long TimingTake(void* request) {
+        std::lock_guard<std::mutex> guard(timingLock);
+        auto it = timingStart.find(request);
+        if (it == timingStart.end()) return -1;
+        long long ms = static_cast<long long>(GetTickCount64() - it->second);
+        timingStart.erase(it);
+        return ms;
+    }
     static void* Send(void* request, void* method) {
         // First RecNet request runs on the main thread after IL2CPP init: set up themes once.
         // Themes scrapped (owner, 2026-12-08): their Graphic/TMP/Button/Canvas hooks stay off so
         // they cannot recolour or swallow game UI such as the Maker Pen palette.
         // Themes::Start();
         QuitFix::Start();
+        FlowText::Start();
         // Preserve the client's Uri type and constructor semantics. Replacing
         // the managed reference also requires IL2CPP's write barrier; a raw field
         // store alone can make the new object invisible to the collector.
@@ -881,6 +902,7 @@ namespace RR::Patches {
         } catch (...) {
             LogVerbose("[HTTP] rewrite failed; request forwarded");
         }
+        TimingStamp(request);
         return sendOriginal(request, method);
     }
     // TargetUri +0x20 is verified by the runtime field capture. Keep the client's
@@ -929,6 +951,22 @@ namespace RR::Patches {
                     std::lock_guard<std::mutex> guard(seenLock);
                     if (seen.size() < 2000 && seen.emplace(key, true).second) {
                         Log("[Endpoint] %s", key.c_str());
+                    }
+                }
+                {
+                    static LONG timingLines = 0;
+                    const long long ms = TimingTake(request);
+                    if (InterlockedIncrement(&timingLines) <= 8000) {
+                        std::string key = url.substr(0, url.find('?'));
+                        const auto scheme = key.find("://");
+                        if (scheme != std::string::npos) key = key.substr(scheme + 3);
+                        for (auto& ch : key) {
+                            if (ch >= '0' && ch <= '9') ch = '#';
+                        }
+                        SYSTEMTIME now;
+                        GetLocalTime(&now);
+                        Log("[Timing] %02u:%02u:%02u.%03u %lldms %d %s", now.wHour, now.wMinute, now.wSecond,
+                            now.wMilliseconds, ms, status, key.c_str());
                     }
                 }
                 // 20260323.14 caches case detail and run category lists separately.
