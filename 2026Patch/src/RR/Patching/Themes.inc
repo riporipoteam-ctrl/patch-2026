@@ -1569,3 +1569,62 @@ namespace QuitFix {
         }
     }
 }
+
+// "Play Rec Room" -> "Flux Rec" on the new-account flow (and anywhere else that label shows).
+namespace TextFix {
+    using namespace Themes;
+    static void (*setTextOriginal)(void*, void*, void*) = nullptr;
+    static wchar_t Lower(wchar_t ch) {
+        return (ch >= L'A' && ch <= L'Z') ? wchar_t(ch + 32) : ch;
+    }
+    static void* Rewrite(void* s) {
+        __try {
+            if (!s) return s;
+            const int32_t len = At<int32_t>(s, 0x10);
+            if (len < 13 || len > 256) return s;
+            const wchar_t* c = reinterpret_cast<const wchar_t*>((uintptr_t)s + 0x14);
+            const wchar_t* needle = L"play rec room";
+            for (int32_t i = 0; i + 13 <= len; ++i) {
+                int32_t k = 0;
+                while (k < 13 && Lower(c[i + k]) == needle[k]) ++k;
+                if (k != 13) continue;
+                for (int32_t j = 0; j < len; ++j) {
+                    if (c[j] >= 0x80) return s; // leave non-ASCII text alone
+                }
+                const char* rep = (c[i] == L'P' && c[i + 1] == L'L') ? "FLUX REC" : "Flux Rec";
+                char buf[300];
+                int n = 0;
+                for (int32_t j = 0; j < i; ++j) buf[n++] = char(c[j]);
+                for (const char* r = rep; *r; ++r) buf[n++] = *r;
+                for (int32_t j = i + 13; j < len; ++j) buf[n++] = char(c[j]);
+                buf[n] = 0;
+                return Str(buf);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        return s;
+    }
+    static void FluxSetText(void* self, void* value, void* method) {
+        setTextOriginal(self, Rewrite(value), method);
+    }
+    static volatile LONG started = 0;
+    static void Start() {
+        if (!apiReady || InterlockedCompareExchange(&started, 1, 0) != 0) {
+            return;
+        }
+        __try {
+            void* tmp = Image("Unity.TextMeshPro");
+            void* cls = tmp ? classFromName(tmp, "TMPro", "TMP_Text") : nullptr;
+            void* m = Method(cls, "set_text", 1);
+            if (codeSlot < 0) {
+                void* probe[] = {m, Method(cls, "get_text", 0), Method(cls, "set_color", 1), Method(cls, "get_color", 0)};
+                FindCodeSlot(probe, 4);
+            }
+            const bool ok = HookMethod(m, reinterpret_cast<void*>(FluxSetText),
+                                       reinterpret_cast<void**>(&setTextOriginal), "TMP_Text.set_text");
+            Log("[Text] Play Rec Room -> Flux Rec hook=%d", ok);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[Text] hook setup fault");
+        }
+    }
+}
