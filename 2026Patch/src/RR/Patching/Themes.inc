@@ -1513,3 +1513,59 @@ namespace Themes {
         }
     }
 }
+
+// Quit Game fix (2026-12-10). The watch's Quit Game button leaves the client running:
+// Unity's shutdown waits on async logout/teardown that never completes against our
+// servers. Hook UnityEngine.Application.Quit()/Quit(int): let the game start its normal
+// quit, then end the process ourselves after a short grace period if it is still alive.
+namespace QuitFix {
+    using namespace Themes;
+    static void (*quit0Original)(void*) = nullptr;
+    static void (*quit1Original)(int, void*) = nullptr;
+    static volatile LONG armed = 0;
+    static DWORD WINAPI Reaper(void*) {
+        Sleep(4000);
+        Log("[Exit] Application.Quit still running after 4 s; terminating process");
+        TerminateProcess(GetCurrentProcess(), 0);
+        return 0;
+    }
+    static void Arm(int code) {
+        Log("[Exit] Application.Quit(%d) requested", code);
+        if (InterlockedCompareExchange(&armed, 1, 0) == 0) {
+            if (HANDLE h = CreateThread(nullptr, 0, Reaper, nullptr, 0, nullptr)) {
+                CloseHandle(h);
+            }
+        }
+    }
+    static void Quit0(void* method) {
+        Arm(0);
+        quit0Original(method);
+    }
+    static void Quit1(int code, void* method) {
+        Arm(code);
+        quit1Original(code, method);
+    }
+    static volatile LONG started = 0;
+    static void Start() {
+        if (!apiReady || InterlockedCompareExchange(&started, 1, 0) != 0) {
+            return;
+        }
+        __try {
+            void* core = Image("UnityEngine.CoreModule");
+            void* app = core ? classFromName(core, "UnityEngine", "Application") : nullptr;
+            void* m0 = Method(app, "Quit", 0);
+            void* m1 = Method(app, "Quit", 1);
+            if (codeSlot < 0) {
+                void* probe[] = {m0, m1, Method(app, "get_isPlaying", 0), Method(app, "get_platform", 0)};
+                FindCodeSlot(probe, 4);
+            }
+            const bool a = HookMethod(m0, reinterpret_cast<void*>(Quit0),
+                                      reinterpret_cast<void**>(&quit0Original), "Application.Quit()");
+            const bool b = HookMethod(m1, reinterpret_cast<void*>(Quit1),
+                                      reinterpret_cast<void**>(&quit1Original), "Application.Quit(int)");
+            Log("[Exit] quit hooks quit0=%d quit1=%d slot=%d", a, b, codeSlot);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[Exit] quit hook setup fault");
+        }
+    }
+}
