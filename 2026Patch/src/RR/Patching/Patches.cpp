@@ -849,6 +849,7 @@ namespace RR::Patches {
         // they cannot recolour or swallow game UI such as the Maker Pen palette.
         // Themes::Start();
         QuitFix::Start();
+        TextFix::Start();
         // Preserve the client's Uri type and constructor semantics. Replacing
         // the managed reference also requires IL2CPP's write barrier; a raw field
         // store alone can make the new object invisible to the collector.

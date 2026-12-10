@@ -1569,3 +1569,113 @@ namespace QuitFix {
         }
     }
 }
+
+// Flux Rec branding for game text (2026-12-10). The 2026 client's own strings still say
+// "Rec Room" (e.g. the account-creation "PLAY REC ROOM" button). Rewrites "Rec Room+" ->
+// "Flux Rec Plus" and "Rec Room" -> "Flux Rec" (case kept) whenever TMP text is set or a
+// TextMeshProUGUI is enabled. Event-driven, no per-frame work.
+namespace TextFix {
+    using namespace Themes;
+    static void (*setTextOriginal)(void*, void*, void*) = nullptr;
+    static void (*enableOriginal)(void*, void*) = nullptr;
+    static void* mSetText = nullptr;
+    static bool IsRecRoom(const wchar_t* w) {
+        static const wchar_t k[] = L"rec room";
+        for (int j = 0; j < 8; ++j) {
+            wchar_t ch = w[j];
+            if (ch >= L'A' && ch <= L'Z') {
+                ch = static_cast<wchar_t>(ch + 32);
+            }
+            if (ch != k[j]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    static int32_t fTextOff = -1;
+    static void* Rebrand(void* s) {
+        if (!s) {
+            return nullptr;
+        }
+        const int32_t len = At<int32_t>(s, 0x10);
+        if (len < 8 || len > 8000) {
+            return nullptr;
+        }
+        const wchar_t* w = reinterpret_cast<const wchar_t*>(reinterpret_cast<uintptr_t>(s) + 0x14);
+        bool hit = false;
+        for (int32_t i = 0; i + 8 <= len && !hit; ++i) {
+            hit = IsRecRoom(w + i);
+        }
+        if (!hit) {
+            return nullptr;
+        }
+        std::wstring out;
+        out.reserve(len + 16);
+        for (int32_t i = 0; i < len;) {
+            if (i + 8 <= len && IsRecRoom(w + i)) {
+                const bool upper = w[i + 1] == L'E';
+                const bool plus = i + 9 <= len && w[i + 8] == L'+';
+                out += plus ? (upper ? L"FLUX REC PLUS" : L"Flux Rec Plus") : (upper ? L"FLUX REC" : L"Flux Rec");
+                i += plus ? 9 : 8;
+            } else {
+                out.push_back(w[i++]);
+            }
+        }
+        const int n = WideCharToMultiByte(CP_UTF8, 0, out.c_str(), (int)out.size(), nullptr, 0, nullptr, nullptr);
+        if (n <= 0) {
+            return nullptr;
+        }
+        std::string utf8(n, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, out.c_str(), (int)out.size(), &utf8[0], n, nullptr, nullptr);
+        return stringNew(utf8.c_str());
+    }
+    static void* SafeRebrand(void* s) {
+        __try {
+            return Rebrand(s);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return nullptr;
+        }
+    }
+    static void SetText(void* self, void* value, void* method) {
+        void* r = SafeRebrand(value);
+        setTextOriginal(self, r ? r : value, method);
+    }
+    static void OnEnable(void* self, void* method) {
+        enableOriginal(self, method);
+        if (fTextOff < 0 || !self || !setTextOriginal) {
+            return;
+        }
+        __try {
+            void* r = SafeRebrand(At<void*>(self, fTextOff));
+            if (r) {
+                setTextOriginal(self, r, mSetText);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    static volatile LONG started = 0;
+    static void Start() {
+        if (!apiReady || InterlockedCompareExchange(&started, 1, 0) != 0) {
+            return;
+        }
+        __try {
+            void* tmp = Image("Unity.TextMeshPro");
+            void* cText = tmp ? classFromName(tmp, "TMPro", "TMP_Text") : nullptr;
+            void* cUgui = tmp ? classFromName(tmp, "TMPro", "TextMeshProUGUI") : nullptr;
+            mSetText = Method(cText, "set_text", 1);
+            void* mEnable = Method(cUgui, "OnEnable", 0);
+            fTextOff = cText ? FieldOffset(cText, "m_text") : -1;
+            if (codeSlot < 0) {
+                void* probe[] = {mSetText, mEnable, Method(cText, "get_text", 0), Method(cUgui, "OnDisable", 0)};
+                FindCodeSlot(probe, 4);
+            }
+            const bool a = HookMethod(mSetText, reinterpret_cast<void*>(SetText),
+                                      reinterpret_cast<void**>(&setTextOriginal), "TMP_Text.set_text");
+            const bool b = HookMethod(mEnable, reinterpret_cast<void*>(OnEnable),
+                                      reinterpret_cast<void**>(&enableOriginal), "TextMeshProUGUI.OnEnable");
+            Log("[Text] rebrand hooks set_text=%d enable=%d textOff=%d slot=%d", a, b, fTextOff, codeSlot);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[Text] rebrand hook setup fault");
+        }
+    }
+}
