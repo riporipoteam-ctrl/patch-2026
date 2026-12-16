@@ -622,3 +622,51 @@ Backup: x64/Build/recflare-2026-config-backup-20261012-152309. The installed
 launchers differ from the repository's and were left as they were. The client
 has not been launched: discovery redirection, key import without the ConnectRoom
 hook and room entry need a gameplay retest on this build. Nothing has been committed, pushed or published.
+
+### Hardened optional UI/Ultra reconstruction (2026-12-16)
+
+Rebuilt on c17fdd9; the historical 036f636/5a1d7d7/9a90add builds are not
+restored wholesale. `UiRuntime.inc` gates optional work on the foreground process
+and a non-minimized window. A shared EventSystem.Update hook runs after native
+update; it does not mutate hierarchy from CanvasUpdateRegistry or OnEnable.
+GCHandle.Alloc(Object) roots every retained Unity wrapper, capped at 256 roots;
+missing rooting or scene-unload metadata disables both optional features. This
+prevents Alive from reading reclaimed managed wrappers; Alive still checks native
+object destruction. Internal_SceneUnloaded takes a four-byte Scene handle and
+clears all UI/Ultra caches before releasing roots and forwarding the event. Work
+resumes after a two-second cooldown. A fault clears caches/queues and disables
+optional work for the process. These newly name-resolved seams/GCHandle calls
+require validation on the supported Windows client before release.
+
+UiFix only classifies set_text events. HasTabContext compares event-discovered
+Daily/Weekly/Limited labels through at most four ancestors each, with no recursive
+TMP enumeration. Its queue and retained hide set each cap at 32 entries; unresolved
+hides expire after 20 attempts, one batch per 250 ms. Native callbacks cannot
+invalidate queue iteration: batches are drained before processing. Pooled labels
+that never call set_text are deliberately not discovered by an OnEnable scan;
+verify profile/challenge reopen and cached labels in gameplay.
+
+Ultra clones High after its sibling index, removes cloned Toggle/game controllers,
+adds/enables a root Button and corrects CanvasGroup interactability through its own
+setter. Local subtree discovery refuses hierarchies exceeding 96 nodes or depth 6.
+Stock Button.Press and Toggle.set_isOn events restore native scale before the
+stock preset applies; no periodic TMP scan or stock-indicator polling runs.
+UltraGraphics=1/0 is saved in the DLL-relative [config] INI. Adaptive spatial
+scaling uses ScalableBufferManager.ResizeBuffers at 0.60–1.00, pinned to 1.00
+when XRSettings reports active or its API is unavailable; this is not DLSS or temporal reconstruction.
+`[Ultra] APIs scaler=1` reports resolved metadata, not proof that a particular
+render pipeline uses dynamic resolution. scaler=0 reports knobs-only fallback.
+No background-loading-priority, run-in-background or async-upload settings change.
+`FLUXREC_DISABLE_UIFIX=1` and `FLUXREC_DISABLE_ULTRA=1` independently disable
+subsystem setup before hooks/work are registered. Restart after changing them.
+
+Linux validation: a temporary g++ harness checked the new include syntax against
+stubbed platform/IL2CPP declarations, then exercised queue caps/expiry, bounded
+ancestor context, focus gating, GC-root dedup/reset, adaptive scale bounds and
+fault cache clearing, including down/up scaling and VR/unknown-XR pinning. It does not compile Windows SEH/SDK code or establish ABI,
+IL2CPP availability, clone appearance/pressability, pipeline scaling, persistence,
+Daily page selection or loading/minimize stability. This sandbox lacks MSVC,
+Windows SDK, PowerShell and a Windows Rec Room client; neither the production DLL
+nor Injector.exe nor the release package was compiled here. Windows format/build/
+package and live regression checks remain necessary. Do not claim the 18% crash
+is impossible or carry forward older release gameplay confirmation to this build.
