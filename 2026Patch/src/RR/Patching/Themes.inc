@@ -1784,7 +1784,7 @@ namespace TextFix {
     }
 
     static void Classify(void* self, void* value) {
-        if (!uiReady || !UiRuntime::Focused()) {
+        if (!uiReady || !UiRuntime::OnOwnerThread()) {
             return;
         }
         char buf[64];
@@ -1988,12 +1988,30 @@ namespace TextFix {
         return uiReady;
     }
 
+    // Observe only this label: serialized and pooled TMP text can enable without
+    // set_text. Keep discovery on the owner thread even while unfocused; only
+    // the deferred Update pump may inspect hierarchy or mutate UI, with focus.
+    static void ObserveLabel(void* self, void* value) {
+        if (!UiRuntime::OnOwnerThread()) {
+            return;
+        }
+        Classify(self, value);
+        Themes::Ultra::Observe(self, value);
+    }
     static void FluxSetText(void* self, void* value, void* method) {
         setTextOriginal(self, Rewrite(value), method);
         __try {
-            if (UiRuntime::Focused()) {
-                Classify(self, value);
-                Themes::Ultra::Observe(self, value);
+            ObserveLabel(self, value);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            UiRuntime::Fault();
+        }
+    }
+    static void (*labelOnEnableOriginal)(void*, void*) = nullptr;
+    static void LabelOnEnable(void* self, void* method) {
+        labelOnEnableOriginal(self, method);
+        __try {
+            if (UiRuntime::OnOwnerThread()) {
+                ObserveLabel(self, TmpText(self));
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             UiRuntime::Fault();
@@ -2016,15 +2034,26 @@ namespace TextFix {
             const bool ok = HookMethod(m, reinterpret_cast<void*>(FluxSetText),
                                        reinterpret_cast<void**>(&setTextOriginal), "TMP_Text.set_text");
             UiRuntime::clearUi = &Clear;
-            if ((!UiRuntime::Disabled(L"FLUXREC_DISABLE_UIFIX") ||
-                 !UiRuntime::Disabled(L"FLUXREC_DISABLE_ULTRA")) &&
-                UiRuntime::Start()) {
+            const bool disableUi = UiRuntime::Disabled(L"FLUXREC_DISABLE_UIFIX");
+            const bool disableUltra = UiRuntime::Disabled(L"FLUXREC_DISABLE_ULTRA");
+            Log("[UiRuntime] activation-v2 disableUi=%d disableUltra=%d text=%d", disableUi, disableUltra,
+                ok);
+            bool activation = false;
+            if ((!disableUi || !disableUltra) && UiRuntime::Start()) {
                 Themes::Ultra::Start();
-                if (!UiRuntime::Disabled(L"FLUXREC_DISABLE_UIFIX") && ResolveUi()) {
+                if (!disableUi && ResolveUi()) {
                     UiRuntime::pumpUi = &Pump;
                 }
+                // Install after consumers and fText are resolved. No hierarchy
+                // enumeration, cloning, hiding or clicking occurs in OnEnable.
+                if (uiReady || Themes::Ultra::hooksActive) {
+                    void* ugui = tmp ? classFromName(tmp, "TMPro", "TextMeshProUGUI") : nullptr;
+                    activation = HookMethod(
+                        Method(ugui, "OnEnable", 0), reinterpret_cast<void*>(LabelOnEnable),
+                        reinterpret_cast<void**>(&labelOnEnableOriginal), "UI TextMeshProUGUI.OnEnable");
+                }
             }
-            Log("[Text] Flux Rec hook=%d uifix=%d", ok, uiReady);
+            Log("[Text] Flux Rec hook=%d uifix=%d activation=%d", ok, uiReady, activation);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             Log("[Text] hook setup fault");
         }

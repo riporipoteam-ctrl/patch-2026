@@ -20,7 +20,9 @@ namespace RR::BuildGuard {
         {L"UnityPlayer.dll", "30F4A99C49566B2C5045469B5A39572DD2298ADC31F7FE2BC39D8BB8FC9D75BB"}};
 
     // Hash the on-disk module before using fingerprint-specific runtime addresses.
-    inline bool MatchesPath(const wchar_t* path, const char* expected) {
+    inline bool HashPath(const wchar_t* path, char (&actual)[65]) {
+        actual[0] = 0;
+        actual[64] = 0;
         HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
                                   OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (file == INVALID_HANDLE_VALUE) {
@@ -55,13 +57,17 @@ namespace RR::BuildGuard {
             BCryptCloseAlgorithmProvider(algorithm, 0);
         }
         CloseHandle(file);
-        char actual[65] = {};
         constexpr char hex[] = "0123456789ABCDEF";
         for (size_t i = 0; i < sizeof(digest); ++i) {
             actual[2 * i] = hex[digest[i] >> 4];
             actual[2 * i + 1] = hex[digest[i] & 15];
         }
-        return ok && strcmp(actual, expected) == 0;
+        return ok;
+    }
+
+    inline bool MatchesPath(const wchar_t* path, const char* expected) {
+        char actual[65] = {};
+        return HashPath(path, actual) && strcmp(actual, expected) == 0;
     }
 
     inline bool MatchesFile(const wchar_t* moduleName, const char* expected) {

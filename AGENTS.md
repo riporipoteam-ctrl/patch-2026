@@ -670,3 +670,55 @@ Windows SDK, PowerShell and a Windows Rec Room client; neither the production DL
 nor Injector.exe nor the release package was compiled here. Windows format/build/
 package and live regression checks remain necessary. Do not claim the 18% crash
 is impossible or carry forward older release gameplay confirmation to this build.
+
+
+### UI activation discovery repair (2026-12-16)
+
+Windows duo proof run #120 on launcher v1.1.28 reported `[Build] hooks enabled
+status=0`, MethodInfo slot 11, `[Ultra] ready=1 selected=0` and `[UiFix] resolve
+ui=1 toggle=1` on both players. These logs establish native initialization and
+optional consumer setup, not discovery or UI changes. Screenshots still showed
+only Low/Medium/High and Limited Time content. Report Card hiding was unproven.
+No kill-switch variables were set by that workflow. The installed INI and DLL
+hash were not collected, so the exact binary cannot be independently identified
+from those logs alone.
+
+The reconstruction above removed the historical 9a90add
+TextMeshProUGUI.OnEnable observer. Only set_text remained, losing serialized and
+pooled labels that enable without a text write. It also discarded matching events
+while unfocused, and dropped Ultra's title after one construction attempt even
+if Low/High had not been populated yet. These are source-level activation
+regressions consistent with the run; live proof of this repair remains pending.
+
+TextFix now forwards TextMeshProUGUI.OnEnable, then observes only that label's
+current text. It shares classification with set_text and Ultra, independently of
+Ultra's kill switch. No scene/subtree scanning, hiding, clicking or cloning occurs
+inside OnEnable. Both observers require the established owner thread, but retain
+matching events while unfocused. The deferred EventSystem.Update pump still
+requires foreground focus, the scene cooldown and rooted references. Ultra
+retries incomplete construction at most 20 times, one attempt per 250 ms of
+eligible pumping; the existing 96-node/depth-6 subtree bounds and clone
+parent/sibling, CanvasGroup and Selectable handling remain in place. No historical
+unsafe scans were restored. Scene reset and the 256-root/32-hide caps remain;
+labels already active before hooks install or surviving an unrelated scene reset
+without another enable/text event are still outside discovery coverage.
+
+Startup logs now identify `UI activation-v2` and the on-disk patch DLL SHA-256,
+then report effective non-sensitive INI flags (tracing, FPS, DUID suppression,
+pinning/image compatibility and UltraGraphics) after successful configuration
+load. Optional setup logs the two effective kill switches, owner thread and
+activation-hook result. No endpoint, path, key or account data is included. The
+hash identifies the on-disk drop-in file at startup, not relocated memory pages.
+
+Linux checks: the complete optional includes and TextFix namespace passed a g++
+C++17 syntax harness with stubbed Windows/IL2CPP declarations. Runtime harnesses
+passed activation without set_text, unfocused capture/focused mutation, owner
+thread rejection, delayed Ultra construction success, 20-attempt expiry, queue
+caps, kill-switch parsing, rooting/reset, bounded context, scale bounds and fault
+cleanup. A separate stubbed Win32/BCrypt harness passed hash output/termination,
+exact comparison and open/read/hash/finalization failure rejection after factoring
+the existing hash routine for startup diagnostics. Windows SEH is substituted in
+these harnesses; they do not validate the
+Windows ABI, metadata availability, actual hierarchy, clone appearance/clicking,
+Daily content switching, Report Card hiding or scene/minimize stability. Windows
+MSVC format/build/package and a restarted duo regression run remain required.

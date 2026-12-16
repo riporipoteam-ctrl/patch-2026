@@ -24,6 +24,14 @@ static DWORD WINAPI InitializePatch(void* parameter) {
     }
     const auto directory = modulePath.substr(0, separator);
     PatchLogging::BeginSession(directory + L"\\2026patch.log");
+    PatchLogging::Log("[Build] UI activation-v2 DLL worker entered");
+    // Identify the on-disk drop-in DLL, without logging its installation path.
+    char patchHash[65]{};
+    if (RR::BuildGuard::HashPath(modulePath.c_str(), patchHash)) {
+        PatchLogging::Log("[Build] patch DLL SHA256=%s", patchHash);
+    } else {
+        PatchLogging::Log("[Build] patch DLL SHA256 unavailable");
+    }
 
     // Configuration precedes all hook creation, so the first intercepted request
     // sees the same settings as injector preflight. Blank routing fields retain
@@ -36,6 +44,12 @@ static DWORD WINAPI InitializePatch(void* parameter) {
     }
     PatchLogging::verboseLogging = settings.verbose;
     PatchLogging::Log("[Build] Native 20260323.14 patch");
+    PatchLogging::Log(
+        "[Config] loaded tracing=%d fps=%d suppressDuidMismatch=%d pinBypass=%d "
+        "unsignedImages=%d UltraGraphics=%d",
+        settings.verbose, settings.framesPerSecond, settings.suppressDuidMismatch,
+        settings.network.disableCertificatePinning, settings.network.allowUnsignedImages,
+        GetPrivateProfileIntW(L"config", L"UltraGraphics", 0, (directory + L"\\2026patch.ini").c_str()) != 0);
 
     // Injector preflight checks files in its target installation. Repeat the
     // check against the modules loaded by THIS process before resolving any RVA:

@@ -6,6 +6,7 @@ namespace Themes {
         static volatile LONG started = 0;
         static bool hooksActive = false;
         static bool selected = false;
+        static int buildTries = 0;
         static void* pendingLabel = nullptr; // a "Graphics Quality" label that just enabled
         static void* option = nullptr;       // our cloned "Ultra" option GameObject
         static void* optionLabel = nullptr;
@@ -340,11 +341,11 @@ namespace Themes {
             }
             return nullptr;
         }
-        static void BuildOption(void* gqLabel) {
+        static bool BuildOption(void* gqLabel) {
             void* srcCard = SourceCard(gqLabel);
             if (!srcCard) {
                 Log("[Ultra] Graphics Quality card not found");
-                return;
+                return false;
             }
             void* cardGo = GameObjectOf(srcCard);
             void* low = LabelUnder(cardGo, L"Low");
@@ -352,7 +353,7 @@ namespace Themes {
             void* high = LabelUnder(cardGo, L"High");
             if (!low || !high) {
                 Log("[Ultra] Low/High labels not found");
-                return;
+                return false;
             }
             void *lowT = Transform(low), *highT = Transform(high), *rowT = nullptr;
             int depth = 0;
@@ -364,10 +365,10 @@ namespace Themes {
             }
             if (!rowT) {
                 Log("[Ultra] option row not found");
-                return;
+                return false;
             }
             if (!UiRuntime::Remember(rowT)) {
-                return;
+                return false;
             }
             row = rowT;
             stockOptions.clear();
@@ -379,7 +380,7 @@ namespace Themes {
                 }
                 if (void* opt = OptionOf(label, rowT)) {
                     if (!UiRuntime::Remember(opt) || !UiRuntime::Remember(label)) {
-                        return;
+                        return false;
                     }
                     stockOptions.push_back(opt);
                     stockLabels.push_back(label);
@@ -388,7 +389,7 @@ namespace Themes {
             void* highOption = OptionOf(high, rowT);
             if (!highOption) {
                 Log("[Ultra] High option not found");
-                return;
+                return false;
             }
             // Capture the stock selected/unselected label colours before touching
             // anything, so Ultra matches the row exactly. If no stock indicator is
@@ -412,12 +413,12 @@ namespace Themes {
                 void* childGo = child ? GameObjectOf(child) : nullptr;
                 if (childGo && StrEq(Call(mGetName, childGo, {}), L"FluxOptU0")) {
                     if (!UiRuntime::Remember(childGo)) {
-                        return;
+                        return false;
                     }
                     option = childGo;
                     optionLabel = LabelUnder(option, L"Ultra");
                     if (!UiRuntime::Remember(optionLabel)) {
-                        return;
+                        return false;
                     }
                     EnsureClickable(option); // page rebuild may have re-greyed/disabled it
                     if (optionLabel && !StrEq(TmpText(optionLabel), L"Ultra")) {
@@ -425,16 +426,16 @@ namespace Themes {
                     }
                     RefreshIndicators();
                     Log("[Ultra] adopted existing Ultra option");
-                    return;
+                    return true;
                 }
             }
             void* clone = Clone(highOption);
             if (!clone) {
                 Log("[Ultra] cloning High option failed");
-                return;
+                return false;
             }
             if (!UiRuntime::Remember(clone)) {
-                return;
+                return false;
             }
             StripGameBehaviours(clone); // cannot drive the stock quality applier
             SetName(clone, "FluxOptU0");
@@ -447,7 +448,7 @@ namespace Themes {
             void* texts = ComponentsIn(clone, tTmpText);
             optionLabel = ArrayLen(texts) ? ArrayAt(texts, 0) : nullptr;
             if (!UiRuntime::Remember(optionLabel)) {
-                return;
+                return false;
             }
             for (size_t i = 0; i < ArrayLen(texts); ++i) {
                 SetText(ArrayAt(texts, i), "Ultra"); // every label: no leftover "High"
@@ -461,6 +462,7 @@ namespace Themes {
             Log("[Ultra] Ultra option added after High (row children=%d, label colours %s)",
                 Unbox<int32_t>(Call(mChildCount, rowT, {}), 0),
                 haveLabelColors ? "captured" : "left to game");
+            return true;
         }
 
         // ---- adaptive controller (main thread, from EventSystem.Update) ----------
@@ -527,6 +529,7 @@ namespace Themes {
 
         static void Clear() {
             pendingLabel = option = optionLabel = row = nullptr;
+            buildTries = 0;
             stockOptions.clear();
             stockLabels.clear();
             haveLabelColors = false;
@@ -534,8 +537,11 @@ namespace Themes {
             appliedScale = -1.f;
         }
         static void Observe(void* label, void* value) {
-            if (hooksActive && UiRuntime::Focused() && StrEq(value, L"Graphics Quality") &&
+            if (hooksActive && UiRuntime::OnOwnerThread() && StrEq(value, L"Graphics Quality") &&
                 UiRuntime::Remember(label)) {
+                if (pendingLabel != label) {
+                    buildTries = 0;
+                }
                 pendingLabel = label;
             }
         }
@@ -585,9 +591,12 @@ namespace Themes {
                 if (pendingLabel && GetTickCount64() - lastBuildTick >= 250) {
                     lastBuildTick = GetTickCount64();
                     void* label = pendingLabel;
-                    pendingLabel = nullptr;
-                    if (Alive(label)) {
-                        BuildOption(label);
+                    // The title may enable before Low/High or their parents
+                    // are built. Retry a bounded five seconds of focused work.
+                    if (!Alive(label) || ++buildTries > 20 || BuildOption(label)) {
+                        if (pendingLabel == label) {
+                            pendingLabel = nullptr;
+                        }
                     }
                 }
                 Tick();
