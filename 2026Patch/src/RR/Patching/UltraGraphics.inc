@@ -80,12 +80,89 @@ namespace Themes {
             }
             return nullptr;
         }
-        static void* SourceCard(void* label) {
-            void* t = Transform(label);
-            for (int i = 0; t && i < 6; ++i, t = TransformParent(t)) {
-                void* go = GameObjectOf(t);
-                if (LabelUnder(go, L"Low") && LabelUnder(go, L"High")) {
+        struct QualityLabels {
+            void *low = nullptr, *medium = nullptr, *high = nullptr;
+            int visited = 0;
+            bool capped = false;
+        };
+        // The old lookup inspected eight PARENTS with GetComponentsInChildren.
+        // SmallTree made that all-or-nothing: one decorative branch deeper than
+        // six (or >96 nodes) hid every label, even shallow Low/High siblings.
+        // Walk locally breadth-first instead. Read only root TMP components at
+        // each node; never invoke Unity's unbounded recursive enumerator here.
+        static QualityLabels FindQualityLabels(void* root) {
+            struct Node {
+                void* transform;
+                int depth;
+            };
+            std::vector<Node> nodes;
+            if (root) {
+                nodes.push_back({root, 0});
+            }
+            QualityLabels found;
+            int remainingChildren = 255;
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                Node node = nodes[i];
+                ++found.visited;
+                void* go = GameObjectOf(node.transform);
+                void* labels = Themes::ComponentsIn(go, tTmpText, false);
+                // A malformed component array must not create unbounded work.
+                size_t length = ArrayLen(labels);
+                if (length > 32) {
+                    found.capped = true;
+                    length = 32;
+                }
+                for (size_t j = 0; j < length; ++j) {
+                    void* label = ArrayAt(labels, j);
+                    void* text = TmpText(label);
+                    if (StrEq(text, L"Low")) {
+                        found.low = label;
+                    }
+                    if (StrEq(text, L"Medium")) {
+                        found.medium = label;
+                    }
+                    if (StrEq(text, L"High")) {
+                        found.high = label;
+                    }
+                }
+                if (found.low && found.medium && found.high) {
+                    return found;
+                }
+                int32_t count = Unbox<int32_t>(Call(mChildCount, node.transform, {}), 0);
+                if (count < 0 || (node.depth >= 12 && count)) {
+                    found.capped = true;
+                    continue;
+                }
+                for (int32_t j = 0; j < count; ++j) {
+                    if (remainingChildren-- <= 0) {
+                        found.capped = true;
+                        break;
+                    }
+                    void* child = Call(mGetChild, node.transform, {&j});
+                    if (child) {
+                        nodes.push_back({child, node.depth + 1});
+                    }
+                }
+            }
+            return found;
+        }
+        static void* SourceCard(void* label, QualityLabels& labels) {
+            void* t = TransformParent(Transform(label));
+            for (int i = 0; t && i < 8; ++i, t = TransformParent(t)) {
+                labels = FindQualityLabels(t);
+                if (labels.low && labels.high) {
                     return t;
+                }
+                // Two bounded snapshots, not a log burst on all twenty retries.
+                if (buildTries <= 1 || buildTries == 20) {
+                    char name[64]{}, parent[64]{};
+                    NameAscii(Call(mGetName, t, {}), name, sizeof(name));
+                    void* p = TransformParent(t);
+                    NameAscii(p ? Call(mGetName, p, {}) : nullptr, parent, sizeof(parent));
+                    Log("[Ultra] card candidate=%s parent=%s up=%d nodes=%d capped=%d low=%d medium=%d "
+                        "high=%d",
+                        name, parent, i + 1, labels.visited, labels.capped, !!labels.low, !!labels.medium,
+                        !!labels.high);
                 }
             }
             return nullptr;
@@ -342,15 +419,17 @@ namespace Themes {
             return nullptr;
         }
         static bool BuildOption(void* gqLabel) {
-            void* srcCard = SourceCard(gqLabel);
+            QualityLabels labelsFound;
+            void* srcCard = SourceCard(gqLabel, labelsFound);
             if (!srcCard) {
-                Log("[Ultra] Graphics Quality card not found");
+                if (buildTries <= 1 || buildTries == 20) {
+                    Log("[Ultra] Graphics Quality card not found attempt=%d", buildTries);
+                }
                 return false;
             }
-            void* cardGo = GameObjectOf(srcCard);
-            void* low = LabelUnder(cardGo, L"Low");
-            void* medium = LabelUnder(cardGo, L"Medium");
-            void* high = LabelUnder(cardGo, L"High");
+            void* low = labelsFound.low;
+            void* medium = labelsFound.medium;
+            void* high = labelsFound.high;
             if (!low || !high) {
                 Log("[Ultra] Low/High labels not found");
                 return false;
@@ -389,6 +468,16 @@ namespace Themes {
             void* highOption = OptionOf(high, rowT);
             if (!highOption) {
                 Log("[Ultra] High option not found");
+                return false;
+            }
+            // Card discovery tolerates decoration outside the option. The clone
+            // itself must still satisfy the stricter mutation preflight before
+            // StripGameBehaviours or any recursive component enumerator runs.
+            int optionBudget = 96;
+            if (!SmallTree(highOption, 0, optionBudget)) {
+                if (buildTries <= 1 || buildTries == 20) {
+                    Log("[Ultra] High option exceeds mutation subtree bounds");
+                }
                 return false;
             }
             // Capture the stock selected/unselected label colours before touching

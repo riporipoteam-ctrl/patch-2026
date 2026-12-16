@@ -1163,7 +1163,6 @@ namespace Themes {
         RefreshSelection();
     }
 
-
     // ---- hooks -------------------------------------------------------------------
     static void GraphicOnEnable(void* g, void* method) {
         __try {
@@ -1715,13 +1714,13 @@ namespace TextFix {
         return n > 0;
     }
 
-    // Nearest ancestor (label's own GameObject first, up to 6 levels) carrying a
+    // Nearest ancestor (label's own GameObject first, up to 8 parents) carrying a
     // Button, else a Toggle. Returns its GameObject; comp/isToggle describe it.
     static void* ClickableAncestor(void* label, void** comp, bool* isToggle) {
         *comp = nullptr;
         *isToggle = false;
         void* t = Transform(label);
-        for (int i = 0; t && i < 6; ++i, t = TransformParent(t)) {
+        for (int i = 0; t && i < 9; ++i, t = TransformParent(t)) {
             void* go = GameObjectOf(t);
             if (!go) {
                 continue;
@@ -1770,6 +1769,19 @@ namespace TextFix {
 
     static bool IsActive(void* go, void* method) {
         return go && method && Unbox<bool>(Call(method, go, {}), false);
+    }
+
+    // Object names only, never profile text or account data. Called from the
+    // focused pump on the first/final unresolved attempt, not activation hooks.
+    static void LookupMiss(void* label, const char* reason) {
+        void* t = Transform(label);
+        for (int i = 0; t && i < 9; ++i, t = TransformParent(t)) {
+            char name[64]{}, parent[64]{};
+            NameAscii(Call(mGetName, t, {}), name, sizeof(name));
+            void* p = TransformParent(t);
+            NameAscii(p ? Call(mGetName, p, {}) : nullptr, parent, sizeof(parent));
+            Log("[UiFix] %s candidate=%s parent=%s up=%d", reason, name, parent, i);
+        }
     }
 
     static void QueueHide(void* label, int kind) {
@@ -1848,6 +1860,9 @@ namespace TextFix {
                     continue;
                 }
                 if (p.kind == 1 && !HasTabContext(p.label, "weekly") && !HasTabContext(p.label, "daily")) {
+                    if (p.tries == 1 || p.tries == 20) {
+                        LookupMiss(p.label, "limited tab context missing");
+                    }
                     retry.push_back(p);
                     continue;
                 }
@@ -1855,9 +1870,10 @@ namespace TextFix {
                 bool isToggle = false;
                 void* target = ClickableAncestor(p.label, &comp, &isToggle);
                 if (!target) {
-                    target = GameObjectOf(p.label);
-                }
-                if (!target) {
+                    if (p.tries == 1 || p.tries == 20) {
+                        LookupMiss(p.label, p.kind == 0 ? "report card control missing"
+                                                        : "limited tab control missing");
+                    }
                     retry.push_back(p);
                     continue;
                 }
@@ -1910,6 +1926,9 @@ namespace TextFix {
                     if (!UiRuntime::Remember(dailyGo) || !UiRuntime::Remember(dailyComp)) {
                         dailyGo = dailyComp = nullptr;
                     }
+                }
+                if (dailyLabel && !dailyGo && (dailyResolveTries == 1 || dailyResolveTries == 20)) {
+                    LookupMiss(dailyLabel, "daily context/control missing");
                 }
             }
             if (dailyGo) {
@@ -1969,6 +1988,7 @@ namespace TextFix {
         void* cToggle = classFromName(ui, "UnityEngine.UI", "Toggle");
         fCachedPtr = FieldOffset(cObject, "m_CachedPtr");
         fText = FieldOffset(cTmpText, "m_text");
+        mGetName = Method(cObject, "get_name", 0);
         mGetGameObject = Method(cComponent, "get_gameObject", 0);
         mGetTransform = Method(cComponent, "get_transform", 0);
         mGetParent = Method(cTransform, "get_parent", 0);
@@ -1981,7 +2001,7 @@ namespace TextFix {
         tButton = TypeOf(cButton);
         tToggle = TypeOf(cToggle);
         tTmpText = TypeOf(cTmpText);
-        uiReady = mGetGameObject && mGetTransform && mGetParent && mSetActive && mGetComponents &&
+        uiReady = mGetName && mGetGameObject && mGetTransform && mGetParent && mSetActive && mGetComponents &&
                   mActiveSelf && mActiveInHierarchy && mButtonPress && tButton && tTmpText &&
                   fCachedPtr >= 0 && fText >= 0 && (!tToggle || mToggleSetIsOn);
         Log("[UiFix] resolve ui=%d toggle=%d", uiReady, !!tToggle);
