@@ -35,8 +35,11 @@ namespace UiRuntime {
         DWORD n = GetEnvironmentVariableW(name, value, 8);
         return n == 1 && value[0] == L'1';
     }
+    static bool OnOwnerThread() {
+        return ownerThread && GetCurrentThreadId() == ownerThread;
+    }
     static bool Focused() {
-        if (ownerThread && GetCurrentThreadId() != ownerThread) {
+        if (!OnOwnerThread()) {
             return false;
         }
         HWND window = GetForegroundWindow();
@@ -131,6 +134,7 @@ namespace UiRuntime {
     }
     static bool StartUnsafe() {
         if (codeSlot != 11) {
+            Log("[UiRuntime] unsupported MethodInfo slot=%d; features disabled", codeSlot);
             return false;
         }
         ownerThread = GetCurrentThreadId();
@@ -160,6 +164,7 @@ namespace UiRuntime {
             }
             active = true;
             resumeAt = GetTickCount64() + 2000;
+            Log("[UiRuntime] ready: owner=%lu; mutations require focus", ownerThread);
             return true;
         }
     }
