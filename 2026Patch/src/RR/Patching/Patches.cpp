@@ -848,9 +848,6 @@ namespace RR::Patches {
         // Themes scrapped (owner, 2026-12-08): their Graphic/TMP/Button/Canvas hooks stay off so
         // they cannot recolour or swallow game UI such as the Maker Pen palette.
         // Themes::Start();
-        // Ultra graphics installs only its own TMP/Button/Canvas hooks; it does
-        // not resurrect the Themes recolour hooks above.
-        Themes::Ultra::Start();
         QuitFix::Start();
         TextFix::Start();
         // Preserve the client's Uri type and constructor semantics. Replacing
@@ -925,13 +922,9 @@ namespace RR::Patches {
                     static std::map<std::string, bool> seen;
                     std::string key = url.substr(0, url.find('?'));
                     const auto scheme = key.find("://");
-                    if (scheme != std::string::npos) {
-                        key = key.substr(scheme + 3);
-                    }
+                    if (scheme != std::string::npos) key = key.substr(scheme + 3);
                     for (auto& ch : key) {
-                        if (ch >= '0' && ch <= '9') {
-                            ch = '#';
-                        }
+                        if (ch >= '0' && ch <= '9') ch = '#';
                     }
                     key = std::to_string(status) + " " + key;
                     std::lock_guard<std::mutex> guard(seenLock);
