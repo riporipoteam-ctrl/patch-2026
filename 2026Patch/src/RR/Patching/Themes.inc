@@ -1135,6 +1135,11 @@ namespace Themes {
     // CanvasUpdateRegistry.PerformUpdate and MinHook hooks a target only once,
     // so Ultra's pump calls this each frame instead of UiFix hooking it again.
     static void (*uiFixPump)() = nullptr;
+    // Ultra::Start (included next) hooks through these helpers, which are
+    // defined further down this file; declare them first (run 38 compile fix).
+    extern int codeSlot;
+    static void FindCodeSlot(void* const* mis, int n);
+    static bool HookMethod(void* methodInfo, void* callback, void** original, const char* name);
 #include "UltraGraphics.inc"
 
     static void BuildCard(void* label) {
@@ -1343,7 +1348,7 @@ namespace Themes {
     // methodPointer at +0 (hooking +0 gave MH_ERROR_NOT_EXECUTABLE in duo 47433889362).
     // Pick the slot whose value is executable GameAssembly code and differs across
     // several void() methods; the invoker slot is shared by identical signatures.
-    static int codeSlot = -1;
+    int codeSlot = -1;
     static bool InGameCode(void* p) {
         static uintptr_t lo = 0, hi = 0;
         if (!lo) {
