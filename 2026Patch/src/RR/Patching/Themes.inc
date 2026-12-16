@@ -1131,6 +1131,11 @@ namespace Themes {
         return cardGo;
     }
 #include "DevOnly.inc"
+    // UiFix pump, registered by TextFix::Start below. Ultra and UiFix both want
+    // CanvasUpdateRegistry.PerformUpdate and MinHook hooks a target only once,
+    // so Ultra's pump calls this each frame instead of UiFix hooking it again.
+    static void (*uiFixPump)() = nullptr;
+#include "UltraGraphics.inc"
 
     static void BuildCard(void* label) {
         // Owner request 2026-12-06: no Themes card and no Flux Rec Plus card in Settings.
@@ -1900,12 +1905,14 @@ namespace TextFix {
                                        reinterpret_cast<void**>(&setTextOriginal), "TMP_Text.set_text");
             ResolveUi();
             if (uiReady) {
+                uiFixPump = &Pump; // chained from Ultra's PerformUpdate pump
                 pumpHooked = HookMethod(Method(cCanvasRegistry, "PerformUpdate", 0),
                                         reinterpret_cast<void*>(PumpHook),
                                         reinterpret_cast<void**>(&pumpOriginal),
                                         "CanvasUpdateRegistry.PerformUpdate (UiFix pump)");
             }
-            Log("[Text] Play Rec Room -> Flux Rec hook=%d uifix=%d pump=%d", ok, uiReady, pumpHooked);
+            Log("[Text] Play Rec Room -> Flux Rec hook=%d uifix=%d pump=%d (0 = chained via Ultra pump)",
+                ok, uiReady, pumpHooked);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             Log("[Text] hook setup fault");
         }

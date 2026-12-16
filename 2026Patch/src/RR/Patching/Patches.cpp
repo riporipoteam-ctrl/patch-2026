@@ -848,6 +848,9 @@ namespace RR::Patches {
         // Themes scrapped (owner, 2026-12-08): their Graphic/TMP/Button/Canvas hooks stay off so
         // they cannot recolour or swallow game UI such as the Maker Pen palette.
         // Themes::Start();
+        // Ultra graphics installs only its own TMP/Button/Canvas hooks; it does
+        // not resurrect the Themes recolour hooks above.
+        Themes::Ultra::Start();
         QuitFix::Start();
         TextFix::Start();
         // Preserve the client's Uri type and constructor semantics. Replacing
