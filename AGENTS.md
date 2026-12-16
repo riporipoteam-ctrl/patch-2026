@@ -722,3 +722,44 @@ these harnesses; they do not validate the
 Windows ABI, metadata availability, actual hierarchy, clone appearance/clicking,
 Daily content switching, Report Card hiding or scene/minimize stability. Windows
 MSVC format/build/package and a restarted duo regression run remain required.
+
+### Visuals card targeting repair after duo #122 (2026-12-16)
+
+The reopened task reports v1.1.29 duo run #122 loaded the activation-v2 DLL
+(SHA-256 `18d689ba07337224574ae99c27e906d6eafff355f878bf51d9a59ebeba6c8cb3`,
+412672 bytes), with both optional consumers enabled and activation=1. Repeated
+`[Ultra] Graphics Quality card not found` establishes title discovery but failed
+card resolution. Challenges/Profile screenshots landed on unrelated pages and
+provide no evidence about those features.
+
+Compared with 9a90add, Ultra's new SourceCard checked only the title plus five
+parents instead of eight parents. It also used the 96-node/depth-6 SmallTree
+preflight before recursive TMP enumeration: any deep decorative branch rejected
+the entire candidate, concealing otherwise reachable Low/High labels. These are
+source regressions; the run did not capture hierarchy names/counts, so it does
+not establish which boundary the real panel exceeded. SourceCard now checks
+eight parents with a local breadth-first search, bounded to 256 nodes/255 child
+reads, depth 12 and 32 root TMP components per node. It reuses discovered labels
+in BuildOption. No global scan is restored; option mutation still retains its
+existing SmallTree preflight. First/final failed attempts log each candidate and
+parent object name, depth, visited count, cap status and Low/Medium/High hits.
+The 20-attempt/focus/scene/rooting boundaries remain.
+
+UiFix's control search now permits the label plus eight parents. An unresolved
+Report Card/Limited Time control retries instead of declaring success after
+hiding only its text. First/final failures log candidate/parent object names for
+control and Daily/Limited context misses. Object-name metadata is resolved even
+when Ultra is disabled. The four-level shared-row context guard remains narrow:
+there is no live evidence for broadening it across unrelated panels. Discovery
+still depends on enable/text events and one retained label per tab category;
+these limits are not proven to be the cause of any Challenges/Profile failure.
+
+Linux validation of the actual extracted lookup functions passed deep-decoration,
+eight-parent, >96-node, 256-node/depth-12 cap, throttled diagnostics, Button/Toggle
+ancestor-boundary and separate-panel context checks. Complete optional includes
+and TextFix passed a stubbed C++17 syntax check; changed includes passed clang-format
+and git diff --check. These checks do not validate Windows ABI/MSVC packaging or
+real hierarchy/clone interaction. A restarted Windows Visuals run must establish
+`Ultra option added after High`, visibility and stock/Ultra switching; if lookup
+still misses, collect the new candidate lines. Challenges and Profile still need
+correctly framed live checks. No rrflux or workflow changes are part of this fix.
