@@ -808,3 +808,87 @@ and git diff --check passed. These tests substitute Windows/IL2CPP APIs and do n
 validate Windows ABI, actual stock hierarchy/indicator recognition, MSVC packaging
 or gameplay. A restarted Windows client must still establish Low/Medium/Ultra
 visibility, native selection, both diagnostics and effective graphics changes.
+
+### Ultra readback and adaptive performance follow-up (2026-12-16)
+
+The v1.1.31 report says Ultra looked identical to High. The previous implementation
+wrote optional setters without checking exceptions/readback, never logged the
+native High baseline, reused its own cached scale even after external resets and
+only reasserted quality every two seconds. These are source-level gaps; the
+report contains no effective-value captures that establish a single runtime cause.
+Inspection of the locally saved supported-client metadata found named AA,
+pixel-light, shadow-distance, LOD and vsync getter/setters, Application frame-rate
+getter/setters, and ScalableBufferManager resize/factor methods. It did NOT find
+QualitySettings named shadows/resolution/cascades, anisotropicFiltering,
+masterTextureLimit/globalTextureMipmapLimit, softParticles or
+realtimeReflectionProbes accessors. The previous feature list overstated what
+those optional APIs could change. Absent APIs now log dropped/unavailable and are
+never written. Getter acceptance is property evidence, not proof the active
+render pipeline uses AA, lighting or scaling. Do not infer a stock High value from
+the old Ultra target list.
+
+Ultra logs the observed native High state before its first application, values
+after application, quality-level transitions and a ten-second effective snapshot.
+Diagnostics cover quality level, every requested quality property, vsync, target
+FPS, requested/effective buffer factors, graphics API and frame-time EMA. Missing
+properties explicitly have readable=0, rather than invented live values. Readback
+uses the existing runtimeInvoke wrapper; managed exceptions, missing getters and
+clamped/rejected setters retire that write path for the process. Quality drift is
+checked/corrected every 500 ms, including unchanged quality indices and scene
+resets. Successful drift messages are throttled to five seconds. A rejected scaler
+requests native factors before retiring; missing factors or a >0.04 discrepancy
+also retires it. Accepted factors still do not prove physical render-target scaling.
+No unverified quality-index mapping or new native ABI/gate was introduced.
+
+Full Ultra targets and temporary pressure tiers (API availability/readback applies):
+
+| Setting | Ultra / tier 0 | tier 1 | tier 2 | tier 3 |
+| --- | --- | --- | --- | --- |
+| MSAA | 8 | 4 | 2 | 2 |
+| Pixel lights | 8 | 4 | 2 | 1 |
+| Shadow distance | 300 | 150 | 60 | 30 |
+| LOD bias | 4 | 2 | 1.5 | 1 |
+| Shadow cascades (absent in saved metadata) | 4 | 4 | 2 | 2 |
+
+Other optional targets are shadows All (2), VeryHigh shadow resolution (3), forced
+anisotropic filtering (2), mip limit 0, soft particles and realtime probes on.
+These seven named APIs are absent in the saved metadata, so diagnostics must not
+claim they were applied. Vsync=0 and Application.targetFrameRate=-1 remove the
+patch's requested caps, subject to driver/VR/runtime policy. This cannot guarantee
+tear-free presentation; portable VRR control was not introduced. Pacing overrides
+are restored on leaving Ultra only if still equal to the patch's own targets;
+native Low/Medium retains ownership of other quality knobs.
+
+Reported graphics memory is only a capacity hint, not a vendor/speed detector.
+At <=2048 MiB start at 0.65/floor 0.45, <=4096 MiB at 0.75/0.50, otherwise or
+unknown at 0.85/0.60. Every 500 ms the controller uses the EventSystem frame-time
+EMA. Two samples above 19.2 ms lower scale by 0.10; at the floor, without a scaler,
+in VR or above 33.3 ms, sustained pressure also raises the cheaper effect tier,
+with a two-second minimum interval. Two samples below 16.8 ms restore tiers first,
+then raise scale by 0.10 toward 1.00. The hysteresis band keeps targets stable.
+VR/unknown XR state keeps physical scale 1.00 while still allowing effect tiers.
+This is a frame-time proxy, not measured GPU headroom: CPU limits/driver caps may
+also affect it. FrameTimingManager exists in metadata, but no unverified struct
+layout/managed-array allocation ABI was added to read it. No temporal upscaler,
+sharpening shader, frame generation, DLSS or display-resolution change is present.
+Only Camera.main opts in to dynamic resolution; screen-space overlay UI is not
+explicitly reduced, but custom camera/world UI and real pipeline scaling require
+live proof. There is no fallback that reduces the whole window and blurs its UI.
+
+No new scene scans were added. Existing label/stock selection discovery remains
+bounded and runs on deferred intervals. The per-frame controller uses only clock
+reads/arithmetic, without enumerations, native heap allocation or managed boxing.
+The 250/500 ms discovery/control/readback paths can allocate managed component
+arrays/boxed values through the existing runtimeInvoke helper; do not describe the
+entire feature as allocation-free. UiFix/Themes hide/menu code remains unchanged.
+
+Local extracted-source tests cover typed knob calls, property readback/drift,
+missing and clamped APIs, scaler acceptance/ignored/failure handling, memory-based
+start/floors, VR pinning, sustained-pressure tiers, hysteresis and full Ultra
+recovery. A fast-path test observes no managed calls across ordinary frames.
+The current optional includes passed the stubbed C++17 syntax harness and formatting.
+No MSVC package or live client was run here. In-game differences from stock High,
+physical spatial upscale, UI sharpness, GPU-vendor coverage, cap/tearing behavior,
+stability and FPS gains remain unverified. The reported ~10x improvement is the
+user's observation of an earlier build, not a benchmark of this change. Collect
+before/after effective lines plus performance/scale lines in the next duo run.

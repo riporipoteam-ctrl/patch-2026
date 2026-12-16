@@ -16,21 +16,49 @@ namespace Themes {
 
         // Adaptive spatial render scale (linear).
         static constexpr float kScaleStart = 0.85f;
-        static constexpr float kScaleMin = 0.60f;
+        static constexpr float kScaleMin = 0.45f;
         static constexpr float kScaleMax = 1.00f;
-        static constexpr float kScaleStep = 0.05f;
+        static constexpr float kScaleStep = 0.10f;
         static float renderScale = kScaleStart;
         static float appliedScale = -1.f;
-        static int antiAliasing = 8;
         static double frameEmaMs = 16.7;
-        static ULONGLONG lastFrameTick = 0;
-        static ULONGLONG lastEvalTick = 0;
-        static ULONGLONG lastReassertTick = 0;
-        static int fastWindows = 0;
+        static ULONGLONG lastFrameTick = 0, lastEvalTick = 0, lastReassertTick = 0;
+        static ULONGLONG lastEffectiveLog = 0;
+        static int fastWindows = 0, slowWindows = 0, performanceTier = 0;
+        static float scaleFloor = 0.60f;
+        static ULONGLONG lastTierTick = 0, lastApplyLog = 0;
 
-        // ---- resolved graphics APIs (all optional, resolved by name) -------------
-        static void *qSetAntiAliasing, *qSetPixelLightCount, *qSetShadowDistance, *qSetLodBias,
-            *qSetShadowCascades, *qSetAnisotropic, *qSetTextureLimit, *qSetSoftParticles;
+        // Finite high-quality targets, not invented hardware-dependent "maximums".
+        // Getter/setter readback distinguishes missing, rejected and clamped APIs.
+        enum class Kind { Integer, Float, Boolean };
+        struct Knob {
+            const char* name;
+            Kind kind;
+            double target;
+            void* get = nullptr;
+            void* set = nullptr;
+            bool rejected = false;
+        };
+        static Knob knobs[] = {
+            {"antiAliasing", Kind::Integer, 8},
+            {"pixelLightCount", Kind::Integer, 8},
+            {"shadows", Kind::Integer, 2}, // All
+            {"shadowDistance", Kind::Float, 300},
+            {"shadowResolution", Kind::Integer, 3}, // VeryHigh
+            {"shadowCascades", Kind::Integer, 4},
+            {"lodBias", Kind::Float, 4},
+            {"anisotropicFiltering", Kind::Integer, 2}, // ForceEnable
+            {"masterTextureLimit", Kind::Integer, 0},
+            {"softParticles", Kind::Boolean, 1},
+            {"realtimeReflectionProbes", Kind::Boolean, 1},
+            {"vSyncCount", Kind::Integer, 0},
+            {"targetFrameRate", Kind::Integer, -1},
+        };
+        static void *mQualityLevel = nullptr, *mGpuMemory = nullptr, *mGraphicsApi = nullptr;
+        static void *mWidthScale = nullptr, *mHeightScale = nullptr;
+        static int lastQuality = -1;
+        static double savedVsync = -999, savedFps = -999;
+
         static void* mResizeBuffers = nullptr; // ScalableBufferManager.ResizeBuffers(float,float)
         static void *cCamera = nullptr, *mCameraMain = nullptr, *mSetAllowDynamic = nullptr;
         static void* mXrActive = nullptr; // XRSettings.get_isDeviceActive
@@ -157,34 +185,137 @@ namespace Themes {
             // Unknown XR state must never shrink a headset eye buffer.
             return !mXrActive || Unbox<bool>(Call(mXrActive, nullptr, {}), true);
         }
+        static bool Read(Knob& knob, double& value) {
+            bool ok = false;
+            void* boxed = Call(knob.get, nullptr, {}, &ok);
+            if (!ok || !boxed) {
+                return false;
+            }
+            if (knob.kind == Kind::Float) {
+                value = Unbox<float>(boxed, 0.f);
+            } else if (knob.kind == Kind::Boolean) {
+                value = Unbox<bool>(boxed, false) ? 1 : 0;
+            } else {
+                value = Unbox<int32_t>(boxed, 0);
+            }
+            return std::isfinite(value);
+        }
+        static void Write(Knob& knob, double value, bool& ok) {
+            int32_t integer = static_cast<int32_t>(value);
+            float real = static_cast<float>(value);
+            bool boolean = value != 0;
+            void* arg = knob.kind == Kind::Float     ? static_cast<void*>(&real)
+                        : knob.kind == Kind::Boolean ? static_cast<void*>(&boolean)
+                                                     : static_cast<void*>(&integer);
+            Call(knob.set, nullptr, {arg}, &ok);
+        }
+        static void Effective(const char* phase) {
+            int level = Unbox<int32_t>(Call(mQualityLevel, nullptr, {}), -1);
+            Log("[Ultra] effective phase=%s qualityLevel=%d requestedScale=%.2f factors=%.3f/%.3f "
+                "frameEmaMs=%.2f tier=%d (frame-time proxy, not GPU time)",
+                phase, level, appliedScale, Unbox<float>(Call(mWidthScale, nullptr, {}), -1.f),
+                Unbox<float>(Call(mHeightScale, nullptr, {}), -1.f), frameEmaMs, performanceTier);
+            Log("[Ultra] effective graphicsDeviceType=%d",
+                Unbox<int32_t>(Call(mGraphicsApi, nullptr, {}), -1));
+            for (auto& knob : knobs) {
+                double value = 0;
+                bool ok = Read(knob, value);
+                Log("[Ultra] effective %s=%g readable=%d target=%g writable=%d rejected=%d", knob.name, value,
+                    ok, knob.target, !!knob.set, knob.rejected);
+            }
+        }
         static void ApplyKnobs() {
-            int32_t aa = antiAliasing, lights = 4, cascades = 4, aniso = 2, texLimit = 0;
-            float shadowDistance = 150.f, lodBias = 2.0f;
-            bool soft = true;
-            if (qSetAntiAliasing) {
-                Call(qSetAntiAliasing, nullptr, {&aa});
+            bool canLog = GetTickCount64() - lastApplyLog >= 5000;
+            bool changed = false;
+            for (auto& knob : knobs) {
+                if (!knob.set || !knob.get || knob.rejected) {
+                    continue; // no unverifiable writes or repeated failed managed calls
+                }
+                double before = 0;
+                if (!Read(knob, before)) {
+                    knob.rejected = true;
+                    Log("[Ultra] dropped %s: getter failed", knob.name);
+                    continue;
+                }
+                if (fabs(before - knob.target) < 0.001) {
+                    continue;
+                }
+                bool ok = false;
+                Write(knob, knob.target, ok);
+                double after = 0;
+                if (!ok || !Read(knob, after) || fabs(after - knob.target) > 0.001) {
+                    knob.rejected = true;
+                    Log("[Ultra] dropped %s requested=%g readback=%g invokeOk=%d (unsupported/clamped)",
+                        knob.name, knob.target, after, ok);
+                } else {
+                    changed = true;
+                    if (canLog) {
+                        Log("[Ultra] applied %s %g -> %g", knob.name, before, after);
+                    }
+                }
             }
-            if (qSetPixelLightCount) {
-                Call(qSetPixelLightCount, nullptr, {&lights});
+            if (changed && canLog) {
+                lastApplyLog = GetTickCount64();
             }
-            if (qSetShadowDistance) {
-                Call(qSetShadowDistance, nullptr, {&shadowDistance});
+        }
+        static void SetPerformanceTier(int tier, const char* reason) {
+            if (tier == performanceTier) {
+                return;
             }
-            if (qSetLodBias) {
-                Call(qSetLodBias, nullptr, {&lodBias});
+            performanceTier = tier;
+            // Runtime-supported knobs only. Strong machines always recover the
+            // complete Ultra targets; missing/clamped setters remain retired.
+            knobs[0].target = tier >= 2 ? 2 : tier == 1 ? 4 : 8;
+            knobs[1].target = tier == 3 ? 1 : tier == 2 ? 2 : tier == 1 ? 4 : 8;
+            knobs[3].target = tier == 3 ? 30 : tier == 2 ? 60 : tier == 1 ? 150 : 300;
+            knobs[5].target = tier >= 2 ? 2 : 4;
+            knobs[6].target = tier == 3 ? 1 : tier == 2 ? 1.5 : tier == 1 ? 2 : 4;
+            lastApplyLog = 0;
+            ApplyKnobs();
+            Log("[Ultra] performance tier=%d reason=%s frameEmaMs=%.2f scale=%.2f "
+                "targets: aa=%g lights=%g shadowDistance=%g cascades=%g lod=%g",
+                tier, reason, frameEmaMs, renderScale, knobs[0].target, knobs[1].target, knobs[3].target,
+                knobs[5].target, knobs[6].target);
+        }
+        static float ScaleFloor(int memoryMb) {
+            return memoryMb > 0 && memoryMb <= 2048   ? kScaleMin
+                   : memoryMb > 0 && memoryMb <= 4096 ? 0.50f
+                                                      : 0.60f;
+        }
+        static void Adapt(ULONGLONG now, bool scaleAllowed) {
+            if (frameEmaMs > 19.2) { // sustained below ~52 fps; target is ~60
+                fastWindows = 0;
+                if (++slowWindows >= 2) {
+                    slowWindows = 0;
+                    if (scaleAllowed && renderScale > scaleFloor + 0.001f) {
+                        renderScale = (std::max)(scaleFloor, renderScale - kScaleStep);
+                    }
+                    if ((renderScale <= scaleFloor + 0.001f || frameEmaMs > 33.3 || !mResizeBuffers ||
+                         !scaleAllowed) &&
+                        performanceTier < 3 && now - lastTierTick >= 2000) {
+                        lastTierTick = now;
+                        SetPerformanceTier(performanceTier + 1, "sustained-pressure");
+                    }
+                }
+            } else if (frameEmaMs < 16.8) { // stable ~60 fps; probe recovery even under driver caps
+                slowWindows = 0;
+                if (++fastWindows >= 2) {
+                    fastWindows = 0;
+                    if (performanceTier > 0 && now - lastTierTick >= 2000) {
+                        lastTierTick = now;
+                        SetPerformanceTier(performanceTier - 1, "headroom-restored");
+                    } else if (performanceTier == 0 && scaleAllowed) {
+                        renderScale = (std::min)(kScaleMax, renderScale + kScaleStep);
+                    }
+                }
+            } else {
+                slowWindows = fastWindows = 0;
             }
-            if (qSetShadowCascades) {
-                Call(qSetShadowCascades, nullptr, {&cascades});
-            }
-            if (qSetAnisotropic) {
-                Call(qSetAnisotropic, nullptr, {&aniso}); // ForceEnable
-            }
-            if (qSetTextureLimit) {
-                Call(qSetTextureLimit, nullptr, {&texLimit}); // full-res textures
-            }
-            if (qSetSoftParticles) {
-                Call(qSetSoftParticles, nullptr, {&soft});
-            }
+        }
+        static float InitialScale(int memoryMb) {
+            return memoryMb > 0 && memoryMb <= 2048   ? 0.65f
+                   : memoryMb > 0 && memoryMb <= 4096 ? 0.75f
+                                                      : kScaleStart;
         }
         // Dynamic resolution only takes effect on cameras that opt in. Camera.main
         // changes per scene, so this is re-asserted on the slow timer, never per frame.
@@ -206,6 +337,7 @@ namespace Themes {
             if (!force && fabsf(scale - appliedScale) < 0.009f) {
                 return; // ResizeBuffers reallocates buffers; never call it per frame
             }
+            AllowDynamicResolution();
             bool ok = false;
             Call(mResizeBuffers, nullptr, {&scale, &scale}, &ok);
             if (!ok) {
@@ -215,8 +347,22 @@ namespace Themes {
             }
             if (ok) {
                 appliedScale = scale;
-                AllowDynamicResolution();
-                LogVerbose("[Ultra] render scale %.2f", scale);
+                float width = Unbox<float>(Call(mWidthScale, nullptr, {}), -1.f);
+                float height = Unbox<float>(Call(mHeightScale, nullptr, {}), -1.f);
+                if (width <= 0.f || height <= 0.f || fabsf(width - scale) > 0.04f ||
+                    fabsf(height - scale) > 0.04f) {
+                    float native = 1.f;
+                    Call(mResizeBuffers, nullptr, {&native, &native});
+                    mResizeBuffers = nullptr;
+                    appliedScale = -1.f;
+                    Log("[Ultra] dropped scaler: requested=%.2f factors=%.3f/%.3f; "
+                        "restored native request (API unavailable/ignored)",
+                        scale, width, height);
+                    return;
+                }
+                Log("[Ultra] scale requested=%.2f factors=%.3f/%.3f (render-path effect unverified)", scale,
+                    Unbox<float>(Call(mWidthScale, nullptr, {}), -1.f),
+                    Unbox<float>(Call(mHeightScale, nullptr, {}), -1.f));
             }
         }
 
@@ -247,21 +393,37 @@ namespace Themes {
         }
         static void SelectUltra() {
             selected = true;
-            antiAliasing = 8;
-            renderScale = kScaleStart;
+            Effective("native-High-before-Ultra");
+            savedVsync = savedFps = -999;
+            Read(knobs[11], savedVsync);
+            Read(knobs[12], savedFps);
+            int memoryMb = Unbox<int32_t>(Call(mGpuMemory, nullptr, {}), 0);
+            renderScale = InitialScale(memoryMb);
+            scaleFloor = ScaleFloor(memoryMb);
+            SetPerformanceTier(0, "Ultra-selected");
+            Log("[Ultra] initial scale=%.2f floor=%.2f graphicsMemoryMB=%d (capacity hint, not GPU speed)",
+                renderScale, scaleFloor, memoryMb);
             frameEmaMs = 16.7;
-            fastWindows = 0;
+            fastWindows = slowWindows = 0;
             ApplyKnobs();
             ApplyScale(true);
-            Log("[Ultra] stock High active: applied aa=8 lights=4 shadows=150 lod=2 cascades=4 "
-                "aniso=ForceEnable textures=full softParticles=1; adaptive scale %.2f-%.2f (%s)",
-                kScaleMin, kScaleMax, mResizeBuffers ? "on" : "unavailable in this build");
+            Effective("Ultra-after-apply");
+            lastEffectiveLog = GetTickCount64();
         }
         static void DeselectUltra() {
             if (!selected) {
                 return;
             }
             selected = false;
+            // Native Low/Medium owns quality knobs. Restore only our process-wide
+            // pacing override, and only if nobody has changed it since our write.
+            for (int i = 11; i <= 12; ++i) {
+                double value = 0, saved = i == 11 ? savedVsync : savedFps;
+                if (saved != -999 && Read(knobs[i], value) && value == knobs[i].target) {
+                    bool ok = false;
+                    Write(knobs[i], saved, ok);
+                }
+            }
             renderScale = 1.0f;
             ApplyScale(true); // back to native resolution after the game applies its preset
             Log("[Ultra] deselected: native render scale restored");
@@ -382,52 +544,47 @@ namespace Themes {
             if (!selected) {
                 return;
             }
-            // Minimized / unfocused / 0-size swapchain: never ResizeBuffers or re-assert
-            // knobs into an unavailable surface. Native loading policy is untouched.
-            if ((mAppFocused && !Unbox<bool>(Call(mAppFocused, nullptr, {}), true)) ||
-                (mScreenWidth && Unbox<int32_t>(Call(mScreenWidth, nullptr, {}), 1) <= 0) ||
-                (mScreenHeight && Unbox<int32_t>(Call(mScreenHeight, nullptr, {}), 1) <= 0)) {
-                lastFrameTick = 0; // frame EMA must not learn the minimized gap
-                return;
-            }
-            // The game re-applies its own preset on scene loads; re-assert the
-            // maxed knobs and camera opt-in on a slow timer, never per frame.
-            if (appliedScale < 0.f) {
-                ApplyScale(true);
-            }
-            if (now - lastReassertTick >= 2000) {
+            // All managed reads/writes stay on the 500 ms slow path. The frame
+            // path above is timestamps/arithmetic only, with no managed boxing.
+            if (now - lastReassertTick >= 500) {
                 lastReassertTick = now;
+                // Minimized / unfocused / 0-size swapchain: never ResizeBuffers or re-assert
+                // knobs into an unavailable surface. Native loading policy is untouched.
+                if ((mAppFocused && !Unbox<bool>(Call(mAppFocused, nullptr, {}), true)) ||
+                    (mScreenWidth && Unbox<int32_t>(Call(mScreenWidth, nullptr, {}), 1) <= 0) ||
+                    (mScreenHeight && Unbox<int32_t>(Call(mScreenHeight, nullptr, {}), 1) <= 0)) {
+                    lastEvalTick = now;
+                    lastFrameTick = 0; // frame EMA must not learn the minimized gap
+                    return;
+                }
+                if (appliedScale < 0.f) {
+                    ApplyScale(true);
+                }
+                int quality = Unbox<int32_t>(Call(mQualityLevel, nullptr, {}), -1);
+                if (quality != lastQuality) {
+                    lastQuality = quality;
+                    Effective("quality-change-before-reassert");
+                }
                 ApplyKnobs();
                 AllowDynamicResolution();
+                // Native scene/preset code may reset buffer factors independently
+                // of our cached requested scale. Reassert on this slow timer.
+                float width = Unbox<float>(Call(mWidthScale, nullptr, {}), appliedScale);
+                float height = Unbox<float>(Call(mHeightScale, nullptr, {}), appliedScale);
+                if (fabsf(width - appliedScale) > 0.009f || fabsf(height - appliedScale) > 0.009f) {
+                    ApplyScale(true);
+                }
+                if (now - lastEffectiveLog >= 10000) {
+                    lastEffectiveLog = now;
+                    Effective("steady");
+                }
             }
             if (now - lastEvalTick < 500) {
                 return;
             }
             lastEvalTick = now;
-            if (VrActive()) {
-                ApplyScale(false); // pinned to 1.00 in VR
-                return;
-            }
-            if (frameEmaMs > 19.2) { // below ~52 fps: trade scale
-                fastWindows = 0;
-                if (renderScale > kScaleMin + 0.001f) {
-                    renderScale = (std::max)(kScaleMin, renderScale - kScaleStep);
-                    ApplyScale(false);
-                }
-            } else if (frameEmaMs < 12.5) { // above ~80 fps for 1.5 s: sharpen up
-                if (++fastWindows >= 3) {
-                    fastWindows = 0;
-                    if (renderScale < kScaleMax - 0.001f) {
-                        renderScale = (std::min)(kScaleMax, renderScale + kScaleStep);
-                        ApplyScale(false);
-                    } else if (antiAliasing < 8) {
-                        antiAliasing *= 2;
-                        ApplyKnobs();
-                    }
-                }
-            } else {
-                fastWindows = 0;
-            }
+            Adapt(now, !VrActive());
+            ApplyScale(false);
         }
 
         static void Clear() {
@@ -561,19 +718,29 @@ namespace Themes {
         static void ResolveGraphics() {
             void* core = Image("UnityEngine.CoreModule");
             void* quality = core ? classFromName(core, "UnityEngine", "QualitySettings") : nullptr;
-            qSetAntiAliasing = Method(quality, "set_antiAliasing", 1);
-            qSetPixelLightCount = Method(quality, "set_pixelLightCount", 1);
-            qSetShadowDistance = Method(quality, "set_shadowDistance", 1);
-            qSetLodBias = Method(quality, "set_lodBias", 1);
-            qSetShadowCascades = Method(quality, "set_shadowCascades", 1);
-            qSetAnisotropic = Method(quality, "set_anisotropicFiltering", 1);
-            qSetTextureLimit = Method(quality, "set_globalTextureMipmapLimit", 1);
-            if (!qSetTextureLimit) {
-                qSetTextureLimit = Method(quality, "set_masterTextureLimit", 1);
+            void* app = core ? classFromName(core, "UnityEngine", "Application") : nullptr;
+            for (auto& knob : knobs) {
+                void* owner = !strcmp(knob.name, "targetFrameRate") ? app : quality;
+                char getter[80]{}, setter[80]{};
+                snprintf(getter, sizeof(getter), "get_%s", knob.name);
+                snprintf(setter, sizeof(setter), "set_%s", knob.name);
+                knob.get = Method(owner, getter, 0);
+                knob.set = Method(owner, setter, 1);
+                if (!strcmp(knob.name, "masterTextureLimit") && !knob.get) {
+                    knob.get = Method(owner, "get_globalTextureMipmapLimit", 0);
+                    knob.set = Method(owner, "set_globalTextureMipmapLimit", 1);
+                }
+                Log("[Ultra] API %s read=%d write=%d%s", knob.name, !!knob.get, !!knob.set,
+                    knob.get && knob.set ? "" : " (dropped: unavailable)");
             }
-            qSetSoftParticles = Method(quality, "set_softParticles", 1);
+            mQualityLevel = Method(quality, "GetQualityLevel", 0);
+            void* info = core ? classFromName(core, "UnityEngine", "SystemInfo") : nullptr;
+            mGpuMemory = Method(info, "get_graphicsMemorySize", 0);
+            mGraphicsApi = Method(info, "get_graphicsDeviceType", 0);
             void* scaler = core ? classFromName(core, "UnityEngine", "ScalableBufferManager") : nullptr;
             mResizeBuffers = Method(scaler, "ResizeBuffers", 2);
+            mWidthScale = Method(scaler, "get_widthScaleFactor", 0);
+            mHeightScale = Method(scaler, "get_heightScaleFactor", 0);
             cCamera = core ? classFromName(core, "UnityEngine", "Camera") : nullptr;
             mCameraMain = Method(cCamera, "get_main", 0);
             mSetAllowDynamic = Method(cCamera, "set_allowDynamicResolution", 1);
@@ -586,14 +753,9 @@ namespace Themes {
             void* xr = xrImage ? classFromName(xrImage, "UnityEngine.XR", "XRSettings") : nullptr;
             mXrActive = Method(xr, "get_isDeviceActive", 0);
             Log("[Ultra] APIs scaler=%d", !!mResizeBuffers);
-            Log("[Ultra] APIs quality=%d (aa=%d lights=%d shadow=%d lod=%d cascades=%d aniso=%d "
-                "tex=%d) scaler=%d camera=%d xr=%d",
-                !!quality, !!qSetAntiAliasing, !!qSetPixelLightCount, !!qSetShadowDistance, !!qSetLodBias,
-                !!qSetShadowCascades, !!qSetAnisotropic, !!qSetTextureLimit, !!mResizeBuffers,
-                !!mSetAllowDynamic, !!mXrActive);
             if (!mResizeBuffers) {
-                Log("[Ultra] ScalableBufferManager unavailable (stripped?): Ultra = maxed knobs "
-                    "only, no upscaling");
+                Log("[Ultra] ScalableBufferManager unavailable: readback-supported quality overrides "
+                    "only, no validated scaling");
             }
         }
         // Called once from a main-thread hook after IL2CPP is initialized

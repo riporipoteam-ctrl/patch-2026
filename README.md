@@ -77,12 +77,25 @@ and `Verbose` to `EnableTracing`. On/off settings accept `true`/`false` or `1`/`
   before your next launch, reproduce the issue, then set it back to `false`.
   The log resets each launch and is limited to 1 MiB, so save it before launching again.
 
-The Graphics Quality selector's existing High option is labelled Ultra and applies
-higher quality settings with adaptive spatial resolution scaling (60–100% on
-desktop, native scale in VR). Low and Medium retain their native behavior. The
-client saves the existing quality selection; the old `UltraGraphics` INI key is
-ignored. Available effects depend on APIs retained by the client;
-`[Ultra] APIs scaler=0` means only quality settings are available.
+The Graphics Quality selector's High option is labelled Ultra. It requests 8x
+MSAA, eight pixel lights, shadow distance 300 and LOD bias 4 where the client
+supports those settings. Sustained slow frames temporarily reduce expensive
+settings, then restore Ultra when headroom returns. Low and Medium retain their
+native behavior; the old `UltraGraphics` INI key is ignored.
+
+Portable spatial scaling starts at 65%, 75% or 85% according to reported graphics
+memory. Its adaptive floor is 45%, 50% or 60%, with recovery to 100%; VR keeps native
+scale. This uses frame time, not a GPU timer or DLSS. It needs a compatible render
+pipeline: an available API or accepted scale factor alone does not prove pixels
+were scaled. Missing/ignored APIs are logged and skipped. Display resolution is
+unchanged; screen-space overlay UI can remain native, while world/camera UI still
+needs in-game verification. Ultra requests uncapped FPS and disables vsync; tearing
+can occur depending on the display/driver. Leaving Ultra restores its pacing
+overrides where possible.
+
+The log records effective settings before/after Ultra, periodic readbacks, scale
+changes, unavailable APIs and performance tiers. Use these diagnostics to verify
+actual effects on your machine; higher settings do not guarantee higher FPS.
 To troubleshoot optional UI changes, set `FLUXREC_DISABLE_UIFIX=1` or
 `FLUXREC_DISABLE_ULTRA=1` in the launch environment and restart the client.
 
