@@ -1573,7 +1573,21 @@ namespace QuitFix {
     }
 }
 
-// "Play Rec Room" -> "Flux Rec" on the new-account flow (and anywhere else that label shows).
+// "Play Rec Room" -> "Flux Rec" on the new-account flow (and anywhere else that label shows),
+// plus the owner-mandated UI removals that have no server lever on the 2026 client:
+//  - hide the "Get Report Card" button on player profiles (reporting itself is untouched);
+//  - hide the "Limited Time" challenges tab (the server also answers
+//    /api/progressionEvents/active with 0, so the tab should not be built at all —
+//    this is the belt-and-braces for a cached/stale event);
+//  - make "Daily" the default challenges page: click the Daily tab once each time
+//    the challenges tab row becomes active, never while it stays open (so manually
+//    switching to Weekly is not fought).
+// All three are EVENT-DRIVEN off the TMP_Text.set_text hook below — no label scans,
+// no per-frame FindObjectsOfType (the plugin-era scan was a profile-open hitch, and
+// the plugin does not run on the 2026 client at all, which is why the button stayed).
+// Hierarchy changes are queued and applied from a CanvasUpdateRegistry.PerformUpdate
+// pump, outside the activation pass. Themes::Start stays OFF: only the method
+// resolution it used to do is repeated here, without its recolour/Button.Press hooks.
 namespace TextFix {
     using namespace Themes;
     static void (*setTextOriginal)(void*, void*, void*) = nullptr;
@@ -1607,8 +1621,267 @@ namespace TextFix {
         }
         return s;
     }
+    // ---- UiFix (report card / limited-time / Daily default) ------------------
+    static void* mActiveSelf = nullptr;        // GameObject.get_activeSelf
+    static void* mActiveInHierarchy = nullptr; // GameObject.get_activeInHierarchy
+    static void* mButtonPress = nullptr;       // Button.Press (protected; runtimeInvoke ignores that)
+    static void* mToggleSetIsOn = nullptr;     // Toggle.set_isOn
+    static void* tToggle = nullptr;
+    static bool uiReady = false;
+    static bool pumpHooked = false;
+    static void (*pumpOriginal)(void*, void*) = nullptr;
+
+    struct PendingHide {
+        void* label;
+        int kind; // 0 = report card, 1 = limited time
+    };
+    static std::vector<PendingHide> pendingHides;
+    static std::vector<void*> hiddenTargets; // clickable ancestors we keep hidden
+    static void* dailyLabel = nullptr;
+    static void* dailyGo = nullptr;   // Daily tab GameObject (Button or Toggle ancestor)
+    static void* dailyComp = nullptr; // the Button/Toggle component itself
+    static bool dailyIsToggle = false;
+    static bool dailyWasActive = false;
+    static bool dailyClickedThisOpen = false;
+    static bool loggedReportHide = false, loggedLimitedHide = false, loggedDailyClick = false;
+
+    // Lowercase ASCII, strip <rich-text> tags, collapse every non-alphanumeric
+    // run to one space, trim. "Get Report\nCard", "<b>Get Report Card</b>" and
+    // "GET  REPORT-CARD" all normalise to "get report card".
+    static bool Normalize(void* s, char* buf, int cap) {
+        buf[0] = 0;
+        if (!s) return false;
+        const int32_t len = At<int32_t>(s, 0x10);
+        if (len <= 0 || len > 48) return false;
+        const wchar_t* c = reinterpret_cast<const wchar_t*>((uintptr_t)s + 0x14);
+        int n = 0;
+        bool inTag = false, pendingSpace = false;
+        for (int32_t i = 0; i < len; ++i) {
+            wchar_t ch = c[i];
+            if (ch == L'<') { inTag = true; continue; }
+            if (ch == L'>') { inTag = false; continue; }
+            if (inTag) continue;
+            if (ch >= L'A' && ch <= L'Z') ch = wchar_t(ch + 32);
+            const bool alnum = (ch >= L'a' && ch <= L'z') || (ch >= L'0' && ch <= L'9');
+            if (!alnum) { pendingSpace = n > 0; continue; }
+            if (pendingSpace && n < cap - 1) buf[n++] = ' ';
+            pendingSpace = false;
+            if (n >= cap - 1) return false;
+            buf[n++] = char(ch);
+        }
+        buf[n] = 0;
+        return n > 0;
+    }
+
+    // Nearest ancestor (label's own GameObject first, up to 6 levels) carrying a
+    // Button, else a Toggle. Returns its GameObject; comp/isToggle describe it.
+    static void* ClickableAncestor(void* label, void** comp, bool* isToggle) {
+        *comp = nullptr;
+        *isToggle = false;
+        void* t = Transform(label);
+        for (int i = 0; t && i < 6; ++i, t = TransformParent(t)) {
+            void* go = GameObjectOf(t);
+            if (!go) continue;
+            void* btns = ComponentsIn(go, tButton, false);
+            if (ArrayLen(btns) > 0) { *comp = ArrayAt(btns, 0); return go; }
+            if (tToggle) {
+                void* togs = ComponentsIn(go, tToggle, false);
+                if (ArrayLen(togs) > 0) { *comp = ArrayAt(togs, 0); *isToggle = true; return go; }
+            }
+        }
+        return nullptr;
+    }
+
+    // True when an ancestor within 4 levels also holds a label reading `other`
+    // (the challenges tab row holds Daily/Weekly/Limited Time side by side).
+    // Guards against hiding/clicking an unrelated "Limited Time" store badge or
+    // a random "Daily" button elsewhere in the UI.
+    static bool HasTabContext(void* label, const char* other) {
+        void* t = Transform(label);
+        const size_t olen = strlen(other);
+        for (int i = 0; t && i < 4; ++i, t = TransformParent(t)) {
+            void* go = GameObjectOf(t);
+            if (!go) continue;
+            void* arr = ComponentsIn(go, tTmpText);
+            for (size_t j = 0; j < ArrayLen(arr); ++j) {
+                char buf[64];
+                if (Normalize(TmpText(ArrayAt(arr, j)), buf, sizeof(buf)) &&
+                    !strncmp(buf, other, olen) && (buf[olen] == 0 || buf[olen] == ' '))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    static bool IsActive(void* go, void* method) {
+        return go && method && Unbox<bool>(Call(method, go, {}), false);
+    }
+
+    static void QueueHide(void* label, int kind) {
+        for (auto& p : pendingHides)
+            if (p.label == label && p.kind == kind) return;
+        pendingHides.push_back({label, kind});
+    }
+
+    static void Classify(void* self, void* value) {
+        if (!uiReady) return;
+        char buf[64];
+        if (!Normalize(value, buf, sizeof(buf))) return;
+        if (strstr(buf, "report card") || strstr(buf, "get report")) {
+            QueueHide(self, 0);
+        } else if (strstr(buf, "limited time")) {
+            QueueHide(self, 1);
+        } else if (!strcmp(buf, "daily") || !strcmp(buf, "daily challenges")) {
+            if (self != dailyLabel) {
+                dailyLabel = self;
+                dailyGo = nullptr;
+                dailyComp = nullptr;
+                dailyWasActive = false;
+                dailyClickedThisOpen = false;
+            }
+        }
+    }
+
+    // Runs once per rendered frame (PerformUpdate pump) or, if that hook failed,
+    // from the next set_text. Only queue/cache checks — no scene scans.
+    static void Pump() {
+        if (!uiReady) return;
+        __try {
+            for (auto& p : pendingHides) {
+                if (!Alive(p.label)) continue;
+                if (p.kind == 1 && !HasTabContext(p.label, "weekly") &&
+                    !HasTabContext(p.label, "daily")) {
+                    LogVerbose("[UiFix] 'Limited Time' label without challenges tab context; left alone");
+                    continue;
+                }
+                void* comp = nullptr;
+                bool isToggle = false;
+                void* target = ClickableAncestor(p.label, &comp, &isToggle);
+                if (!target) target = GameObjectOf(p.label);
+                if (!target) continue;
+                bool known = false;
+                for (void* h : hiddenTargets) known = known || h == target;
+                if (!known) hiddenTargets.push_back(target);
+                if (IsActive(target, mActiveSelf)) {
+                    bool off = false;
+                    Call(mSetActive, target, {&off});
+                    if (p.kind == 0 && !loggedReportHide) {
+                        loggedReportHide = true;
+                        Log("[UiFix] report card button hidden");
+                    }
+                    if (p.kind == 1 && !loggedLimitedHide) {
+                        loggedLimitedHide = true;
+                        Log("[UiFix] limited-time challenges tab hidden");
+                    }
+                }
+            }
+            pendingHides.clear();
+            // Pooled profile/tab UI the game reactivates on reopen is re-hidden
+            // the same frame; destroyed targets are pruned.
+            for (size_t i = hiddenTargets.size(); i-- > 0;) {
+                void* target = hiddenTargets[i];
+                if (!Alive(target)) {
+                    hiddenTargets.erase(hiddenTargets.begin() + i);
+                } else if (IsActive(target, mActiveSelf)) {
+                    bool off = false;
+                    Call(mSetActive, target, {&off});
+                }
+            }
+            // Daily default: resolve the tab once, then click it on each
+            // inactive -> active transition of the tab row (page open).
+            if (dailyLabel && !dailyGo) {
+                if (!Alive(dailyLabel)) {
+                    dailyLabel = nullptr;
+                } else if (!HasTabContext(dailyLabel, "weekly")) {
+                    LogVerbose("[UiFix] 'Daily' label without Weekly tab context; not auto-clicking");
+                    dailyLabel = nullptr;
+                } else {
+                    dailyGo = ClickableAncestor(dailyLabel, &dailyComp, &dailyIsToggle);
+                    if (!dailyGo) {
+                        Log("[UiFix] Daily tab has no Button/Toggle ancestor; cannot make it default");
+                        dailyLabel = nullptr;
+                    }
+                }
+            }
+            if (dailyGo) {
+                if (!Alive(dailyGo) || !Alive(dailyComp)) {
+                    dailyLabel = nullptr;
+                    dailyGo = nullptr;
+                    dailyComp = nullptr;
+                    dailyWasActive = false;
+                } else {
+                    const bool active = IsActive(dailyGo, mActiveInHierarchy);
+                    if (active && !dailyWasActive) dailyClickedThisOpen = false;
+                    if (active && !dailyClickedThisOpen) {
+                        dailyClickedThisOpen = true;
+                        if (dailyIsToggle) {
+                            bool on = true;
+                            Call(mToggleSetIsOn, dailyComp, {&on});
+                        } else {
+                            Call(mButtonPress, dailyComp, {});
+                        }
+                        if (!loggedDailyClick) {
+                            loggedDailyClick = true;
+                            Log("[UiFix] Daily made the default challenges page (%s)",
+                                dailyIsToggle ? "toggle" : "button");
+                        }
+                    }
+                    dailyWasActive = active;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            pendingHides.clear();
+        }
+    }
+
+    static void PumpHook(void* instance, void* method) {
+        pumpOriginal(instance, method);
+        Pump();
+    }
+
+    // Method/class resolution only (the subset Themes::Start used to fill),
+    // without any of the scrapped theme hooks.
+    static bool ResolveUi() {
+        void* core = Image("UnityEngine.CoreModule");
+        void* ui = Image("UnityEngine.UI");
+        void* tmp = Image("Unity.TextMeshPro");
+        if (!core || !ui || !tmp) return false;
+        cObject = classFromName(core, "UnityEngine", "Object");
+        cComponent = classFromName(core, "UnityEngine", "Component");
+        cGameObject = classFromName(core, "UnityEngine", "GameObject");
+        cTransform = classFromName(core, "UnityEngine", "Transform");
+        cButton = classFromName(ui, "UnityEngine.UI", "Button");
+        cCanvasRegistry = classFromName(ui, "UnityEngine.UI", "CanvasUpdateRegistry");
+        cTmpText = classFromName(tmp, "TMPro", "TMP_Text");
+        void* cToggle = classFromName(ui, "UnityEngine.UI", "Toggle");
+        fCachedPtr = FieldOffset(cObject, "m_CachedPtr");
+        fText = FieldOffset(cTmpText, "m_text");
+        mGetGameObject = Method(cComponent, "get_gameObject", 0);
+        mGetTransform = Method(cComponent, "get_transform", 0);
+        mGetParent = Method(cTransform, "get_parent", 0);
+        mSetActive = Method(cGameObject, "SetActive", 1);
+        mGetComponents = Method(cGameObject, "GetComponentsInternal", 6);
+        mActiveSelf = Method(cGameObject, "get_activeSelf", 0);
+        mActiveInHierarchy = Method(cGameObject, "get_activeInHierarchy", 0);
+        mButtonPress = Method(cButton, "Press", 0);
+        mToggleSetIsOn = Method(cToggle, "set_isOn", 1);
+        tButton = TypeOf(cButton);
+        tToggle = TypeOf(cToggle);
+        tTmpText = TypeOf(cTmpText);
+        uiReady = mGetGameObject && mGetTransform && mGetParent && mSetActive && mGetComponents &&
+                  mActiveSelf && mActiveInHierarchy && mButtonPress && tButton && tTmpText &&
+                  fCachedPtr >= 0 && fText >= 0;
+        Log("[UiFix] resolve ui=%d toggle=%d", uiReady, !!tToggle);
+        return uiReady;
+    }
+
     static void FluxSetText(void* self, void* value, void* method) {
         setTextOriginal(self, Rewrite(value), method);
+        __try {
+            Classify(self, value);
+            if (!pumpHooked && (!pendingHides.empty() || dailyLabel)) Pump();
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
     }
     static volatile LONG started = 0;
     static void Start() {
@@ -1625,7 +1898,14 @@ namespace TextFix {
             }
             const bool ok = HookMethod(m, reinterpret_cast<void*>(FluxSetText),
                                        reinterpret_cast<void**>(&setTextOriginal), "TMP_Text.set_text");
-            Log("[Text] Play Rec Room -> Flux Rec hook=%d", ok);
+            ResolveUi();
+            if (uiReady) {
+                pumpHooked = HookMethod(Method(cCanvasRegistry, "PerformUpdate", 0),
+                                        reinterpret_cast<void*>(PumpHook),
+                                        reinterpret_cast<void**>(&pumpOriginal),
+                                        "CanvasUpdateRegistry.PerformUpdate (UiFix pump)");
+            }
+            Log("[Text] Play Rec Room -> Flux Rec hook=%d uifix=%d pump=%d", ok, uiReady, pumpHooked);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             Log("[Text] hook setup fault");
         }
