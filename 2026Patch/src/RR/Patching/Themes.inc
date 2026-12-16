@@ -1135,6 +1135,7 @@ namespace Themes {
     // CanvasUpdateRegistry.PerformUpdate and MinHook hooks a target only once,
     // so Ultra's pump calls this each frame instead of UiFix hooking it again.
     static void (*uiFixPump)() = nullptr;
+    static void (*uiFixClassify)(void*) = nullptr; // label-enabled classify (pooled UI)
     // Ultra::Start (included next) hooks through these helpers, which are
     // defined further down this file; declare them first (run 38 compile fix).
     extern int codeSlot;
@@ -1654,6 +1655,8 @@ namespace TextFix {
     static bool dailyWasActive = false;
     static bool dailyClickedThisOpen = false;
     static bool loggedReportHide = false, loggedLimitedHide = false, loggedDailyClick = false;
+    static void* limitedLabel = nullptr; // Limited Time tab label (redirect source)
+    static ULONGLONG lastPumpTick = 0, lastRedirectTick = 0;
 
     // Lowercase ASCII, strip <rich-text> tags, collapse every non-alphanumeric
     // run to one space, trim. "Get Report\nCard", "<b>Get Report Card</b>" and
@@ -1709,7 +1712,7 @@ namespace TextFix {
     static bool HasTabContext(void* label, const char* other) {
         void* t = Transform(label);
         const size_t olen = strlen(other);
-        for (int i = 0; t && i < 4; ++i, t = TransformParent(t)) {
+        for (int i = 0; t && i < 8; ++i, t = TransformParent(t)) {
             void* go = GameObjectOf(t);
             if (!go) continue;
             void* arr = ComponentsIn(go, tTmpText);
@@ -1740,6 +1743,7 @@ namespace TextFix {
         if (strstr(buf, "report card") || strstr(buf, "get report")) {
             QueueHide(self, 0);
         } else if (strstr(buf, "limited time")) {
+            limitedLabel = self;
             QueueHide(self, 1);
         } else if (!strcmp(buf, "daily") || !strcmp(buf, "daily challenges")) {
             if (self != dailyLabel) {
@@ -1752,23 +1756,45 @@ namespace TextFix {
         }
     }
 
+    // Pooled tab/profile labels often enable with text already set (no set_text
+    // call), which is how the Limited Time page survived v1.1.25. Ultra's
+    // TextMeshProUGUI.OnEnable hook forwards every enabling label here.
+    static void ClassifyLabel(void* label) {
+        if (!uiReady || !label) return;
+        __try {
+            Classify(label, TmpText(label));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
     // Runs once per rendered frame (PerformUpdate pump) or, if that hook failed,
     // from the next set_text. Only queue/cache checks — no scene scans.
     static void Pump() {
         if (!uiReady) return;
+        // 50 ms throttle: retries below scan small label subtrees; doing that every
+        // rendered frame during loading was pure hitch. 50 ms is still realtime.
+        ULONGLONG nowTick = GetTickCount64();
+        if (nowTick - lastPumpTick < 50) return;
+        lastPumpTick = nowTick;
         __try {
+            // Retry until hidden: v1.1.25 dropped a hide forever when tab context
+            // was not instantiated yet on the first frame (siblings enable later).
+            std::vector<PendingHide> retry;
             for (auto& p : pendingHides) {
                 if (!Alive(p.label)) continue;
                 if (p.kind == 1 && !HasTabContext(p.label, "weekly") &&
                     !HasTabContext(p.label, "daily")) {
-                    LogVerbose("[UiFix] 'Limited Time' label without challenges tab context; left alone");
+                    retry.push_back(p);
                     continue;
                 }
                 void* comp = nullptr;
                 bool isToggle = false;
                 void* target = ClickableAncestor(p.label, &comp, &isToggle);
                 if (!target) target = GameObjectOf(p.label);
-                if (!target) continue;
+                if (!target) {
+                    retry.push_back(p);
+                    continue;
+                }
                 bool known = false;
                 for (void* h : hiddenTargets) known = known || h == target;
                 if (!known) hiddenTargets.push_back(target);
@@ -1785,7 +1811,7 @@ namespace TextFix {
                     }
                 }
             }
-            pendingHides.clear();
+            pendingHides.swap(retry);
             // Pooled profile/tab UI the game reactivates on reopen is re-hidden
             // the same frame; destroyed targets are pruned.
             for (size_t i = hiddenTargets.size(); i-- > 0;) {
@@ -1797,20 +1823,17 @@ namespace TextFix {
                     Call(mSetActive, target, {&off});
                 }
             }
-            // Daily default: resolve the tab once, then click it on each
-            // inactive -> active transition of the tab row (page open).
+            // Daily default + Limited->Daily redirect: resolve the tab once, click
+            // it on each inactive -> active transition of the tab row (page open),
+            // and click it again whenever the Limited Time page is the one showing
+            // (hiding its tab alone left its page on screen in v1.1.25). Resolution
+            // retries while the label lives: context/ancestors may not exist yet.
             if (dailyLabel && !dailyGo) {
                 if (!Alive(dailyLabel)) {
                     dailyLabel = nullptr;
-                } else if (!HasTabContext(dailyLabel, "weekly")) {
-                    LogVerbose("[UiFix] 'Daily' label without Weekly tab context; not auto-clicking");
-                    dailyLabel = nullptr;
-                } else {
+                } else if (HasTabContext(dailyLabel, "weekly") ||
+                           HasTabContext(dailyLabel, "limited")) {
                     dailyGo = ClickableAncestor(dailyLabel, &dailyComp, &dailyIsToggle);
-                    if (!dailyGo) {
-                        Log("[UiFix] Daily tab has no Button/Toggle ancestor; cannot make it default");
-                        dailyLabel = nullptr;
-                    }
                 }
             }
             if (dailyGo) {
@@ -1822,17 +1845,24 @@ namespace TextFix {
                 } else {
                     const bool active = IsActive(dailyGo, mActiveInHierarchy);
                     if (active && !dailyWasActive) dailyClickedThisOpen = false;
-                    if (active && !dailyClickedThisOpen) {
+                    bool limitedShowing = limitedLabel && Alive(limitedLabel) &&
+                                          IsActive(GameObjectOf(limitedLabel),
+                                                   mActiveInHierarchy);
+                    bool redirect = limitedShowing && nowTick - lastRedirectTick >= 1000;
+                    if (active && (!dailyClickedThisOpen || redirect)) {
                         dailyClickedThisOpen = true;
+                        if (redirect) lastRedirectTick = nowTick;
                         if (dailyIsToggle) {
                             bool on = true;
                             Call(mToggleSetIsOn, dailyComp, {&on});
                         } else {
                             Call(mButtonPress, dailyComp, {});
                         }
-                        if (!loggedDailyClick) {
+                        if (!loggedDailyClick || redirect) {
                             loggedDailyClick = true;
-                            Log("[UiFix] Daily made the default challenges page (%s)",
+                            Log("[UiFix] Daily %s (%s)",
+                                redirect ? "redirect from Limited Time"
+                                         : "made the default challenges page",
                                 dailyIsToggle ? "toggle" : "button");
                         }
                     }
@@ -1840,7 +1870,7 @@ namespace TextFix {
                 }
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
-            pendingHides.clear();
+            // keep pendingHides: a faulted frame must not lose a hide/redirect
         }
     }
 
@@ -1911,6 +1941,7 @@ namespace TextFix {
             ResolveUi();
             if (uiReady) {
                 uiFixPump = &Pump; // chained from Ultra's PerformUpdate pump
+                uiFixClassify = &ClassifyLabel;
                 pumpHooked = HookMethod(Method(cCanvasRegistry, "PerformUpdate", 0),
                                         reinterpret_cast<void*>(PumpHook),
                                         reinterpret_cast<void**>(&pumpOriginal),

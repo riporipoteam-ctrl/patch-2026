@@ -77,6 +77,10 @@ namespace Ultra {
     static void *cCamera = nullptr, *mCameraMain = nullptr, *mSetAllowDynamic = nullptr;
     static void* mXrActive = nullptr; // XRSettings.get_isDeviceActive
     static void* mGetActiveSelf = nullptr;
+    static void *mSetInteractable = nullptr, *mForceRebuild = nullptr;
+    static void *tToggleU = nullptr, *tCanvasGroup = nullptr;
+    static void *mScreenWidth = nullptr, *mScreenHeight = nullptr, *mAppFocused = nullptr;
+    static ULONGLONG lastSyncTick = 0;
 
     static void (*tmpOnEnableOriginal)(void*, void*) = nullptr;
     static void (*buttonPressOriginal)(void*, void*) = nullptr;
@@ -249,24 +253,67 @@ namespace Ultra {
     }
 
     // ---- building the Ultra option ------------------------------------------------
-    // Keep High's exact look: the clone already carries High's Button (with its
-    // hover transition), graphics and radio. Only make sure it can be clicked;
-    // add a Button only if the stock option somehow has none.
+    // v1.1.25 bug: the clone showed as a grey, unpressable rectangle. Causes, all
+    // fixed here the same way the proven CloneOptionCard path does it:
+    //  - the stock radio is a Toggle (in a ToggleGroup), not a Button: cloning it
+    //    kept a Toggle whose group/controller state greys it out and whose clicks
+    //    never reach our Button.Press hook. Destroy every Toggle in the clone.
+    //  - EnsureClickable searched RECURSIVELY for a Button, so a descendant Button
+    //    (or none on the root) left the root with no press handler, and a disabled
+    //    descendant Selectable ate the raycast. Guarantee a Button on the ROOT,
+    //    destroy descendant Buttons, force interactable=true, Transition.None (no
+    //    disabled-grey tint ever).
+    //  - the grey box behind the option was never cleared (CloneOptionCard calls
+    //    ClearOptionBoxes; Ultra did not). Clear it: transparent, still raycast.
+    //  - a cloned CanvasGroup can carry alpha<1 / interactable=false /
+    //    blocksRaycasts=false. Force all three on.
     static void EnsureClickable(void* go) {
-        void* arr = ComponentsIn(go, tGraphic);
-        bool yes = true;
-        void* raycast = Method(cGraphic, "set_raycastTarget", 1);
-        for (size_t i = 0; i < ArrayLen(arr); ++i) {
-            Call(raycast, ArrayAt(arr, i), {&yes});
-        }
-        void* buttons = ComponentsIn(go, tButton);
-        if (!ArrayLen(buttons)) {
-            void* btn = Call(mAddComponent, go, {tButton});
-            int32_t none = 0; // Selectable.Transition.None
-            if (btn) {
-                Call(mSetTransition, btn, {&none});
+        if (tToggleU) {
+            void* togs = ComponentsIn(go, tToggleU);
+            for (size_t i = 0; i < ArrayLen(togs); ++i) {
+                Call(mDestroyImmediate, nullptr, {ArrayAt(togs, i)});
             }
         }
+        void* allBtns = ComponentsIn(go, tButton);
+        for (size_t i = 0; i < ArrayLen(allBtns); ++i) {
+            void* b = ArrayAt(allBtns, i);
+            if (b && GameObjectOf(b) != go) {
+                Call(mDestroyImmediate, nullptr, {b}); // descendant would eat the press
+            }
+        }
+        if (tCanvasGroup) {
+            void* core = Image("UnityEngine.CoreModule");
+            void* cgCls = core ? classFromName(core, "UnityEngine", "CanvasGroup") : nullptr;
+            void* setAlpha = Method(cgCls, "set_alpha", 1);
+            void* setBlocks = Method(cgCls, "set_blocksRaycasts", 1);
+            void* cgs = ComponentsIn(go, tCanvasGroup);
+            float one = 1.f;
+            bool yes = true;
+            for (size_t i = 0; i < ArrayLen(cgs); ++i) {
+                if (setAlpha) Call(setAlpha, ArrayAt(cgs, i), {&one});
+                if (mSetInteractable) Call(mSetInteractable, ArrayAt(cgs, i), {&yes});
+                if (setBlocks) Call(setBlocks, ArrayAt(cgs, i), {&yes});
+            }
+        }
+        void* arr = ComponentsIn(go, tGraphic);
+        bool yes = true, no = false;
+        void* raycast = Method(cGraphic, "set_raycastTarget", 1);
+        for (size_t i = 0; i < ArrayLen(arr); ++i) {
+            void* g = ArrayAt(arr, i);
+            void* gGo = g ? GameObjectOf(g) : nullptr;
+            bool indicator = gGo && gGo != go && IsIndicator(Call(mGetName, gGo, {}));
+            Call(raycast, g, {indicator ? &no : &yes});
+        }
+        void* buttons = ComponentsIn(go, tButton, false); // root only, like MakeClickable
+        void* btn = ArrayLen(buttons) ? ArrayAt(buttons, 0) : Call(mAddComponent, go, {tButton});
+        if (btn) {
+            int32_t none = 0; // Selectable.Transition.None: never tinted grey/disabled
+            Call(mSetTransition, btn, {&none});
+            if (mSetInteractable) {
+                Call(mSetInteractable, btn, {&yes});
+            }
+        }
+        ClearOptionBoxes(go); // grey rectangle behind the option -> transparent
     }
     // The option GameObject in `rowT` that contains `label` (same walk as
     // CloneOptionCard's template search).
@@ -344,6 +391,10 @@ namespace Ultra {
             if (childGo && StrEq(Call(mGetName, childGo, {}), L"FluxOptU0")) {
                 option = childGo;
                 optionLabel = LabelUnder(option, L"Ultra");
+                EnsureClickable(option); // page rebuild may have re-greyed/disabled it
+                if (optionLabel && !StrEq(TmpText(optionLabel), L"Ultra")) {
+                    SetText(optionLabel, "Ultra");
+                }
                 RefreshIndicators();
                 Log("[Ultra] adopted existing Ultra option");
                 return;
@@ -368,6 +419,9 @@ namespace Ultra {
             SetText(ArrayAt(texts, i), "Ultra"); // every label: no leftover "High"
         }
         EnsureClickable(clone);
+        if (mForceRebuild) {
+            Call(mForceRebuild, nullptr, {rowT}); // 4th option gets real size/position now
+        }
         option = clone;
         RefreshIndicators(); // clone copied High's indicator state; correct it
         Log("[Ultra] Ultra option added after High (row children=%d, label colours %s)",
@@ -382,7 +436,45 @@ namespace Ultra {
             frameEmaMs = frameEmaMs * 0.95 + double(now - lastFrameTick) * 0.05;
         }
         lastFrameTick = now;
+        // Realtime settings sync (250 ms poll, no scans): the game repaints this
+        // row on its own schedule and stock radios may be Toggles, so Button.Press
+        // alone misses picks. If a stock indicator lights while Ultra is selected,
+        // the player picked Low/Medium/High: deselect. Keep our label/interactable
+        // state correct if the game repainted the clone.
+        if (now - lastSyncTick >= 250) {
+            lastSyncTick = now;
+            if (option && Alive(option)) {
+                if (optionLabel && Alive(optionLabel) &&
+                    !StrEq(TmpText(optionLabel), L"Ultra")) {
+                    SetText(optionLabel, "Ultra");
+                }
+                void* btns = ComponentsIn(option, tButton, false);
+                bool yes = true;
+                if (ArrayLen(btns) && mSetInteractable) {
+                    Call(mSetInteractable, ArrayAt(btns, 0), {&yes});
+                }
+                if (selected) {
+                    for (void* stock : stockOptions) {
+                        if (IndicatorOn(stock)) {
+                            pendingDeselect = true;
+                            break;
+                        }
+                    }
+                } else if (IndicatorOn(option)) {
+                    RefreshIndicators();
+                }
+            }
+        }
         if (!selected) {
+            return;
+        }
+        // Minimized / unfocused / 0-size swapchain: never ResizeBuffers or re-assert
+        // knobs into a dead surface (minimize-during-loading crash). Loading itself
+        // keeps running via runInBackground (set in ResolveGraphics).
+        if ((mAppFocused && !Unbox<bool>(Call(mAppFocused, nullptr, {}), true)) ||
+            (mScreenWidth && Unbox<int32_t>(Call(mScreenWidth, nullptr, {}), 1) <= 0) ||
+            (mScreenHeight && Unbox<int32_t>(Call(mScreenHeight, nullptr, {}), 1) <= 0)) {
+            lastFrameTick = 0; // frame EMA must not learn the minimized gap
             return;
         }
         // The game re-applies its own preset on scene loads; re-assert the
@@ -430,8 +522,11 @@ namespace Ultra {
     // ---- hooks ---------------------------------------------------------------------
     static void TmpOnEnable(void* t, void* method) {
         __try {
-            if ((!option || !Alive(option)) && StrEq(TmpText(t), L"Graphics Quality")) {
-                pendingLabel = t;
+            if (StrEq(TmpText(t), L"Graphics Quality")) {
+                pendingLabel = t; // always: adopt-or-rebuild on every page open
+            }
+            if (uiFixClassify) {
+                uiFixClassify(t); // pooled labels that enable without set_text
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
@@ -468,8 +563,8 @@ namespace Ultra {
             if (pendingLabel) {
                 void* label = pendingLabel;
                 pendingLabel = nullptr;
-                if (Alive(label) && (!option || !Alive(option))) {
-                    BuildOption(label);
+                if (Alive(label)) {
+                    BuildOption(label); // adopts existing Ultra, rebuilds if row was remade
                 }
             }
             if (pendingSelect) {
@@ -547,6 +642,13 @@ namespace Ultra {
         if (!tTmpText && cTmpText) tTmpText = typeObject(classType(cTmpText));
         if (!tButton && cButton) tButton = typeObject(classType(cButton));
         mGetActiveSelf = Method(cGameObject, "get_activeSelf", 0);
+        mSetInteractable = Method(cSelectable, "set_interactable", 1);
+        void* cToggle = classFromName(ui, "UnityEngine.UI", "Toggle");
+        if (cToggle) tToggleU = typeObject(classType(cToggle));
+        void* cCanvasGroup = classFromName(core, "UnityEngine", "CanvasGroup");
+        if (cCanvasGroup) tCanvasGroup = typeObject(classType(cCanvasGroup));
+        void* cLayout = classFromName(ui, "UnityEngine.UI", "LayoutRebuilder");
+        mForceRebuild = Method(cLayout, "ForceRebuildLayoutImmediate", 1);
 
         bool ok = mGetGameObject && mGetTransform && mGetParent && mSetParent && mGetSibling &&
                   mSetSibling && mChildCount && mGetChild && mGoTransform && mSetActive &&
@@ -577,6 +679,28 @@ namespace Ultra {
         cCamera = core ? classFromName(core, "UnityEngine", "Camera") : nullptr;
         mCameraMain = Method(cCamera, "get_main", 0);
         mSetAllowDynamic = Method(cCamera, "set_allowDynamicResolution", 1);
+        // Loading: keep the main loop (and async loading) running while minimized
+        // instead of pausing mid-load, and give background loading high priority +
+        // a bigger async-upload slice/buffer so bundles finish faster. All optional.
+        void* cApp = core ? classFromName(core, "UnityEngine", "Application") : nullptr;
+        void* setRunBg = Method(cApp, "set_runInBackground", 1);
+        bool yes = true;
+        if (setRunBg) Call(setRunBg, nullptr, {&yes});
+        void* setBgPrio = Method(cApp, "set_backgroundLoadingPriority", 1);
+        int32_t high = 2; // ThreadPriority.High
+        if (setBgPrio) Call(setBgPrio, nullptr, {&high});
+        mAppFocused = Method(cApp, "get_isFocused", 0);
+        void* cScreen = core ? classFromName(core, "UnityEngine", "Screen") : nullptr;
+        mScreenWidth = Method(cScreen, "get_width", 0);
+        mScreenHeight = Method(cScreen, "get_height", 0);
+        void* setSlice = Method(quality, "set_asyncUploadTimeSlice", 1);
+        float slice = 4.f; // ms/frame for async texture upload (default 2)
+        if (setSlice) Call(setSlice, nullptr, {&slice});
+        void* setBuf = Method(quality, "set_asyncUploadBufferSize", 1);
+        int32_t bufMb = 32; // default 16
+        if (setBuf) Call(setBuf, nullptr, {&bufMb});
+        Log("[Ultra] loading runInBackground=%d bgPriority=%d asyncUpload slice=%d buf=%d",
+            !!setRunBg, !!setBgPrio, !!setSlice, !!setBuf);
         void* xrImage = Image("UnityEngine.XRModule");
         void* xr = xrImage ? classFromName(xrImage, "UnityEngine.XR", "XRSettings") : nullptr;
         mXrActive = Method(xr, "get_isDeviceActive", 0);
