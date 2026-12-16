@@ -77,10 +77,12 @@ and `Verbose` to `EnableTracing`. On/off settings accept `true`/`false` or `1`/`
   before your next launch, reproduce the issue, then set it back to `false`.
   The log resets each launch and is limited to 1 MiB, so save it before launching again.
 
-The optional Ultra graphics radio uses adaptive spatial resolution scaling
-(60–100% on desktop, native scale in VR) and higher quality settings. Its selection
-is saved as `UltraGraphics=1` or `0` in `[config]`. It requires APIs retained by the
-client; `[Ultra] APIs scaler=0` in the log means only quality settings are available.
+The Graphics Quality selector's existing High option is labelled Ultra and applies
+higher quality settings with adaptive spatial resolution scaling (60–100% on
+desktop, native scale in VR). Low and Medium retain their native behavior. The
+client saves the existing quality selection; the old `UltraGraphics` INI key is
+ignored. Available effects depend on APIs retained by the client;
+`[Ultra] APIs scaler=0` means only quality settings are available.
 To troubleshoot optional UI changes, set `FLUXREC_DISABLE_UIFIX=1` or
 `FLUXREC_DISABLE_ULTRA=1` in the launch environment and restart the client.
 

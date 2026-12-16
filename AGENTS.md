@@ -763,3 +763,48 @@ real hierarchy/clone interaction. A restarted Windows Visuals run must establish
 `Ultra option added after High`, visibility and stock/Ultra switching; if lookup
 still misses, collect the new candidate lines. Challenges and Profile still need
 correctly framed live checks. No rrflux or workflow changes are part of this fix.
+
+### Replace High with Ultra (2026-12-16)
+
+Supersedes the separate Ultra radio/clone behavior recorded above. Ultra no
+longer clones High, strips controllers, adds a Button, changes sibling/layout
+state, paints stock indicators or intercepts Button/Toggle callbacks. The existing
+High label becomes Ultra; native controls retain selection, persistence and
+Low/Medium preset application. The old patch INI UltraGraphics key is ignored.
+UiFix hiding/Daily behavior is unchanged.
+
+Discovery retains eight ancestors, 256 nodes/255 child reads, depth 12, 32 TMP
+components per node and 20 attempts at 250 ms intervals. Both Graphics Quality
+and High enable/text events schedule discovery, covering pooled High rewrites
+without another title enable. Three distinct native option objects are required
+before committing references. The rooted High label is checked every 250 ms;
+High is relabelled again, while unrelated pooled text invalidates the cached row.
+Only the already identified High label may match Ultra during rediscovery.
+Selection is read from a root Unity Toggle when available, otherwise the existing
+bounded selected-indicator heuristic. Native active High applies Ultra, including
+when first discovered already active; Low/Medium stop reassertion and restore
+scale 1. No selected indicator means unknown state, not a fabricated choice.
+The last observed native selection survives scene cache invalidation. Startup
+with High saved still needs a matching UI enable/text event to discover its state;
+no global scan or unverified native quality-index mapping was introduced.
+
+The preset retains the previous Ultra implementation: 8x MSAA, four pixel lights,
+150 shadow distance, LOD bias 2, four shadow cascades, forced anisotropic filtering,
+texture mip limit 0 and soft particles enabled. Each setter is optional. Desktop
+spatial scale starts at 0.85 and adapts in 0.05 steps within 0.60–1.00; VR or unknown
+XR state uses 1.00. Available knobs/camera opt-in reassert every two seconds.
+These overrides are applied after native High; stock High's numeric settings have
+not been captured here, so they must not be described as measured numeric deltas
+or guaranteed to be higher in every field. This preserves the existing Ultra
+preset rather than inventing another quality level. Logs identify the High label
+change, pooled repair and requested preset values, alongside API availability.
+
+Linux validation: current optional includes passed a stubbed C++17 syntax check;
+extracted-source harnesses passed bounded discovery/decorative hierarchy cases,
+active High/Medium switching, no repeated initial application, pooled relabelling
+and unrelated pooled-text rejection. Scale tests verified actual ResizeBuffers
+calls, duplicate suppression, VR scale and scaler-failure shutdown. clang-format
+and git diff --check passed. These tests substitute Windows/IL2CPP APIs and do not
+validate Windows ABI, actual stock hierarchy/indicator recognition, MSVC packaging
+or gameplay. A restarted Windows client must still establish Low/Medium/Ultra
+visibility, native selection, both diagnostics and effective graphics changes.
