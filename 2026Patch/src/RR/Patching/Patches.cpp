@@ -925,9 +925,13 @@ namespace RR::Patches {
                     static std::map<std::string, bool> seen;
                     std::string key = url.substr(0, url.find('?'));
                     const auto scheme = key.find("://");
-                    if (scheme != std::string::npos) key = key.substr(scheme + 3);
+                    if (scheme != std::string::npos) {
+                        key = key.substr(scheme + 3);
+                    }
                     for (auto& ch : key) {
-                        if (ch >= '0' && ch <= '9') ch = '#';
+                        if (ch >= '0' && ch <= '9') {
+                            ch = '#';
+                        }
                     }
                     key = std::to_string(status) + " " + key;
                     std::lock_guard<std::mutex> guard(seenLock);
