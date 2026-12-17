@@ -1,1 +1,100 @@
-100
+=== ./README.md (110 lines, 3 hits) ===
+38: settings of the supplied INI and set `VoiceKeyXml` if your operator requires it.
+41: `SuppressDuidMismatch`, `EnableTracing` and `VoiceKeyXml` keep their 2025 names
+52: | `VoiceKeyXml` | Your operator's RSA **public** key, on one line, containing only `Modulus` and `Exponent`. Blank keeps the client's key. Never enter a private key. |
+=== ./2026patch.ini (72 lines, 6 hits) ===
+8: ; VoiceKeyXml) keep their names and meaning; other 2025 keys are ignored here.
+33: ; Optional Roomie realtime origin host. Leave blank until its handshake is supported.
+34: RoomieRealtimeHost=
+62: ; Voice (Tachyon) RSA PUBLIC key, .NET <RSAKeyValue> XML on ONE line. Never put a
+67: ; EMPTY = keep the client's key. The room/voice endpoint always comes from
+69: VoiceKeyXml=
+=== ./AGENTS.md (1083 lines, 11 hits) ===
+182: with `ApiHost`, `SuppressDuidMismatch`, `EnableTracing` and `VoiceKeyXml` keeping their 2025 names and
+216: leftover keys in an INI are ignored. `VoiceKeyXml` replaces only the Tachyon RSA
+230: target room `+0x30`, DTO voice address `+0x40` and server ID `+0x48`; the removed
+235: spawn/RPC contracts or voice transport. Keep those backend requirements distinct
+276: Roomie HasNoEnergy `0x2778370` normally selects locomotion-blocking activity 12.
+391: offline branch at `0x9AA4A36` if VoiceConnectionInfo is empty. NetcodeImpl
+397: | Match DTO | VoiceConnectionInfo `+0x40`, VoiceServerId `+0x48`, Experiments `+0x50` |
+824: realtimeReflectionProbes accessors. The previous feature list overstated what
+854: anisotropic filtering (2), mip limit 0, soft particles and realtime probes on.
+917: filtering (2), mip limit 0, soft particles on and realtime reflection probes on.
+999: resolution, cascades, anisotropic filtering, mip limit, soft particles, realtime
+=== ./2026Patch/src/RR/Offsets.h (101 lines, 4 hits) ===
+58: namespace RR::Offsets::RoomieManager {
+60:     inline constexpr uintptr_t CompanionAccess = 0x4C;
+63: namespace RR::Offsets::RoomieTool {
+67: namespace RR::Offsets::RoomieController {
+=== ./2026Patch/src/RR/NetworkConfig.h (252 lines, 3 hits) ===
+99:         std::string apiHost, serverDomain, cachedServerDomain, roomieRealtimeHost;
+121:                    (roomieRealtimeHost.empty() || (Host(roomieRealtimeHost) && !serverDomain.empty() &&
+122:                                                    InDomain(roomieRealtimeHost, serverDomain)));
+=== ./2026Patch/src/RR/Methods.h (144 lines, 1 hits) ===
+128: namespace RR::Methods::Roomie {
+=== ./2026Patch/src/RR/Config.h (136 lines, 8 hits) ===
+15:         std::string voiceKeyXml;
+77:             !ReadIni(path, L"RoomieRealtimeHost", settings.network.roomieRealtimeHost) ||
+78:             !ReadIni(path, L"VoiceKeyXml", settings.voiceKeyXml)) {
+84:         settings.network.roomieRealtimeHost = Lower(settings.network.roomieRealtimeHost);
+122:             settings.voiceKeyXml.assign(key, static_cast<size_t>(input.gcount()));
+123:             if (settings.voiceKeyXml.empty()) {
+130:         if (!settings.voiceKeyXml.empty() && !PublicKey(settings.voiceKeyXml)) {
+131:             error = "VoiceKeyXml must contain only public RSA Modulus and Exponent fields.";
+=== ./2026Patch/src/RR/Patching/DevOnly.inc (326 lines, 3 hits) ===
+12:                                               "Timeout 1h", "Ban", "Unban", "Voice Ban 1h", "Remove Voice Ban",
+220:                 case 8: Post("voiceban/set", "{" + u + ",\"duration_minutes\":60}", "@" + selected + " voice banned for 1 hour"); break;
+221:                 case 9: Post("voiceban/set", "{" + u + ",\"duration_minutes\":-1}", "@" + selected + " voice ban removed"); break;
+=== ./2026Patch/src/RR/Patching/Patches.cpp (1242 lines, 50 hits) ===
+453:     static bool (*roomieHasNoEnergyOriginal)(void*, void*) = nullptr;
+454:     static bool (*roomieIsInNoCreditMode)(void*, void*) = nullptr;
+455:     static __declspec(noinline) bool RoomieWheelAccess(void* instance, void*) {
+464:             instance && *reinterpret_cast<bool*>(address + RR::Offsets::RoomieManager::ConversationAccess);
+466:             reinterpret_cast<uintptr_t>(_ReturnAddress()) == game + RR::Methods::Roomie::WheelAccessReturn &&
+467:             instance && *reinterpret_cast<bool*>(address + RR::Offsets::RoomieManager::CompanionAccess) &&
+468:             roomieIsInNoCreditMode(instance, nullptr)) {
+469:             LogVerbose("[Roomie] equipment wheel accepted no-credit companion fallback");
+474:     static bool RoomieHasNoEnergy(void* instance, void* method) {
+475:         // Fingerprinted 20260323.14 schema: RoomieTool.roomieAIController +80,
+476:         // RoomieAIController._roomieManager +70. RefreshActivities (2774C70)
+483:                                                         RR::Offsets::RoomieTool::Controller);
+485:                                                                   RR::Offsets::RoomieController::Manager)
+487:             if (manager && roomieIsInNoCreditMode(manager, nullptr)) {
+490:                     Log("[Roomie] no-credit companion activities enabled; conversation access unchanged");
+495:         return roomieHasNoEnergyOriginal(instance, method);
+748:     static void (*roomieUriCtorOriginal)(void*, void*, void*) = nullptr;
+749:     static LONG roomieUriObserved = 0;
+750:     static LONG roomieUriRedirected = 0;
+751:     static void RoomieUriCtor(void* instance, void* text, void* method) {
+752:         // Roomie uses the normal HTTPS endpoint. Some client code spells the
+759:                 const bool provider = url.scheme == "https" && url.host == "api.openai.com";
+761:                 const bool realtimeRoute = url.authorityEnd == value.size() ||
+763:                                            value.compare(url.authorityEnd, 12, "/v1/realtime") == 0 ||
+765:                 if (provider && InterlockedCompareExchange(&roomieUriObserved, 1, 0) == 0) {
+766:                     Log("[Roomie] realtime URI observed explicit_tls_port=%d route_match=%d",
+767:                         url.port.empty() ? 0 : 1, realtimeRoute ? 1 : 0);
+769:                 if (!provider || !defaultTlsPort || !realtimeRoute) {
+770:                     roomieUriCtorOriginal(instance, text, method);
+775:                                     networkConfig.roomieRealtimeHost);
+777:                     if (InterlockedCompareExchange(&roomieUriRedirected, 1, 0) == 0) {
+778:                         Log("[Roomie] realtime URI redirected to configured worker");
+780:                     roomieUriCtorOriginal(instance, rewritten, method);
+785:             LogVerbose("[Roomie] URI redirect failed; original retained");
+787:         roomieUriCtorOriginal(instance, text, method);
+989:         tachyonPublicKey = settings.voiceKeyXml;
+1111:         if ((!networkConfig.roomieRealtimeHost.empty() &&
+1112:              !Hook(RR::Methods::Uri::Constructor, reinterpret_cast<void*>(RoomieUriCtor),
+1113:                    reinterpret_cast<void**>(&roomieUriCtorOriginal), "Roomie.RealtimeOrigin")) ||
+1140:         roomieIsInNoCreditMode = reinterpret_cast<decltype(roomieIsInNoCreditMode)>(
+1141:             Gate(reinterpret_cast<void*>(game + RR::Methods::Roomie::IsInNoCreditMode)));
+1142:         if (!roomieIsInNoCreditMode ||
+1143:             !Hook(RR::Methods::Roomie::HasNoEnergy, reinterpret_cast<void*>(RoomieHasNoEnergy),
+1144:                   reinterpret_cast<void**>(&roomieHasNoEnergyOriginal),
+1145:                   "RoomieTool.NoCreditCompanionActivities") ||
+1146:             !Hook(RR::Methods::Roomie::WheelAccess, reinterpret_cast<void*>(RoomieWheelAccess), nullptr,
+1147:                   "Roomie.EquipmentWheelNoCreditAccess")) {
+1154:         roomieHasNoEnergyOriginal = reinterpret_cast<decltype(roomieHasNoEnergyOriginal)>(
+1155:             Gate(reinterpret_cast<void*>(roomieHasNoEnergyOriginal)));
+1156:         if (!roomieHasNoEnergyOriginal) {
+=== ./2026Patch/src/RR/Patching/UltraGraphics.inc (1367 lines, 1 hits) ===
+82:             {"realtimeReflectionProbes", Kind::Boolean, 1},
