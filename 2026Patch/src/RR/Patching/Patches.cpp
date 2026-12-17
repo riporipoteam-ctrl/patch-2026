@@ -850,6 +850,12 @@ namespace RR::Patches {
         // Themes::Start();
         QuitFix::Start();
         TextFix::Start();
+        // Radio (Update 50): default OFF. Start() only reads
+        // FLUXREC_ENABLE_RADIO / FLUXREC_DISABLE_RADIO / radio.txt; if
+        // enabled it chains into Ultra's pump and installs its own
+        // Button.Press click hook. No resolution, card, or stream work
+        // happens here or on the loading path when disabled.
+        Themes::Radio::Start();
         // Preserve the client's Uri type and constructor semantics. Replacing
         // the managed reference also requires IL2CPP's write barrier; a raw field
         // store alone can make the new object invisible to the collector.

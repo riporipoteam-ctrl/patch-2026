@@ -63,6 +63,16 @@ namespace Themes {
     static std::vector<void*> options;   // option GameObjects
     static void* mFindAll = nullptr;
     static int pendingPick = -1;
+    // Radio (Update 50) chain: Ultra's Pump calls radioBuildCard with the
+    // Graphics Quality label and radioPump after Tick; Ultra::Clear calls
+    // radioClearCard before UiRuntime releases roots. All stay inert
+    // (false/-1/null) unless Radio::Start enables radio (default OFF), so
+    // the disabled path adds no resolution, card, hook, or pump work.
+    static bool radioEnabled = false;
+    static int radioPendingPick = -1; // 0 = Off, 1..9 = stations 42..50
+    static void (*radioPump)() = nullptr;
+    static void (*radioBuildCard)(void*) = nullptr;
+    static void (*radioClearCard)() = nullptr;
     static std::map<void*, std::pair<Color, Color>> tracked; // graphic -> (original, applied)
     static bool inSetColor = false;
 
@@ -1573,6 +1583,13 @@ namespace QuitFix {
 }
 
 #include "UiRuntime.inc"
+
+// Radio (Update 50, default OFF): included after UiRuntime/Ultra so it can
+// reuse the Themes helpers, HookMethod/codeSlot, and UiRuntime rooting.
+// Radio::Start is called from Patches::Send after TextFix::Start.
+namespace Themes {
+#include "Radio.inc"
+}
 
 // "Play Rec Room" -> "Flux Rec" on the new-account flow (and anywhere else that label shows),
 // plus the owner-mandated UI removals that have no server lever on the 2026 client:

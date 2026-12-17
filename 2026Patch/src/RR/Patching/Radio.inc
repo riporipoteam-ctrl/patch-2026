@@ -1,0 +1,1027 @@
+// Flux Rec Radio (Update 50, tracks 42-50) for the 2026 client.
+//
+// Included inside namespace Themes, AFTER UiRuntime.inc (which includes
+// UltraGraphics.inc), so it reuses the name-resolved il2cpp helpers
+// (Call/Method/Image/Clone/CloneOptionCard/...), HookMethod/codeSlot, and
+// UiRuntime GCHandle rooting. Re-wired 2026-12-17 onto patch-2026 main
+// 0afffda: the staged design chained through Ultra's old Button.Press /
+// PerformUpdate hooks, which no longer exist (Ultra is now a native-High
+// relabel pumped from UiRuntime's EventSystem.Update, and Themes::Start
+// stays OFF). Current wiring: Ultra::Pump calls radioBuildCard(label) on
+// its bounded Graphics Quality retries and radioPump() after Tick;
+// Ultra::Clear calls radioClearCard() before UiRuntime releases roots;
+// clicks use a Button.Press hook installed ONLY when radio is enabled
+// (default OFF installs no hook). The card-clone helpers Themes::Start
+// used to resolve (mClone/mSetParent/mAddComponent/...) are resolved
+// lazily by ResolveCardHelpers on first card build, enabled-only.
+// Design: ~/workspace/fluxrec/radio-update50/patch-design.md (slice B).
+//
+// DEFAULT OFF. Enabled only by FLUXREC_ENABLE_RADIO=1 or a radio.txt whose
+// first token is "1" in %LOCALAPPDATA%\FluxRec\ (theme.txt precedent).
+// FLUXREC_DISABLE_RADIO=1 hard-overrides both. Disabled means: no class
+// resolution, no card, no Button.Press hook, radioPump/radioBuildCard/
+// radioClearCard stay null, so the disabled path is literally the
+// pre-radio path plus one env/file read in Send().
+//
+// NO LOADING-PATH WORK (the 18% lesson): disabled Start() only reads
+// env/file. Enabled Start() additionally installs the Button.Press click
+// hook (FluxOptR<i> names) in Send(), next to QuitFix/TextFix hook setup.
+// Audio classes resolve lazily on the first station pick, on the main
+// thread, inside the chained pump. The card is built only when Settings >
+// Visuals is open and Ultra's existing pendingLabel pump path fires.
+// Consequence: with FLUXREC_DISABLE_ULTRA=1 there is no pump/card route,
+// so radio cannot run in v1 even if enabled; Start() logs that dependency.
+//
+// Playback is an additive 2D AudioSource streaming the full station mix
+// (UnityWebRequestMultimedia.GetAudioClip, AudioType.MPEG,
+// DownloadHandlerAudioClip.streamAudio=true set BEFORE SendWebRequest).
+// The native 1-41 radio/OST is untouched and keeps playing underneath:
+// OST ducking is unsolved (no music source/mixer located yet), so the
+// default volume is conservative. Sync: position = (utcNow - epoch) mod
+// duration, so every enabled client on a station hears the same point;
+// v1 clock is system UTC (NTP-synced), no server fetch, no polling.
+//
+// Every UnityEngine.UnityWebRequestAudioModule / AudioModule member below
+// is UNPROVEN in client 20260323.14 (zero precedent in the patch). First
+// enabled run is a discovery run: resolution is all-or-nothing, any miss
+// or managed exception logs [Radio] and radio stays off for the session.
+
+namespace Radio {
+    // ---- station table (tracks 42-50, full mixes) -------------------------
+    // Durations/LUFS from stream/manifest.json (96 kbps CBR encodes,
+    // -14.8..-15.0 LUFS). gainDb trims each station to -14 LUFS
+    // (gainDb = -14 - measuredLUFS); it is NOT a -14 dB cut on top of
+    // normalised files. URLs point at the rrflux GitHub Release tag
+    // "radio-update50" (stations uploaded and Range/206-verified
+    // 2026-12-17; re-verify assets before any player enable).
+    // CBR 96 kbps => 12000 bytes/sec, byte offset maps linearly to time.
+    struct Station {
+        int id;
+        const char* name;
+        const char* url;
+        double durationSec;
+        float gainDb;
+    };
+    static constexpr double kByteRate = 12000.0;      // 96 kbps CBR
+    static constexpr double kEpochUtc = 1767225600.0; // 2026-01-01T00:00:00Z
+    static constexpr int kStationCount = 9;
+    static const Station kStations[kStationCount] = {
+        {42, "FLUX FM", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+                        "radio-update50/42-flux-fm.mp3",
+         1986.966, 0.8f},
+        {43, "NEON FM", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+                        "radio-update50/43-neon-fm.mp3",
+         2003.421, 1.0f},
+        {44, "F-ROCK", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+                       "radio-update50/44-f-rock.mp3",
+         2003.009, 0.8f},
+        {45, "LOBBY CLASSICS", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+                               "radio-update50/45-lobby-classics.mp3",
+         1987.127, 0.8f},
+        {46, "VELVET FM", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+                          "radio-update50/46-velvet-fm.mp3",
+         1808.478, 0.9f},
+        {47, "STROBE FM", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+                          "radio-update50/47-strobe-fm.mp3",
+         1632.691, 0.9f},
+        {48, "PERREO FM", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+                          "radio-update50/48-perreo-fm.mp3",
+         1795.143, 0.9f},
+        {49, "RIMO CTRL FM", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+                             "radio-update50/49-rimo-ctrl-fm.mp3",
+         1811.021, 0.8f},
+        {50, "NORTH POLE FM", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+                              "radio-update50/50-north-pole-fm.mp3",
+         2632.640, 0.8f},
+    };
+    // Card option labels: index 0 = Off, 1..9 = stations 42..50.
+    static const char* const kOptionNames[kStationCount + 1] = {
+        "Off",        "FLUX FM",   "NEON FM",  "F-ROCK",      "LOBBY CLASSICS",
+        "VELVET FM",  "STROBE FM", "PERREO FM", "RIMO CTRL FM", "NORTH POLE FM"};
+
+    // ---- state -------------------------------------------------------------
+    static bool enabled = false;
+    static float userVol = 0.5f; // radio.txt "vol=0.0-1.0" overrides (duo tuning)
+    static int currentPick = 0;  // 0 = Off, 1..9 = station index+1
+    enum State { Idle, Buffering, Playing };
+    static State state = Idle;
+    static void* host = nullptr;    // DontDestroyOnLoad clone holding the source
+    static void* source = nullptr;  // AudioSource component on host
+    static void* request = nullptr; // UnityWebRequest (held for whole playback)
+    static void* clip = nullptr;    // streaming AudioClip (rooted via source.clip)
+    static void* card = nullptr;    // cloned "Flux Radio" card GameObject
+    static std::vector<void*> options; // FluxOptR0..9 GameObjects
+    static std::vector<void*> optionLabels;
+    static void* titleLabel = nullptr;
+    static ULONGLONG lastPumpTick = 0;
+    static ULONGLONG bufferStartTick = 0;
+    static ULONGLONG playingSinceTick = 0;
+    static ULONGLONG lastTitleTick = 0;
+    static ULONGLONG lastDriftTick = 0;
+    static bool sawPlaying = false;
+    static bool waitForWrap = false; // picked <15 s before loop end
+    static int seekCorrections = 0;  // bounded per station session
+    static int restartFailures = 0;  // bounded consecutive loop restarts
+    static bool resolveFailed = false; // latch: never retry-loop resolution
+    static bool cardHelpersResolved = false;
+    static bool cardHelpersFailed = false; // latch, same reason
+    static char lastTitle[96] = "";
+
+    // ---- resolved audio APIs (lazy, first pick only) ------------------------
+    static bool audioResolved = false;
+    static void *mGetAudioClip, *mHandlerSetStream, *mHandlerGetClip;
+    static void *mReqGetHandler, *mReqSend, *mReqIsDone, *mReqResult, *mReqDownloaded,
+        *mReqError, *mReqDispose, *mReqSetTimeout;
+    static void *mSrcSetClip, *mSrcPlay, *mSrcStop, *mSrcSetVolume, *mSrcSetLoop, *mSrcSetTime,
+        *mSrcGetTime, *mSrcIsPlaying, *mSrcSetSpatialBlend, *mSrcSetPlayOnAwake;
+    static void *mClipLength, *mDontDestroyOnLoad;
+    static void* tAudioSource = nullptr;
+
+    static double SystemUtcNow() {
+        FILETIME ft{};
+        GetSystemTimeAsFileTime(&ft);
+        uint64_t ticks = (uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+        // FILETIME epoch 1601-01-01, 100 ns ticks; unix epoch offset in ticks.
+        return double(ticks - 116444736000000000ULL) / 10000000.0;
+    }
+    static double PosFor(const Station& s) {
+        double pos = fmod(SystemUtcNow() - kEpochUtc, s.durationSec);
+        return pos < 0 ? pos + s.durationSec : pos;
+    }
+    static float StationVolume(const Station& s) {
+        float gainDb = (std::max)(-6.f, (std::min)(6.f, s.gainDb));
+        float v = userVol * powf(10.f, gainDb / 20.f);
+        return (std::max)(0.f, (std::min)(1.f, v));
+    }
+
+    static void SetTitle(const char* text) {
+        if (!titleLabel || !Alive(titleLabel)) {
+            return;
+        }
+        if (!strcmp(lastTitle, text)) {
+            return; // only write on change
+        }
+        strncpy_s(lastTitle, text, _TRUNCATE);
+        SetText(titleLabel, text);
+    }
+    static void TitleForState() {
+        char buf[96];
+        if (state == Buffering && currentPick >= 1 && currentPick <= kStationCount) {
+            sprintf_s(buf, "Flux Radio - tuning %s...", kStations[currentPick - 1].name);
+        } else if (state == Playing && currentPick >= 1 && currentPick <= kStationCount) {
+            // No per-track cue sheet exists for the full mixes yet, so the
+            // title carries station identity only; do not invent track names.
+            sprintf_s(buf, "Flux Radio - %d %s", kStations[currentPick - 1].id,
+                      kStations[currentPick - 1].name);
+        } else {
+            sprintf_s(buf, "Flux Radio");
+        }
+        SetTitle(buf);
+    }
+
+    // Selection indicator walk, same mechanism as Ultra::SetIndicator,
+    // bounded to our 10 options and a capped graphic list per option.
+    static void RefreshSelection() {
+        for (size_t i = 0; i < options.size() && i <= size_t(kStationCount); ++i) {
+            void* opt = options[i];
+            if (!opt || !Alive(opt)) {
+                continue;
+            }
+            bool sel = int(i) == currentPick;
+            void* arr = ComponentsIn(opt, tGraphic);
+            size_t n = (std::min)(ArrayLen(arr), size_t(128));
+            for (size_t j = 0; j < n; ++j) {
+                void* g = ArrayAt(arr, j);
+                if (!g || IsTmpNs(objectClass(g))) {
+                    continue;
+                }
+                void* go = GameObjectOf(g);
+                if (go && go != opt && IsIndicator(Call(mGetName, go, {}))) {
+                    Call(mSetActive, go, {&sel});
+                }
+            }
+        }
+    }
+
+    // ---- resolution ----------------------------------------------------------
+    // All-or-nothing (timeout setter optional). Logs each missing member so
+    // the first duo run names exactly what this client stripped, if anything.
+    static bool ResolveAudio() {
+        if (audioResolved) {
+            return true;
+        }
+        if (resolveFailed) {
+            return false;
+        }
+        void* audioReqImg = Image("UnityEngine.UnityWebRequestAudioModule");
+        void* reqImg = Image("UnityEngine.UnityWebRequestModule");
+        void* audioImg = Image("UnityEngine.AudioModule");
+        void* coreImg = Image("UnityEngine.CoreModule");
+        void* cMultimedia = audioReqImg ? classFromName(audioReqImg, "UnityEngine.Networking",
+                                                        "UnityWebRequestMultimedia")
+                                        : nullptr;
+        void* cHandler = audioReqImg ? classFromName(audioReqImg, "UnityEngine.Networking",
+                                                     "DownloadHandlerAudioClip")
+                                     : nullptr;
+        void* cRequest =
+            reqImg ? classFromName(reqImg, "UnityEngine.Networking", "UnityWebRequest") : nullptr;
+        void* cSource = audioImg ? classFromName(audioImg, "UnityEngine", "AudioSource") : nullptr;
+        void* cClip = audioImg ? classFromName(audioImg, "UnityEngine", "AudioClip") : nullptr;
+
+        mGetAudioClip = Method(cMultimedia, "GetAudioClip", 2);
+        mHandlerSetStream = Method(cHandler, "set_streamAudio", 1);
+        mHandlerGetClip = Method(cHandler, "get_audioClip", 0);
+        mReqGetHandler = Method(cRequest, "get_downloadHandler", 0);
+        mReqSend = Method(cRequest, "SendWebRequest", 0);
+        mReqIsDone = Method(cRequest, "get_isDone", 0);
+        mReqResult = Method(cRequest, "get_result", 0);
+        mReqDownloaded = Method(cRequest, "get_downloadedBytes", 0);
+        mReqError = Method(cRequest, "get_error", 0);
+        mReqDispose = Method(cRequest, "Dispose", 0);
+        mReqSetTimeout = Method(cRequest, "set_timeout", 1); // optional
+        mSrcSetClip = Method(cSource, "set_clip", 1);
+        mSrcPlay = Method(cSource, "Play", 0);
+        mSrcStop = Method(cSource, "Stop", 0);
+        mSrcSetVolume = Method(cSource, "set_volume", 1);
+        mSrcSetLoop = Method(cSource, "set_loop", 1);
+        mSrcSetTime = Method(cSource, "set_time", 1);
+        mSrcGetTime = Method(cSource, "get_time", 0);
+        mSrcIsPlaying = Method(cSource, "get_isPlaying", 0);
+        mSrcSetSpatialBlend = Method(cSource, "set_spatialBlend", 1);
+        mSrcSetPlayOnAwake = Method(cSource, "set_playOnAwake", 1);
+        mClipLength = Method(cClip, "get_length", 0);
+        mDontDestroyOnLoad = Method(cObject, "DontDestroyOnLoad", 1);
+        if (cSource && !tAudioSource) {
+            tAudioSource = typeObject(classType(cSource));
+        }
+        if (!cObject && coreImg) {
+            cObject = classFromName(coreImg, "UnityEngine", "Object");
+            mDontDestroyOnLoad = Method(cObject, "DontDestroyOnLoad", 1);
+        }
+
+        struct Need {
+            const char* name;
+            void* method;
+        };
+        const Need needs[] = {
+            {"UnityWebRequestMultimedia.GetAudioClip", mGetAudioClip},
+            {"DownloadHandlerAudioClip.set_streamAudio", mHandlerSetStream},
+            {"DownloadHandlerAudioClip.get_audioClip", mHandlerGetClip},
+            {"UnityWebRequest.get_downloadHandler", mReqGetHandler},
+            {"UnityWebRequest.SendWebRequest", mReqSend},
+            {"UnityWebRequest.get_isDone", mReqIsDone},
+            {"UnityWebRequest.get_result", mReqResult},
+            {"UnityWebRequest.get_downloadedBytes", mReqDownloaded},
+            {"UnityWebRequest.get_error", mReqError},
+            {"UnityWebRequest.Dispose", mReqDispose},
+            {"AudioSource.set_clip", mSrcSetClip},
+            {"AudioSource.Play", mSrcPlay},
+            {"AudioSource.Stop", mSrcStop},
+            {"AudioSource.set_volume", mSrcSetVolume},
+            {"AudioSource.set_loop", mSrcSetLoop},
+            {"AudioSource.set_time", mSrcSetTime},
+            {"AudioSource.get_time", mSrcGetTime},
+            {"AudioSource.get_isPlaying", mSrcIsPlaying},
+            {"AudioSource.set_spatialBlend", mSrcSetSpatialBlend},
+            {"AudioSource.set_playOnAwake", mSrcSetPlayOnAwake},
+            {"AudioClip.get_length", mClipLength},
+            {"Object.DontDestroyOnLoad", mDontDestroyOnLoad},
+            {"AudioSource type", tAudioSource},
+        };
+        int missing = 0;
+        for (const Need& need : needs) {
+            if (!need.method) {
+                Log("[Radio] resolve missing: %s", need.name);
+                ++missing;
+            }
+        }
+        if (missing) {
+            Log("[Radio] resolve failed (%d missing, images audioReq=%d req=%d audio=%d); "
+                "radio stays off",
+                missing, !!audioReqImg, !!reqImg, !!audioImg);
+            resolveFailed = true;
+            return false;
+        }
+        audioResolved = true;
+        Log("[Radio] audio APIs resolved (timeout setter %s)",
+            mReqSetTimeout ? "present" : "absent, optional");
+        return true;
+    }
+
+    // ---- host ------------------------------------------------------------------
+    // No "new GameObject" pattern exists in the patch, so clone one of our
+    // own option objects, strip it, detach it, root it with
+    // DontDestroyOnLoad (survives scene changes; clip roots via
+    // source.clip) and add the AudioSource. The request pointer is held
+    // raw like every other managed pointer in this patch -- GC rooting of
+    // an in-flight UnityWebRequest from native code is unproven and is a
+    // named duo-proof risk; il2cpp_gchandle slots are unverified, so no
+    // guessed slot is used here.
+    static bool MakeHost() {
+        if (host && source && Alive(host) && Alive(source)) {
+            return true;
+        }
+        host = nullptr;
+        source = nullptr;
+        void* tmpl = nullptr;
+        for (void* opt : options) {
+            if (opt && Alive(opt)) {
+                tmpl = opt;
+                break;
+            }
+        }
+        if (!tmpl) {
+            Log("[Radio] no live option object to clone as audio host; staying off");
+            return false;
+        }
+        void* clone = Clone(tmpl);
+        if (!clone) {
+            Log("[Radio] host clone failed; staying off");
+            return false;
+        }
+        StripGameBehaviours(clone);
+        SetName(clone, "FluxRadioHost");
+        void* cloneT = Call(mGoTransform, clone, {});
+        bool keepWorld = false, on = true, off = false;
+        if (cloneT) {
+            Call(mSetParent, cloneT, {nullptr, &keepWorld}); // detach from Settings page
+            int32_t count = Unbox<int32_t>(Call(mChildCount, cloneT, {}), 0);
+            for (int32_t i = 0; i < count && i < 64; ++i) { // bounded
+                void* child = Call(mGetChild, cloneT, {&i});
+                void* childGo = child ? GameObjectOf(child) : nullptr;
+                if (childGo) {
+                    Call(mSetActive, childGo, {&off}); // hide cloned label/indicator
+                }
+            }
+        }
+        Call(mSetActive, clone, {&on});
+        Call(mDontDestroyOnLoad, nullptr, {clone});
+        void* src = Call(mAddComponent, clone, {tAudioSource});
+        if (!src) {
+            Log("[Radio] AddComponent(AudioSource) failed; staying off");
+            Call(mDestroy, nullptr, {clone});
+            return false;
+        }
+        float zero = 0.f;
+        Call(mSrcSetSpatialBlend, src, {&zero}); // 2D
+        Call(mSrcSetPlayOnAwake, src, {&off});
+        Call(mSrcSetLoop, src, {&off}); // loop handled by the state machine
+        host = clone;
+        source = src;
+        // Root host+source in UiRuntime's GCHandle table (released on
+        // scene reset/fault, after radioClearCard; DontDestroyOnLoad
+        // keeps the native object alive across scenes regardless).
+        if (!UiRuntime::Remember(host) || !UiRuntime::Remember(source)) {
+            Log("[Radio] host/source rooting unavailable; continuing unrooted");
+        }
+        Log("[Radio] audio host ready (DontDestroyOnLoad clone + AudioSource)");
+        return true;
+    }
+
+    // ---- stop / start ------------------------------------------------------------
+    static void StopCurrentUnsafe() {
+        if (source && Alive(source)) {
+            Call(mSrcStop, source, {});
+            Call(mSrcSetClip, source, {nullptr}); // release the streaming clip
+        }
+        if (request) {
+            // Dispose only on stop/switch/failure, never while playing:
+            // whether disposing kills a live streaming clip is unproven in
+            // this client, so the request (and its downloaded bytes) is
+            // held for the whole playback. One request at a time, bounded.
+            Call(mReqDispose, request, {});
+            request = nullptr;
+        }
+        clip = nullptr;
+        state = Idle;
+        sawPlaying = false;
+        waitForWrap = false;
+    }
+    static void StopCurrent() {
+        __try {
+            StopCurrentUnsafe();
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            request = nullptr;
+            clip = nullptr;
+            state = Idle;
+            Log("[Radio] stop faulted; pointers dropped");
+        }
+    }
+    static void GoOff(const char* why) {
+        StopCurrent();
+        currentPick = 0;
+        RefreshSelection();
+        TitleForState();
+        Log("[Radio] off (%s)", why);
+    }
+
+    // Pump only, main thread. pick: 0 = Off, 1..9 = station.
+    static void StartStation(int pick) {
+        StopCurrent();
+        currentPick = pick;
+        seekCorrections = 0;
+        if (pick == 0) {
+            RefreshSelection();
+            TitleForState();
+            Log("[Radio] pick Off");
+            return;
+        }
+        if (pick < 1 || pick > kStationCount) {
+            currentPick = 0;
+            RefreshSelection();
+            TitleForState();
+            Log("[Radio] pick %d out of range; off", pick);
+            return;
+        }
+        const Station& s = kStations[pick - 1];
+        if (!ResolveAudio() || !MakeHost()) {
+            currentPick = 0;
+            RefreshSelection();
+            TitleForState();
+            return; // ResolveAudio/MakeHost already logged; OST untouched
+        }
+        // Overload trap: GetAudioClip(string, AudioType) and
+        // GetAudioClip(Uri, AudioType) are both 2-arg and Method() matches
+        // name+argc only, so the first match could be the Uri overload.
+        // Call with ok-flag + handler class check; a wrong overload throws
+        // or returns a non-audio handler, and radio latches off instead of
+        // retrying. AudioType.MPEG = 13 (verify from clip length in duo).
+        int32_t mpeg = 13;
+        bool ok = false;
+        void* req = Call(mGetAudioClip, nullptr, {Str(s.url), &mpeg}, &ok);
+        void* handler = (ok && req) ? Call(mReqGetHandler, req, {}) : nullptr;
+        const char* handlerClass = handler ? ClassName(objectClass(handler)) : "";
+        if (!ok || !req || !handler || strcmp(handlerClass, "DownloadHandlerAudioClip")) {
+            Log("[Radio] GetAudioClip failed ok=%d req=%d handler=%s; possible Uri-overload "
+                "or stripped module, radio latched off",
+                ok, !!req, handlerClass);
+            if (req) {
+                Call(mReqDispose, req, {});
+            }
+            resolveFailed = true;
+            currentPick = 0;
+            RefreshSelection();
+            TitleForState();
+            return;
+        }
+        bool yes = true;
+        Call(mHandlerSetStream, handler, {&yes}); // BEFORE SendWebRequest
+        if (mReqSetTimeout) {
+            int32_t timeoutSec = 45;
+            Call(mReqSetTimeout, req, {&timeoutSec});
+        }
+        Call(mReqSend, req, {});
+        request = req;
+        if (!UiRuntime::Remember(request)) {
+            Log("[Radio] request rooting unavailable; continuing unrooted");
+        }
+        state = Buffering;
+        bufferStartTick = GetTickCount64();
+        double pos = PosFor(s);
+        waitForWrap = (s.durationSec - pos) < 15.0;
+        RefreshSelection();
+        TitleForState();
+        Log("[Radio] pick %d %s pos=%.1f dur=%.1f url=%s%s", s.id, s.name, pos, s.durationSec,
+            s.url, waitForWrap ? " (near loop end, waiting for wrap)" : "");
+    }
+
+    static void BeginPlayback(const Station& s, double pos, ULONGLONG now) {
+        void* handler = Call(mReqGetHandler, request, {});
+        void* c = handler ? Call(mHandlerGetClip, handler, {}) : nullptr;
+        if (!c) {
+            Log("[Radio] streaming clip null at pos=%.1f; off", pos);
+            GoOff("clip null");
+            return;
+        }
+        clip = c;
+        float len = Unbox<float>(Call(mClipLength, clip, {}), 0.f);
+        double seek = pos;
+        if (len > 1.f && seek >= double(len)) {
+            seek = fmod(seek, double(len)); // manifest/encode duration drift guard
+        }
+        float vol = StationVolume(s);
+        bool off = false;
+        Call(mSrcSetClip, source, {clip});
+        Call(mSrcSetVolume, source, {&vol});
+        Call(mSrcSetLoop, source, {&off});
+        float t = float(seek);
+        Call(mSrcSetTime, source, {&t});
+        Call(mSrcPlay, source, {});
+        state = Playing;
+        playingSinceTick = now;
+        lastDriftTick = now;
+        sawPlaying = false;
+        restartFailures = 0;
+        TitleForState();
+        Log("[Radio] playing %d %s at %.1f len=%.1f vol=%.3f", s.id, s.name, seek, len, vol);
+    }
+
+    // ---- pump ----------------------------------------------------------------------
+    static void PumpUnsafe() {
+        if (!enabled) {
+            return;
+        }
+        ULONGLONG now = GetTickCount64();
+        if (now - lastPumpTick < 250) {
+            return; // 250 ms throttle, same as UiFix/Ultra polls
+        }
+        lastPumpTick = now;
+
+        if (radioPendingPick >= 0) {
+            int pick = radioPendingPick;
+            radioPendingPick = -1;
+            StartStation(pick);
+            return; // one transition per pump tick
+        }
+        if (state == Idle || currentPick < 1 || currentPick > kStationCount) {
+            return;
+        }
+        const Station& s = kStations[currentPick - 1];
+        if (!source || !Alive(source) || !host || !Alive(host)) {
+            Log("[Radio] host/source died; off");
+            host = nullptr;
+            source = nullptr;
+            GoOff("host died");
+            return;
+        }
+
+        if (state == Buffering) {
+            if (!request) {
+                GoOff("request lost while buffering");
+                return;
+            }
+            bool done = Unbox<bool>(Call(mReqIsDone, request, {}), false);
+            int32_t result = Unbox<int32_t>(Call(mReqResult, request, {}), 0);
+            uint64_t got = Unbox<uint64_t>(Call(mReqDownloaded, request, {}), 0);
+            if (done && result != 1) { // UnityWebRequest.Result.Success == 1
+                char err[128] = "";
+                NameAscii(Call(mReqError, request, {}), err, sizeof(err));
+                Log("[Radio] stream failed result=%d downloaded=%llu err='%s'; off", result,
+                    (unsigned long long)got, err);
+                GoOff("stream failed");
+                return;
+            }
+            double pos = PosFor(s);
+            bool nearEnd = (s.durationSec - pos) < 15.0;
+            // Wait-for-buffer: streaming clips cannot necessarily seek past
+            // the downloaded region, so only seek once CBR math says
+            // pos+10 s is local (or the download finished). Near loop end,
+            // wait for the wrap instead of seeking into the last seconds.
+            if (!nearEnd && (done || double(got) >= kByteRate * (pos + 10.0))) {
+                Log("[Radio] buffered %llu bytes for pos=%.1f done=%d; starting",
+                    (unsigned long long)got, pos, done);
+                BeginPlayback(s, pos, now);
+                return;
+            }
+            ULONGLONG limit = waitForWrap ? 50000 : 30000;
+            if (now - bufferStartTick > limit) {
+                Log("[Radio] buffer timeout %llums got=%llu pos=%.1f; staying off (OST "
+                    "continues)",
+                    (unsigned long long)(now - bufferStartTick), (unsigned long long)got, pos);
+                GoOff("buffer timeout");
+            }
+            return;
+        }
+
+        // Playing.
+        bool playing = Unbox<bool>(Call(mSrcIsPlaying, source, {}), false);
+        if (playing) {
+            sawPlaying = true;
+        }
+        if (now - lastTitleTick >= 1000) {
+            lastTitleTick = now;
+            TitleForState(); // writes only on change
+        }
+        if (!playing && sawPlaying && now - playingSinceTick > 2000) {
+            // Loop end (or stream died). Reuse the clip when the download
+            // finished -- no new request, no extra host quota.
+            bool done = request && Unbox<bool>(Call(mReqIsDone, request, {}), false);
+            int32_t result =
+                request ? Unbox<int32_t>(Call(mReqResult, request, {}), 0) : 0;
+            double pos = PosFor(s);
+            if (done && result == 1 && clip && Alive(clip)) {
+                float t = float(pos);
+                Call(mSrcSetTime, source, {&t});
+                Call(mSrcPlay, source, {});
+                playingSinceTick = now;
+                sawPlaying = false;
+                Log("[Radio] loop restart %d %s at %.1f (clip reused)", s.id, s.name, pos);
+            } else if (++restartFailures <= 3) {
+                int pick = currentPick;
+                Log("[Radio] playback ended early (done=%d result=%d); restart %d/3", done,
+                    result, restartFailures);
+                StartStation(pick);
+            } else {
+                Log("[Radio] playback ended and restarts exhausted; off");
+                GoOff("restarts exhausted");
+            }
+            return;
+        }
+        // Drift: seek-correct only past 2 s and only into buffered audio;
+        // smaller drift is left alone (seek clicks are worse). Bounded.
+        if (playing && now - lastDriftTick >= 5000) {
+            lastDriftTick = now;
+            double expected = PosFor(s);
+            double actual = double(Unbox<float>(Call(mSrcGetTime, source, {}), 0.f));
+            double diff = expected - actual;
+            if (diff > s.durationSec / 2) {
+                diff -= s.durationSec;
+            } else if (diff < -s.durationSec / 2) {
+                diff += s.durationSec;
+            }
+            if (fabs(diff) > 2.0 && seekCorrections < 20) {
+                bool done = request && Unbox<bool>(Call(mReqIsDone, request, {}), false);
+                uint64_t got =
+                    request ? Unbox<uint64_t>(Call(mReqDownloaded, request, {}), 0) : 0;
+                if (done || double(got) >= kByteRate * (expected + 10.0)) {
+                    float t = float(expected);
+                    Call(mSrcSetTime, source, {&t});
+                    ++seekCorrections;
+                    Log("[Radio] drift %.1fs corrected to %.1f (%d/20)", diff, expected,
+                        seekCorrections);
+                }
+            }
+        }
+    }
+    static void OnPumpFault() {
+        // Drop raw pointers so a stale object cannot fault every tick;
+        // next Settings open rebuilds/adopts the card, next pick re-resolves
+        // the host. Audio resolution stays latched as-is.
+        request = nullptr;
+        clip = nullptr;
+        host = nullptr;
+        source = nullptr;
+        card = nullptr;
+        options.clear();
+        optionLabels.clear();
+        titleLabel = nullptr;
+        lastTitle[0] = 0;
+        state = Idle;
+        currentPick = 0;
+        Log("[Radio] pump fault; radio off, cached pointers dropped");
+    }
+    static void Pump() {
+        __try {
+            PumpUnsafe();
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            OnPumpFault();
+        }
+    }
+
+    // ---- card helpers (lazy, enabled-only) -------------------------------------------
+    // Themes::Start (which used to resolve the card-clone helpers) stays
+    // OFF on current main; Ultra::ResolveShared/TextFix::ResolveUi fill
+    // only a subset. Fill exactly the missing globals CloneOptionCard and
+    // friends need, mirroring Themes::Start's resolution, on first card
+    // build (Settings open, main thread) -- never on the loading path and
+    // never when radio is disabled. All-or-nothing with a session latch.
+    static bool ResolveCardHelpers() {
+        if (cardHelpersResolved) {
+            return true;
+        }
+        if (cardHelpersFailed) {
+            return false;
+        }
+        void* core = Image("UnityEngine.CoreModule");
+        void* ui = Image("UnityEngine.UI");
+        void* tmp = Image("Unity.TextMeshPro");
+        if (!core || !ui || !tmp) {
+            Log("[Radio] card helper images missing core=%d ui=%d tmp=%d", !!core, !!ui, !!tmp);
+            cardHelpersFailed = true;
+            return false;
+        }
+        if (!cObject) cObject = classFromName(core, "UnityEngine", "Object");
+        if (!cComponent) cComponent = classFromName(core, "UnityEngine", "Component");
+        if (!cGameObject) cGameObject = classFromName(core, "UnityEngine", "GameObject");
+        if (!cTransform) cTransform = classFromName(core, "UnityEngine", "Transform");
+        if (!cRectTransform) cRectTransform = classFromName(core, "UnityEngine", "RectTransform");
+        if (!cGraphic) cGraphic = classFromName(ui, "UnityEngine.UI", "Graphic");
+        if (!cButton) cButton = classFromName(ui, "UnityEngine.UI", "Button");
+        if (!cSelectable) cSelectable = classFromName(ui, "UnityEngine.UI", "Selectable");
+        if (!cTmpText) cTmpText = classFromName(tmp, "TMPro", "TMP_Text");
+        if (fCachedPtr < 0) fCachedPtr = FieldOffset(cObject, "m_CachedPtr");
+        if (fColor < 0) fColor = FieldOffset(cGraphic, "m_Color");
+        if (fText < 0) fText = FieldOffset(cTmpText, "m_text");
+        if (!mGetGameObject) mGetGameObject = Method(cComponent, "get_gameObject", 0);
+        if (!mGetTransform) mGetTransform = Method(cComponent, "get_transform", 0);
+        if (!mGetParent) mGetParent = Method(cTransform, "get_parent", 0);
+        if (!mSetParent) mSetParent = Method(cTransform, "SetParent", 2);
+        if (!mGetSibling) mGetSibling = Method(cTransform, "GetSiblingIndex", 0);
+        if (!mSetSibling) mSetSibling = Method(cTransform, "SetSiblingIndex", 1);
+        if (!mChildCount) mChildCount = Method(cTransform, "get_childCount", 0);
+        if (!mGetChild) mGetChild = Method(cTransform, "GetChild", 1);
+        if (!mGoTransform) mGoTransform = Method(cGameObject, "get_transform", 0);
+        if (!mSetActive) mSetActive = Method(cGameObject, "SetActive", 1);
+        if (!mSetName) mSetName = Method(cObject, "set_name", 1);
+        if (!mGetName) mGetName = Method(cObject, "get_name", 0);
+        if (!mClone) mClone = Method(cObject, "Internal_CloneSingle", 1);
+        if (!mDestroy) mDestroy = Method(cObject, "Destroy", 1);
+        if (!mDestroyImmediate) mDestroyImmediate = Method(cObject, "DestroyImmediate", 1);
+        if (!mGetComponents) mGetComponents = Method(cGameObject, "GetComponentsInternal", 6);
+        if (!mAddComponent) mAddComponent = Method(cGameObject, "AddComponent", 1);
+        if (!mTmpSetText) mTmpSetText = Method(cTmpText, "set_text", 1);
+        if (!mSetColor) mSetColor = Method(cGraphic, "set_color", 1);
+        if (!mSetTransition) mSetTransition = Method(cSelectable, "set_transition", 1);
+        if (!mGetRect) mGetRect = Method(cRectTransform, "get_rect", 0);
+        if (!tGraphic) tGraphic = TypeOf(cGraphic);
+        if (!tComponent) tComponent = TypeOf(cComponent);
+        if (!tTmpText) tTmpText = TypeOf(cTmpText);
+        if (!tButton) tButton = TypeOf(cButton);
+        bool ok = cObject && cComponent && cGameObject && cTransform && cGraphic && cButton &&
+                  cTmpText && fCachedPtr >= 0 && fText >= 0 && mGetGameObject && mGetTransform &&
+                  mGetParent && mSetParent && mGetSibling && mSetSibling && mChildCount &&
+                  mGetChild && mGoTransform && mSetActive && mSetName && mGetName && mClone &&
+                  mDestroy && mDestroyImmediate && mGetComponents && mAddComponent &&
+                  mTmpSetText && mSetTransition && tGraphic && tComponent && tTmpText && tButton;
+        if (!ok) {
+            Log("[Radio] card helper resolution incomplete; no radio card this session");
+            cardHelpersFailed = true;
+            return false;
+        }
+        cardHelpersResolved = true;
+        Log("[Radio] card helpers resolved");
+        return true;
+    }
+    // Called from Ultra::Clear (scene unload / UiRuntime fault) before
+    // UiRuntime releases GCHandle roots: drop card pointers only.
+    // Playback/host/request are untouched (host is DontDestroyOnLoad);
+    // the next Settings open rebuilds/adopts the card.
+    static void ClearCard() {
+        card = nullptr;
+        options.clear();
+        optionLabels.clear();
+        titleLabel = nullptr;
+        lastTitle[0] = 0;
+    }
+
+    // ---- card ------------------------------------------------------------------------
+    // Bounded recursive scan for FluxOptR<i> under an adopted card.
+    static void ScanOptions(void* go, int depth, int& budget) {
+        if (!go || depth > 8 || budget-- <= 0) {
+            return;
+        }
+        char name[32] = "";
+        NameAscii(Call(mGetName, go, {}), name, sizeof(name));
+        if (!strncmp(name, "FluxOptR", 8) && name[8] >= '0' && name[8] <= '9' && !name[9]) {
+            int idx = name[8] - '0';
+            if (idx <= kStationCount && !options[size_t(idx)]) {
+                options[size_t(idx)] = go;
+            }
+        }
+        void* t = Call(mGoTransform, go, {});
+        int32_t count = t ? Unbox<int32_t>(Call(mChildCount, t, {}), 0) : 0;
+        for (int32_t i = 0; i < count && i < 64; ++i) {
+            void* child = Call(mGetChild, t, {&i});
+            ScanOptions(child ? GameObjectOf(child) : nullptr, depth + 1, budget);
+        }
+    }
+    // Title label may already read "Flux Radio - 42 FLUX FM" on adopt, so
+    // match by prefix, not exact text. Bounded label scan.
+    static void* FindTitleLabel() {
+        void* arr = card ? ComponentsIn(card, tTmpText) : nullptr;
+        size_t n = (std::min)(ArrayLen(arr), size_t(128));
+        for (size_t i = 0; i < n; ++i) {
+            void* label = ArrayAt(arr, i);
+            if (label && StrStarts(TmpText(label), L"Flux Radio")) {
+                return label;
+            }
+        }
+        return nullptr;
+    }
+    static void BuildCardUnsafe(void* gqLabel) {
+        if (!enabled || !gqLabel || !ResolveCardHelpers()) {
+            return;
+        }
+        if (card && Alive(card) && options.size() == size_t(kStationCount + 1) && options[0] &&
+            options[size_t(kStationCount)]) {
+            if (!titleLabel || !Alive(titleLabel)) {
+                titleLabel = FindTitleLabel();
+                lastTitle[0] = 0;
+            }
+            RefreshSelection(); // same page reopened; fast path like Ultra
+            TitleForState();
+            return;
+        }
+        void* srcCard = SourceCard(gqLabel);
+        if (!srcCard) {
+            Log("[Radio] Graphics Quality card not found; no radio card");
+            return;
+        }
+        void* container = TransformParent(srcCard);
+        if (!container) {
+            return;
+        }
+        // Adopt an existing FluxRadioCard (page rebuilt, our pointer lost)
+        // instead of stacking a second card. Bounded sibling scan.
+        int32_t siblings = Unbox<int32_t>(Call(mChildCount, container, {}), 0);
+        for (int32_t i = 0; i < siblings && i < 64; ++i) {
+            void* child = Call(mGetChild, container, {&i});
+            void* childGo = child ? GameObjectOf(child) : nullptr;
+            if (childGo && StrEq(Call(mGetName, childGo, {}), L"FluxRadioCard")) {
+                card = childGo;
+                options.assign(size_t(kStationCount + 1), nullptr);
+                int budget = 512;
+                ScanOptions(card, 0, budget);
+                titleLabel = FindTitleLabel();
+                lastTitle[0] = 0;
+                Log("[Radio] adopted existing Flux Radio card");
+                UiRuntime::Remember(card);
+                for (void* opt : options) {
+                    if (opt) {
+                        UiRuntime::Remember(opt);
+                    }
+                }
+                if (titleLabel) {
+                    UiRuntime::Remember(titleLabel);
+                }
+                RefreshSelection();
+                TitleForState();
+                return;
+            }
+        }
+        int32_t index = Unbox<int32_t>(Call(mGetSibling, srcCard, {}), 0) + 1;
+        // 10 options, 2 per row = 5 rows. Layout risk is screenshot-proof
+        // territory (design section 3): if the grid breaks the page, the
+        // fallback is a single cycling option, not blind layout iteration.
+        card = CloneOptionCard(srcCard, container, index, "FluxRadioCard", "Flux Radio",
+                               kOptionNames, kStationCount + 1, 2, 'R', options, optionLabels,
+                               &titleLabel);
+        lastTitle[0] = 0;
+        if (!card || options.size() != size_t(kStationCount + 1)) {
+            Log("[Radio] card build incomplete (card=%d options=%zu/10)", !!card, options.size());
+        } else {
+            Log("[Radio] Flux Radio card built under Graphics Quality (Off + 9 stations)");
+            UiRuntime::Remember(card);
+            for (void* opt : options) {
+                if (opt) {
+                    UiRuntime::Remember(opt);
+                }
+            }
+            if (titleLabel) {
+                UiRuntime::Remember(titleLabel);
+            }
+        }
+        RefreshSelection();
+        TitleForState();
+    }
+    static void BuildCard(void* gqLabel) {
+        __try {
+            BuildCardUnsafe(gqLabel);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            card = nullptr;
+            options.clear();
+            optionLabels.clear();
+            titleLabel = nullptr;
+            Log("[Radio] card build faulted; cached card dropped");
+        }
+    }
+
+    // ---- enable switch ------------------------------------------------------------------
+    static std::wstring RadioFile() {
+        wchar_t base[MAX_PATH]{};
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+        std::wstring dir = (n && n < MAX_PATH) ? std::wstring(base) + L"\\FluxRec" : L".";
+        return dir + L"\\radio.txt"; // no CreateDirectory: read-only check
+    }
+    static bool EnvIsOne(const char* name) {
+        char buf[8]{};
+        return GetEnvironmentVariableA(name, buf, sizeof(buf)) && buf[0] == '1' && !buf[1];
+    }
+    // radio.txt: first token "1" enables; optional "vol=0.0-1.0" anywhere in
+    // the first 256 bytes tunes volume for duo. Anything else = disabled.
+    static bool ReadRadioFile() {
+        FILE* f = _wfsopen(RadioFile().c_str(), L"r", _SH_DENYNO);
+        if (!f) {
+            return false;
+        }
+        char buf[256]{};
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        const char* vol = strstr(buf, "vol=");
+        if (vol) {
+            // Bounded manual parse (no <cstdlib> dependency): d[.ddd]
+            const char* q = vol + 4;
+            float v = 0.f, scale = 0.1f;
+            bool any = false;
+            while (*q >= '0' && *q <= '9') {
+                v = v * 10.f + float(*q++ - '0');
+                any = true;
+            }
+            if (*q == '.') {
+                ++q;
+                while (*q >= '0' && *q <= '9') {
+                    v += float(*q++ - '0') * scale;
+                    scale *= 0.1f;
+                    any = true;
+                }
+            }
+            if (any && v >= 0.f && v <= 1.f) {
+                userVol = v;
+            }
+        }
+        const char* p = buf;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            ++p;
+        }
+        return p[0] == '1' && (p[1] == 0 || p[1] == ' ' || p[1] == '\t' || p[1] == '\r' ||
+                               p[1] == '\n');
+    }
+    // ---- click route (enabled-only Button.Press hook) --------------------------------
+    // Current main has no active Button.Press hook (Themes::Start is OFF,
+    // Ultra relabels native High), so radio installs its own -- but ONLY
+    // when enabled. Default OFF installs nothing. Parse is bounded to a
+    // single digit 0..9; the pick is applied in the pump, never in Press
+    // dispatch. Non-radio buttons go to the original untouched.
+    static void ButtonPress(void* button, void* method) {
+        __try {
+            if (radioEnabled) {
+                void* go = GameObjectOf(button);
+                void* name = go ? Call(mGetName, go, {}) : nullptr;
+                if (StrStarts(name, L"FluxOptR")) {
+                    int32_t len = At<int32_t>(name, 0x10);
+                    const wchar_t* chars =
+                        reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14);
+                    if (len == 9 && chars[8] >= L'0' && chars[8] <= L'9') {
+                        radioPendingPick = int(chars[8] - L'0');
+                    }
+                    return; // our option: no game action attached
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        buttonPressOriginal(button, method);
+    }
+    static bool InstallClickHook() {
+        if (!apiReady || codeSlot != 11) {
+            Log("[Radio] click hook unavailable apiReady=%d codeSlot=%d; radio disabled",
+                apiReady, codeSlot);
+            return false;
+        }
+        if (!cButton) {
+            void* ui = Image("UnityEngine.UI");
+            cButton = ui ? classFromName(ui, "UnityEngine.UI", "Button") : nullptr;
+        }
+        if (!mGetGameObject || !mGetName) {
+            void* core = Image("UnityEngine.CoreModule");
+            if (!cObject && core) cObject = classFromName(core, "UnityEngine", "Object");
+            if (!cComponent && core) cComponent = classFromName(core, "UnityEngine", "Component");
+            if (!mGetGameObject) mGetGameObject = Method(cComponent, "get_gameObject", 0);
+            if (!mGetName) mGetName = Method(cObject, "get_name", 0);
+        }
+        if (!cButton || !mGetGameObject || !mGetName) {
+            Log("[Radio] click hook resolution incomplete; radio disabled");
+            return false;
+        }
+        bool ok = HookMethod(Method(cButton, "Press", 0),
+                             reinterpret_cast<void*>(ButtonPress),
+                             reinterpret_cast<void**>(&buttonPressOriginal),
+                             "Radio Button.Press");
+        Log("[Radio] click hook %s", ok ? "installed" : "failed; radio disabled");
+        return ok;
+    }
+
+    // Called once from Patches::Send() after TextFix::Start(). Disabled:
+    // cheap env/file read only, no resolution/hooks/loading-path work.
+    // Enabled: also installs the Button.Press click hook above.
+    static void Start() {
+        static volatile LONG started = 0;
+        if (InterlockedCompareExchange(&started, 1, 0) != 0) {
+            return;
+        }
+        __try {
+            if (EnvIsOne("FLUXREC_DISABLE_RADIO")) {
+                Log("[Radio] disabled by FLUXREC_DISABLE_RADIO");
+                return;
+            }
+            bool byEnv = EnvIsOne("FLUXREC_ENABLE_RADIO");
+            bool byFile = ReadRadioFile();
+            if (!byEnv && !byFile) {
+                Log("[Radio] disabled (default)");
+                return;
+            }
+            if (!InstallClickHook()) {
+                return; // fail closed: no dead card, chains stay null
+            }
+            enabled = true;
+            radioEnabled = true;
+            radioPump = &Pump;
+            radioBuildCard = &BuildCard;
+            radioClearCard = &ClearCard;
+            Log("[Radio] enabled by %s (vol=%.2f); card+pump chained through Ultra, "
+                "audio resolves on first pick",
+                byEnv ? "FLUXREC_ENABLE_RADIO" : "radio.txt", userVol);
+            if (EnvIsOne("FLUXREC_DISABLE_ULTRA")) {
+                Log("[Radio] WARNING FLUXREC_DISABLE_ULTRA=1: no pump/card/click route, "
+                    "radio cannot run");
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            enabled = false;
+            radioEnabled = false;
+            radioPump = nullptr;
+            radioBuildCard = nullptr;
+            radioClearCard = nullptr;
+            Log("[Radio] startup fault; radio disabled");
+        }
+    }
+}
