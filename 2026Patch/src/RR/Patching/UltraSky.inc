@@ -22,8 +22,8 @@ namespace Themes {
         static void *skyGetMainTexture = nullptr, *skySetMainTexture = nullptr, *skyGetSkybox = nullptr;
         static void *skyTexture = nullptr, *skyShader = nullptr;
         static void *skyMaterial = nullptr, *skyOriginalShader = nullptr, *skyOriginalTexture = nullptr;
-        static uintptr_t skyTextureHandle = 0, skyMaterialHandle = 0, skyOrigShaderHandle = 0,
-                         skyOrigTexHandle = 0;
+        static uintptr_t skyTextureHandle = 0, skyShaderHandle = 0, skyMaterialHandle = 0,
+                         skyOrigShaderHandle = 0, skyOrigTexHandle = 0;
         static int skyApplyArgc = 0;
         static bool skyResolved = false, skyUnavailable = false, skyApplied = false;
         static int skyFaults = 0;
@@ -305,6 +305,22 @@ namespace Themes {
             *handle = h;
             return true;
         }
+        static bool SkyEnsureShader() {
+            if (skyShader && Alive(skyShader)) {
+                return true;
+            }
+            if (!SkyResolve() || !skyShaderFind) {
+                return false;
+            }
+            void* shaderName = stringNew("Skybox/Panoramic");
+            bool ok = false;
+            void* shader = shaderName ? Call(skyShaderFind, nullptr, {shaderName}, &ok) : nullptr;
+            if (!ok || !shader || !Alive(shader) || !SkyRoot(shader, &skyShaderHandle)) {
+                return false;
+            }
+            skyShader = shader;
+            return true;
+        }
         static bool SkyBuildTexture() {
             if (skyTexture) {
                 return true;
@@ -313,14 +329,12 @@ namespace Themes {
                 return false;
             }
             ULONGLONG startTick = GetTickCount64();
-            void* shaderName = stringNew("Skybox/Panoramic");
-            bool ok = false;
-            void* shader = shaderName ? Call(skyShaderFind, nullptr, {shaderName}, &ok) : nullptr;
-            if (!ok || !shader) {
+            if (!SkyEnsureShader()) {
                 Log("[UltraSky] Skybox/Panoramic shader not in build; sky untouched");
                 skyUnavailable = true;
                 return false;
             }
+            bool ok = false;
             std::vector<unsigned char> pixels;
             SkyPixels(pixels);
             void* tex = objectNew(skyTexClass);
@@ -361,7 +375,6 @@ namespace Themes {
                 return false;
             }
             skyTexture = tex;
-            skyShader = shader;
             Log("[UltraSky] raymarched %dx%d volumetric cloud panorama in %llu ms", skyWidth,
                 skyHeight, GetTickCount64() - startTick);
             return true;
@@ -380,33 +393,46 @@ namespace Themes {
                     if (!skyTexture && !SkyBuildTexture()) {
                         return;
                     }
+                    if (!Alive(skyTexture) || !SkyEnsureShader()) {
+                        skyUnavailable = true;
+                        Log("[UltraSky] cached sky objects released; sky left untouched");
+                        return;
+                    }
                     bool ok = false;
                     void* mat = Call(skyGetSkybox, nullptr, {}, &ok);
-                    if (!ok || !mat) {
+                    if (!ok || !mat || !Alive(mat)) {
                         return;
                     }
                     if (mat != skyMaterial) {
                         SkyFreeHandle(&skyMaterialHandle);
                         SkyFreeHandle(&skyOrigShaderHandle);
                         SkyFreeHandle(&skyOrigTexHandle);
+                        skyMaterial = nullptr;
                         skyOriginalShader = nullptr;
                         skyOriginalTexture = nullptr;
-                        bool shaderRead = false, texRead = false;
-                        void* oldShader = Call(skyGetShader, mat, {}, &shaderRead);
-                        void* oldTexture = Call(skyGetMainTexture, mat, {}, &texRead);
-                        if (!shaderRead) {
-                            skyMaterial = nullptr;
+                        // Root the material before any further managed call can collect it.
+                        if (!SkyRoot(mat, &skyMaterialHandle)) {
                             return;
                         }
                         skyMaterial = mat;
-                        skyOriginalShader = oldShader;
-                        skyOriginalTexture = texRead ? oldTexture : nullptr;
-                        SkyRoot(mat, &skyMaterialHandle);
-                        SkyRoot(oldShader, &skyOrigShaderHandle);
-                        if (oldTexture) {
+                        bool shaderRead = false, texRead = false;
+                        void* oldShader = Call(skyGetShader, mat, {}, &shaderRead);
+                        if (!shaderRead) {
+                            return;
+                        }
+                        if (oldShader) {
+                            SkyRoot(oldShader, &skyOrigShaderHandle);
+                        }
+                        void* oldTexture = Call(skyGetMainTexture, mat, {}, &texRead);
+                        if (texRead && oldTexture) {
                             SkyRoot(oldTexture, &skyOrigTexHandle);
                         }
+                        skyOriginalShader = oldShader;
+                        skyOriginalTexture = texRead ? oldTexture : nullptr;
                         skyApplied = false;
+                    }
+                    if (!skyMaterial || !Alive(skyMaterial)) {
+                        return;
                     }
                     bool shaderOk = false, texOk = false;
                     void* currentShader = Call(skyGetShader, skyMaterial, {}, &shaderOk);
@@ -430,14 +456,14 @@ namespace Themes {
                 } else if (skyMaterial) {
                     bool ok = false;
                     void* mat = Call(skyGetSkybox, nullptr, {}, &ok);
-                    if (ok && mat == skyMaterial) {
+                    if (ok && mat == skyMaterial && Alive(skyMaterial)) {
                         bool r1 = false, r2 = false;
-                        if (skyOriginalShader) {
+                        if (skyOriginalShader && Alive(skyOriginalShader)) {
                             Call(skySetShader, skyMaterial, {skyOriginalShader}, &r1);
                         }
-                        if (skyOriginalTexture) {
+                        if (skyOriginalTexture && Alive(skyOriginalTexture)) {
                             Call(skySetMainTexture, skyMaterial, {skyOriginalTexture}, &r2);
-                        } else {
+                        } else if (!skyOriginalTexture) {
                             void* none = nullptr;
                             Call(skySetMainTexture, skyMaterial, {none}, &r2);
                         }
@@ -453,7 +479,6 @@ namespace Themes {
                 }
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 skyFaults++;
-                skyResumeTick = GetTickCount64() + 3000;
                 SkyFreeHandle(&skyMaterialHandle);
                 SkyFreeHandle(&skyOrigShaderHandle);
                 SkyFreeHandle(&skyOrigTexHandle);
@@ -461,10 +486,9 @@ namespace Themes {
                 skyOriginalShader = nullptr;
                 skyOriginalTexture = nullptr;
                 skyApplied = false;
-                Log("[UltraSky] fault #%d; retrying after short cooldown", skyFaults);
-                if (skyFaults > 40) {
-                    skyUnavailable = true;
-                }
+                // Continuing after a native fault can leave the runtime unstable; never retry.
+                skyUnavailable = true;
+                Log("[UltraSky] fault #%d; cloud sky disabled for this process", skyFaults);
             }
         }
         static void Clear() {
