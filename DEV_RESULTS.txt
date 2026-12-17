@@ -1,1 +1,1 @@
-['daily-click guarded: only redirects when Limited page is actually showing']
+100
