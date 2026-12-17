@@ -1109,6 +1109,9 @@ namespace Themes {
         }
 
         static void Clear() {
+            if (radioClearCard) {
+                radioClearCard(); // drop card pointers before roots release; playback untouched
+            }
             if (UiRuntime::faulted) {
                 RestorePipeline();
             }
@@ -1149,10 +1152,12 @@ namespace Themes {
                     void* label = pendingLabel;
                     // The title may enable before Low/High or their parents
                     // are built. Retry a bounded five seconds of focused work.
-                    if (!Alive(label) || ++buildTries > 20 || BuildOption(label)) {
-                        if (pendingLabel == label) {
-                            pendingLabel = nullptr;
-                        }
+                    bool done = !Alive(label) || ++buildTries > 20 || BuildOption(label);
+                    if (radioBuildCard && Alive(label)) {
+                        radioBuildCard(label); // null unless radio enabled (default OFF)
+                    }
+                    if (done && pendingLabel == label) {
+                        pendingLabel = nullptr;
                     }
                 }
                 if (GetTickCount64() - lastSyncTick >= 250) {
@@ -1160,6 +1165,9 @@ namespace Themes {
                     SyncSelection();
                 }
                 Tick();
+                if (radioPump) {
+                    radioPump(); // Radio (default OFF = null); own SEH + 250 ms throttle inside
+                }
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 UiRuntime::Fault();
             }
