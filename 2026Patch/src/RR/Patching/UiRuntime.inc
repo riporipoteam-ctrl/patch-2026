@@ -129,7 +129,7 @@ namespace UiRuntime {
             if (pumpUltra) {
                 pumpUltra();
             }
-            ::Themes::Ultra::ForceUltraPump();
+            Themes::Ultra::ForceUltraPump();
             if (pumpUi && Ready()) {
                 pumpUi();
             }
