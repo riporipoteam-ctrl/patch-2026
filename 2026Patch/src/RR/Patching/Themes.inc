@@ -1547,6 +1547,17 @@ namespace QuitFix {
         Arm(code);
         quit1Original(code, method);
     }
+    static void (*legacySetTextOriginal)(void*, void*, void*) = nullptr;
+    static void LegacySetText(void* self, void* value, void* method) {
+        legacySetTextOriginal(self, value, method);
+        __try {
+            if (UiRuntime::OnOwnerThread()) {
+                ObserveLabel(self, value);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            UiRuntime::Fault();
+        }
+    }
     static volatile LONG started = 0;
     static void Start() {
         if (!apiReady || InterlockedCompareExchange(&started, 1, 0) != 0) {
@@ -1745,7 +1756,7 @@ namespace TextFix {
         *comp = nullptr;
         *isToggle = false;
         void* t = Transform(label);
-        for (int i = 0; t && i < 4; ++i, t = TransformParent(t)) {
+        for (int i = 0; t && i < 6; ++i, t = TransformParent(t)) {
             void* name = Call(mGetName, t, {});
             if (StrEq(name, L"Router") || StrStarts(name, L"Page:") || StrEq(name, L"[PageBar]")) {
                 return nullptr;
@@ -1931,9 +1942,9 @@ namespace TextFix {
         if (!Normalize(value, buf, sizeof(buf))) {
             return;
         }
-        if (!strcmp(buf, "get report card")) {
+        if (strstr(buf, "report card")) {
             QueueHide(self, 0);
-        } else if (!strcmp(buf, "limited time challenge")) {
+        } else if (strstr(buf, "limited time challenge")) {
             if (UiRuntime::Remember(self) && progressionTitle != self) {
                 progressionTitle = self;
                 progressionRoot = nullptr;
@@ -2034,8 +2045,8 @@ namespace TextFix {
                 }
                 // A label observed before pooling must still name this action.
                 char current[64]{};
-                if (!Normalize(TmpText(p.label), current, sizeof(current)) ||
-                    strcmp(current, p.kind == 0 ? "get report card" : "limited time")) {
+                if (Normalize(TmpText(p.label), current, sizeof(current)) &&
+                    (p.kind == 0 ? !strstr(current, "report card") : strcmp(current, "limited time"))) {
                     continue;
                 }
                 bool known = false;
@@ -2244,6 +2255,11 @@ namespace TextFix {
             }
             const bool ok = HookMethod(m, reinterpret_cast<void*>(FluxSetText),
                                        reinterpret_cast<void**>(&setTextOriginal), "TMP_Text.set_text");
+            void* uiAsm = Image("UnityEngine.UI");
+            void* textCls = uiAsm ? classFromName(uiAsm, "UnityEngine.UI", "Text") : nullptr;
+            const bool legacyText =
+                HookMethod(Method(textCls, "set_text", 1), reinterpret_cast<void*>(LegacySetText),
+                           reinterpret_cast<void**>(&legacySetTextOriginal), "UI.Text.set_text");
             UiRuntime::clearUi = &Clear;
             const bool disableUi = UiRuntime::Disabled(L"FLUXREC_DISABLE_UIFIX");
             const bool disableUltra = UiRuntime::Disabled(L"FLUXREC_DISABLE_ULTRA");
@@ -2264,7 +2280,7 @@ namespace TextFix {
                         reinterpret_cast<void**>(&labelOnEnableOriginal), "UI TextMeshProUGUI.OnEnable");
                 }
             }
-            Log("[Text] Flux Rec hook=%d uifix=%d activation=%d", ok, uiReady, activation);
+            Log("[Text] Flux Rec hook=%d uifix=%d activation=%d legacy=%d", ok, uiReady, legacyText);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             Log("[Text] hook setup fault");
         }
