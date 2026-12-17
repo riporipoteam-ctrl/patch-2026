@@ -3,6 +3,10 @@ namespace Themes {
     namespace Ultra {
         static void ForceUltraPump();
     }
+    namespace UltraSky {
+        static void Pump();
+        static void Clear();
+    }
 }
 namespace UiRuntime {
     using namespace Themes;
@@ -97,6 +101,7 @@ namespace UiRuntime {
         if (clearUltra) {
             clearUltra();
         }
+        Themes::UltraSky::Clear();
         for (auto& root : roots) {
             Release(&root.handle);
         }
@@ -130,6 +135,7 @@ namespace UiRuntime {
                 pumpUltra();
             }
             Themes::Ultra::ForceUltraPump();
+            Themes::UltraSky::Pump();
             if (pumpUi && Ready()) {
                 pumpUi();
             }
@@ -187,3 +193,4 @@ namespace UiRuntime {
 #include "UiDiscovery.inc"
 #include "UltraGraphics.inc"
 #include "ForceUltra.inc"
+#include "UltraSky.inc"

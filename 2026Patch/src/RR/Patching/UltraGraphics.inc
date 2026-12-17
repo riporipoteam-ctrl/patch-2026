@@ -77,7 +77,7 @@ namespace Themes {
             {"masterTextureLimit", Kind::Integer, 0},
             {"softParticles", Kind::Boolean, 1},
             {"realtimeReflectionProbes", Kind::Boolean, 1},
-            {"vSyncCount", Kind::Integer, 0},
+            {"vSyncCount", Kind::Integer, 1},
             {"targetFrameRate", Kind::Integer, -1},
             {"maximumLODLevel", Kind::Integer, 0}, // highest-detail LOD allowed
             {"billboardsFaceCameraPosition", Kind::Boolean, 1},
@@ -365,7 +365,7 @@ namespace Themes {
                 // Native render scale is explicit policy. All other changes
                 // preserve a stock/game value already higher than our floor.
                 double target =
-                    !strcmp(k.name, "renderScale") ? 1 : (std::max)((std::max)(before, k.floor), k.original);
+                    !strcmp(k.name, "renderScale") ? 1.5 : (std::max)((std::max)(before, k.floor), k.original);
                 if (k.changed && strcmp(k.name, "renderScale")) {
                     target = (std::max)(target, k.owned);
                 }
@@ -430,7 +430,7 @@ namespace Themes {
         }
         static void Effective(const char* phase) {
             int level = Unbox<int32_t>(Call(mQualityLevel, nullptr, {}), -1);
-            Log("[Ultra] effective phase=%s qualityLevel=%d requestedScale=1.00 lastAcceptedScale=%.2f "
+            Log("[Ultra] effective phase=%s qualityLevel=%d requestedScale=1.50 lastAcceptedScale=%.2f "
                 "factors=%.3f/%.3f "
                 "frameEmaMs=%.2f mode=fixed-native (diagnostics only)",
                 phase, level, appliedScale, Unbox<float>(Call(mWidthScale, nullptr, {}), -1.f),
