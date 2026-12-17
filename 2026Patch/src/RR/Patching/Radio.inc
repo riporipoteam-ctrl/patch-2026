@@ -16,7 +16,7 @@
 // lazily by ResolveCardHelpers on first card build, enabled-only.
 // Design: ~/workspace/fluxrec/radio-update50/patch-design.md (slice B).
 //
-// DEFAULT OFF. Enabled only by FLUXREC_ENABLE_RADIO=1 or a radio.txt whose
+// DEFAULT ON (owner test build v1.1.50). FLUXREC_ENABLE_RADIO=1 or a radio.txt whose
 // first token is "1" in %LOCALAPPDATA%\FluxRec\ (theme.txt precedent).
 // FLUXREC_DISABLE_RADIO=1 hard-overrides both. Disabled means: no class
 // resolution, no card, no Button.Press hook, radioPump/radioBuildCard/
@@ -996,10 +996,8 @@ namespace Radio {
             }
             bool byEnv = EnvIsOne("FLUXREC_ENABLE_RADIO");
             bool byFile = ReadRadioFile();
-            if (!byEnv && !byFile) {
-                Log("[Radio] disabled (default)");
-                return;
-            }
+            // Default ON for owner test: no radio.txt/env needed.
+            // FLUXREC_DISABLE_RADIO=1 above remains the hard kill switch.
             if (!InstallClickHook()) {
                 return; // fail closed: no dead card, chains stay null
             }
@@ -1010,7 +1008,7 @@ namespace Radio {
             radioClearCard = &ClearCard;
             Log("[Radio] enabled by %s (vol=%.2f); card+pump chained through Ultra, "
                 "audio resolves on first pick",
-                byEnv ? "FLUXREC_ENABLE_RADIO" : "radio.txt", userVol);
+                byEnv ? "FLUXREC_ENABLE_RADIO" : (byFile ? "radio.txt" : "default"), userVol);
             if (EnvIsOne("FLUXREC_DISABLE_ULTRA")) {
                 Log("[Radio] WARNING FLUXREC_DISABLE_ULTRA=1: no pump/card/click route, "
                     "radio cannot run");
