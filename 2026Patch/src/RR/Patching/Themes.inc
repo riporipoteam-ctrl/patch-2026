@@ -1547,17 +1547,6 @@ namespace QuitFix {
         Arm(code);
         quit1Original(code, method);
     }
-    static void (*legacySetTextOriginal)(void*, void*, void*) = nullptr;
-    static void LegacySetText(void* self, void* value, void* method) {
-        legacySetTextOriginal(self, value, method);
-        __try {
-            if (UiRuntime::OnOwnerThread()) {
-                ObserveLabel(self, value);
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            UiRuntime::Fault();
-        }
-    }
     static volatile LONG started = 0;
     static void Start() {
         if (!apiReady || InterlockedCompareExchange(&started, 1, 0) != 0) {
@@ -2219,6 +2208,17 @@ namespace TextFix {
         }
         Classify(self, value);
         Themes::Ultra::Observe(self, value);
+    }
+    static void (*legacySetTextOriginal)(void*, void*, void*) = nullptr;
+    static void LegacySetText(void* self, void* value, void* method) {
+        legacySetTextOriginal(self, value, method);
+        __try {
+            if (UiRuntime::OnOwnerThread()) {
+                ObserveLabel(self, value);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            UiRuntime::Fault();
+        }
     }
     static void FluxSetText(void* self, void* value, void* method) {
         setTextOriginal(self, Rewrite(value), method);
