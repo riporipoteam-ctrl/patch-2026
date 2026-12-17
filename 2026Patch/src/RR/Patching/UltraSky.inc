@@ -443,11 +443,22 @@ namespace Themes {
                     }
                     return;
                 }
-                if (!skyTexture && !SkyBuildTexture()) {
-                    return;
+                if (!skyTexture) {
+                    if (!SkyBuildTexture()) {
+                        return;
+                    }
+                    if (skyMaterial && Alive(skyMaterial)) {
+                        bool rebind = false;
+                        Call(skySetMainTexture, skyMaterial, {skyTexture}, &rebind);
+                        Log("[UltraSky] panorama rebuilt after scene change; material rebind=%d",
+                            rebind);
+                    }
                 }
                 if (!Alive(skyTexture) || !SkyEnsureShader()) {
-                    Log("[UltraSky] cached sky texture/shader lost; rebuilding");
+                    bool texAlive = skyTexture && Alive(skyTexture);
+                    bool shaderAlive = skyShader && Alive(skyShader);
+                    Log("[UltraSky] cached sky objects lost tex=%d shader=%d; rebuilding panorama",
+                        texAlive, shaderAlive);
                     skyTexture = nullptr;
                     return;
                 }
