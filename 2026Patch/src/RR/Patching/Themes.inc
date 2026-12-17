@@ -1652,7 +1652,12 @@ namespace TextFix {
         int tries = 0;
     };
     static std::vector<PendingHide> pendingHides;
-    static std::vector<void*> hiddenTargets; // clickable ancestors we keep hidden
+    struct HiddenTarget {
+        void* target;
+        void* label;
+        int kind;
+    };
+    static std::vector<HiddenTarget> hiddenTargets;
     static void* dailyLabel = nullptr;
     static void* dailyGo = nullptr;   // Daily tab GameObject (Button or Toggle ancestor)
     static void* dailyComp = nullptr; // the Button/Toggle component itself
@@ -1668,12 +1673,21 @@ namespace TextFix {
     // #125's title is not a tab. It belongs to a separate routed page:
     // [Text] Title / Container / [PageBar] / ... / (ProgressionEvents)(Clone).
     static void *progressionTitle = nullptr, *progressionRoot = nullptr;
-    static void *progressionAction = nullptr, *progressionMethod = nullptr;
-    static void *dailyPageTitle = nullptr, *cProgressionModel = nullptr;
+    static void* dailyPageTitle = nullptr;
+    static void *mWatchLocal = nullptr, *mWatchDaily = nullptr;
+    static void* dailyContent = nullptr;
+    static void (*dailyContentEnableOriginal)(void*, void*) = nullptr;
+    static void DailyContentEnable(void* self, void* method) {
+        dailyContentEnableOriginal(self, method);
+        if (UiRuntime::OnOwnerThread() && UiRuntime::Remember(self)) {
+            dailyContent = self;
+        }
+    }
     static void* dailyTitleCandidates[8]{};
     static size_t dailyTitleCount = 0;
-    static int progressionResolveTries = 0, progressionRequests = 0;
+    static int progressionRequests = 0;
     static bool progressionWasActive = false, progressionPending = false;
+    static bool progressionUnconfirmedLogged = false;
     static ULONGLONG progressionRequestTick = 0;
 
     // Lowercase ASCII, strip <rich-text> tags, collapse every non-alphanumeric
@@ -1725,13 +1739,17 @@ namespace TextFix {
         return n > 0;
     }
 
-    // Nearest ancestor (label's own GameObject first, up to 8 parents) carrying a
+    // Nearest local ancestor (label plus at most three parents) carrying a
     // Button, else a Toggle. Returns its GameObject; comp/isToggle describe it.
     static void* ClickableAncestor(void* label, void** comp, bool* isToggle) {
         *comp = nullptr;
         *isToggle = false;
         void* t = Transform(label);
-        for (int i = 0; t && i < 9; ++i, t = TransformParent(t)) {
+        for (int i = 0; t && i < 4; ++i, t = TransformParent(t)) {
+            void* name = Call(mGetName, t, {});
+            if (StrEq(name, L"Router") || StrStarts(name, L"Page:") || StrEq(name, L"[PageBar]")) {
+                return nullptr;
+            }
             void* go = GameObjectOf(t);
             if (!go) {
                 continue;
@@ -1823,20 +1841,24 @@ namespace TextFix {
         dailyPageTitle = nullptr;
         for (size_t i = 0; i < dailyTitleCount; ++i) {
             void* candidate = dailyTitleCandidates[i];
-            if (Alive(candidate) && PageBarTitle(candidate) &&
+            bool nativeDailyContent = dailyContent && Alive(dailyContent) &&
+                                      IsActive(GameObjectOf(dailyContent), mActiveInHierarchy);
+            if (Alive(candidate) && (PageBarTitle(candidate) || nativeDailyContent) &&
                 IsActive(GameObjectOf(candidate), mActiveInHierarchy)) {
                 dailyPageTitle = candidate;
                 break;
             }
         }
-        if (progressionPending && dailyPageTitle && Alive(dailyPageTitle) && PageBarTitle(dailyPageTitle) &&
+        if (progressionPending && dailyPageTitle && Alive(dailyPageTitle) &&
             IsActive(GameObjectOf(dailyPageTitle), mActiveInHierarchy) && progressionRoot &&
             !IsActive(progressionRoot, mActiveInHierarchy)) {
             char text[64];
             if (Normalize(TmpText(dailyPageTitle), text, sizeof(text)) && !strcmp(text, "daily challenges")) {
                 progressionPending = false;
-                Log("[UiFix] Daily page confirmed: Daily Challenges title active, ProgressionEvents "
-                    "inactive");
+                Log("[UiFix] Daily page state confirmed: Daily Challenges title active, ProgressionEvents "
+                    "inactive, nativeDailyContentActive=%d; screenshot confirmation required",
+                    dailyContent && Alive(dailyContent) &&
+                        IsActive(GameObjectOf(dailyContent), mActiveInHierarchy));
             }
         }
         if (!progressionTitle || !Alive(progressionTitle)) {
@@ -1857,43 +1879,36 @@ namespace TextFix {
         }
         bool active = Alive(progressionRoot) && IsActive(progressionRoot, mActiveInHierarchy);
         if (active && !progressionWasActive) {
-            progressionRequests = progressionResolveTries = 0;
+            progressionRequests = 0;
+            progressionUnconfirmedLogged = false;
         }
         progressionWasActive = active;
         if (!active) {
             return;
         }
-        if (!progressionAction && progressionResolveTries++ < 20) {
-            VisitLocalComponents(progressionRoot, [&](void* component) {
-                void* model = ModelOf(component, cProgressionModel);
-                void* method = model ? Method(cProgressionModel, "ShowChallengesPage", 0) : nullptr;
-                // The actual Daily controller is an alternate native navigation
-                // callback; never call an arbitrary ancestor's Button.Press.
-                if (!method &&
-                    !strcmp(ClassName(objectClass(component)), "GoToDailyChallengesButtonController")) {
-                    model = component;
-                    method = Method(objectClass(component), "OnButtonClicked", 0);
-                }
-                if (!method || !UiRuntime::Remember(model)) {
-                    return false;
-                }
-                progressionAction = model;
-                progressionMethod = method;
-                return true;
-            });
-            if (!progressionAction && (progressionResolveTries == 1 || progressionResolveTries == 20)) {
-                LookupMiss(progressionTitle, "ProgressionEvents Daily navigation callback missing");
-            }
+        if (progressionPending && progressionRequests >= 5 && now - progressionRequestTick >= 5000 &&
+            !progressionUnconfirmedLogged) {
+            progressionUnconfirmedLogged = true;
+            Log("[UiFix] Daily destination UNCONFIRMED after five WatchUI requests; "
+                "ProgressionEvents still active; no page success claimed");
         }
-        if (progressionAction && progressionRequests < 5 && now - progressionRequestTick >= 1000) {
+        // ShowChallengesPage routes by RRUI page ID and did not leave this
+        // page in #126. Use the actual watch entry point a Daily tap uses. It
+        // selects the native legacy/RRUI flow and performs its watch setup.
+        // Resolve the live Local each time; never retain a previous scene's watch.
+        if (mWatchLocal && mWatchDaily && progressionRequests < 5 && now - progressionRequestTick >= 1500) {
             progressionRequestTick = now;
+            void* watch = Call(mWatchLocal, nullptr, {});
+            if (!watch || !Alive(watch)) {
+                return;
+            }
             ++progressionRequests;
             bool ok = false;
-            Call(progressionMethod, progressionAction, {}, &ok);
+            Call(mWatchDaily, watch, {}, &ok);
             progressionPending = progressionPending || ok;
-            Log("[UiFix] Daily native navigation requested from ProgressionEvents attempt=%d invokeOk=%d; "
-                "awaiting destination title/page confirmation",
-                progressionRequests, ok);
+            Log("[UiFix] Daily WatchUI.ShowDailyChallenges requested attempt=%d invokeOk=%d "
+                "oldPageActive=%d; visual/title and inactive-old-page confirmation still required",
+                progressionRequests, ok, IsActive(progressionRoot, mActiveInHierarchy));
         }
     }
 
@@ -1916,13 +1931,13 @@ namespace TextFix {
         if (!Normalize(value, buf, sizeof(buf))) {
             return;
         }
-        if (strstr(buf, "report card") || strstr(buf, "get report")) {
+        if (!strcmp(buf, "get report card")) {
             QueueHide(self, 0);
         } else if (!strcmp(buf, "limited time challenge")) {
             if (UiRuntime::Remember(self) && progressionTitle != self) {
                 progressionTitle = self;
-                progressionRoot = progressionAction = progressionMethod = nullptr;
-                progressionResolveTries = progressionRequests = 0;
+                progressionRoot = nullptr;
+                progressionRequests = 0;
                 progressionWasActive = progressionPending = false;
             }
         } else if (!strcmp(buf, "limited time")) {
@@ -1966,11 +1981,13 @@ namespace TextFix {
         dailyResolveTries = 0;
         dailyWasActive = dailyClickedThisOpen = false;
         lastPumpTick = lastRedirectTick = 0;
-        progressionTitle = progressionRoot = progressionAction = progressionMethod = dailyPageTitle = nullptr;
-        progressionResolveTries = progressionRequests = 0;
+        progressionTitle = progressionRoot = dailyPageTitle = nullptr;
+        progressionRequests = 0;
         progressionWasActive = progressionPending = false;
         progressionRequestTick = 0;
+        progressionUnconfirmedLogged = false;
         dailyTitleCount = 0;
+        dailyContent = nullptr;
         for (auto& candidate : dailyTitleCandidates) {
             candidate = nullptr;
         }
@@ -2015,12 +2032,18 @@ namespace TextFix {
                     retry.push_back(p);
                     continue;
                 }
+                // A label observed before pooling must still name this action.
+                char current[64]{};
+                if (!Normalize(TmpText(p.label), current, sizeof(current)) ||
+                    strcmp(current, p.kind == 0 ? "get report card" : "limited time")) {
+                    continue;
+                }
                 bool known = false;
-                for (void* h : hiddenTargets) {
-                    known = known || h == target;
+                for (const auto& h : hiddenTargets) {
+                    known = known || h.target == target;
                 }
                 if (!known && hiddenTargets.size() < 32 && UiRuntime::Remember(target)) {
-                    hiddenTargets.push_back(target);
+                    hiddenTargets.push_back({target, p.label, p.kind});
                 }
                 if (IsActive(target, mActiveSelf)) {
                     bool off = false;
@@ -2048,8 +2071,15 @@ namespace TextFix {
             // Pooled profile/tab UI the game reactivates on reopen is re-hidden
             // the same frame; destroyed targets are pruned.
             for (size_t i = hiddenTargets.size(); i-- > 0;) {
-                void* target = hiddenTargets[i];
-                if (!Alive(target)) {
+                const auto& hidden = hiddenTargets[i];
+                void* target = hidden.target;
+                char current[64]{};
+                bool sameAction = Alive(hidden.label) &&
+                                  Normalize(TmpText(hidden.label), current, sizeof(current)) &&
+                                  !strcmp(current, hidden.kind == 0 ? "get report card" : "limited time");
+                if (!Alive(target) || !sameAction) {
+                    // Stop owning a recycled control. Its new native controller
+                    // owns activation; never force an unrelated page/button on.
                     hiddenTargets.erase(hiddenTargets.begin() + i);
                 } else if (IsActive(target, mActiveSelf)) {
                     bool off = false;
@@ -2074,7 +2104,7 @@ namespace TextFix {
                     LookupMiss(dailyLabel, "daily context/control missing");
                 }
             }
-            if (dailyGo) {
+            if (dailyGo && !(progressionRoot && IsActive(progressionRoot, mActiveInHierarchy))) {
                 if (!Alive(dailyGo) || !Alive(dailyComp)) {
                     dailyLabel = nullptr;
                     dailyGo = nullptr;
@@ -2121,7 +2151,17 @@ namespace TextFix {
             return false;
         }
         void* app = Image("Assembly-CSharp");
-        cProgressionModel = app ? classFromName(app, "RRUI.Data", "ProgressionEventsModel") : nullptr;
+        void* watch = app ? classFromName(app, "RecRoom.Core", "WatchUI") : nullptr;
+        mWatchLocal = Method(watch, "get_Local", 0);
+        mWatchDaily = Method(watch, "ShowDailyChallenges", 0);
+        Log("[UiFix] native watch Daily local=%d entry=%d", !!mWatchLocal, !!mWatchDaily);
+        void* appUi = Image("RecRoom.AppUI.Runtime");
+        void* dailyView = appUi ? classFromName(appUi, "RecRoom.AppUI", "DailyChallengeViewModel") : nullptr;
+        void* enableDaily = Method(dailyView, "OnEnable", 0);
+        if (enableDaily) {
+            HookMethod(enableDaily, reinterpret_cast<void*>(DailyContentEnable),
+                       reinterpret_cast<void**>(&dailyContentEnableOriginal), "UI Daily content observation");
+        }
         cObject = classFromName(core, "UnityEngine", "Object");
         cComponent = classFromName(core, "UnityEngine", "Component");
         cGameObject = classFromName(core, "UnityEngine", "GameObject");

@@ -1011,3 +1011,73 @@ diff checks passed. These checks do not validate MSVC packaging, live Daily
 navigation, real radio interaction, effective URP rendering, scene stability,
 visual realism or GPU performance. The next restarted-client run must verify
 those outcomes; no live screenshots or measured improvements are claimed here.
+
+### Duo #126 quality mapping and UI follow-up (2026-12-17)
+
+Run #126 at 612f7f4 did not validate any of the requested UI outcomes. Its log
+reported four engine quality levels, current index 2, but never printed their
+names. Medium stayed selected in the supplied Low-hover screenshot. A subsequent
+black HUD frame is not evidence of a successful quality change. No native quality
+click callback was instrumented in that build, so missed input versus a rejected
+native click cannot be distinguished retrospectively.
+
+Saved supported-client code provides the actual mapping contract: settings
+implementations at 0x1087045-0x108713F and 0x1094026-0x1094173 stringify
+RecRoomQualitySetting, search QualitySettings.names for that string, and pass the
+matched array index to SetQualityLevel. The enum's top desktop preset is named
+Ultra, not High. Discovery now searches that native enum spelling, logs every
+name/index and the current level, and retries an unavailable/empty names list.
+It does not assume index 3 from array length 4. The exact numeric index still
+needs the next run's name dump; #126 alone did not measure it.
+
+The menu uses GraphicsQualityToggleImpl, not DynamicRadioButtonModel. Its
+OnModelChanged (0x21FAA00) and OnButtonClicked (0x21FA950) read SettingsModel at
++0x10; the desktop mapping getter ZIQSHKWGPXM (0x1537360) reads +0x5C. Local
+option discovery validates this exact controller/model class, logs all three
+serialized enum mappings, matches the High controller's enum name to engine
+names, and can read SettingsModel.get_QualitySetting directly. A forwarding hook
+logs receipt of each native click, the mapping, before/after settings, engine
+level, native hardware override and platform support. It neither synthesizes a
+second click nor bypasses the native restriction. Existing labels, raycasts and
+native persistence remain owned by the client. Ultra still has no quality or
+resolution lowering.
+
+Harness interaction for the supplied 1920x1080 client layout: keep Visuals open,
+focus the client, move to the visible option row/radio, wait 500 ms, hold left
+button for 500 ms, release, then wait at least 3 seconds. Re-detect coordinates
+from a fresh screenshot before each attempt and stop if the menu disappears.
+At #126's layout the radio centers were Low (302,421), Medium (750,421), Ultra
+(1200,421). These are client coordinates, not desktop coordinates. Capture the
+orange selected ring AND native click/settings/engine logs. No Apply button is
+called by the measured GraphicsQualityToggleImpl callback. Hover alone does not
+establish either down/up delivery or native callback execution. The sustained
+input recommendation is not yet a proven fix for #126's failed clicks.
+
+ProgressionEventsModel.ShowChallengesPage accepted invocation but left the old
+page visible in #126. Redirect now uses the actual watch entry point
+RecRoom.Core.WatchUI.get_Local / ShowDailyChallenges (0x19A7FB0), which prepares
+the watch and selects the native legacy or RRUI Daily flow. It requests at most
+five times, with a final unconfirmed diagnostic. Confirmation requires active
+Daily Challenges title and inactive ProgressionEvents; legacy flow additionally
+uses an observed active DailyChallengeViewModel, rather than requiring an RRUI
+PageBar on a legacy page. A screenshot is still required to prove displayed
+content and absence of Limited Time. Callback return alone remains insufficient.
+
+The supplied Profile screenshot retains Friends/Subscribers counts while its
+header is blank. P1's full patch log contains no report-card hiding event, and no
+optional UI fault. It therefore does not establish that hiding caused the blank
+header. Home's black frame likewise has no proven patch cause. Hide matching is
+now exact Get Report Card, stops before page/router/PageBar boundaries, walks at
+most three parents, and rechecks a cached label's current action before retaining
+ownership of a pooled control. This prevents stale hides from following a reused
+label into another action; it does not claim to repair unobserved backend/data
+loading failures. Client Diagnostics/Player.log, page hierarchy and a restarted
+client regression are still needed for both blank-page diagnoses.
+
+Local validation: stubbed C++17 syntax for current optional UI/Ultra code; native
+enum selection (including nonordinal engine indices and delayed initialization);
+recorded Challenges hierarchy, bounded watch requests and request/arrival
+separation; legacy content confirmation; URP failure/rollback/restoration and
+fixed-quality 1,200 slow-frame regression; formatting and diff checks. No Windows
+build, live menu input, Daily navigation, Profile rendering, Home transition or
+visual Ultra result was verified in this Linux sandbox.

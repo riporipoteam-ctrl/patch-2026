@@ -13,6 +13,7 @@ namespace Themes {
         static std::vector<void*> stockOptions; // Low/Medium/High
         static void* mToggleIsOn = nullptr;
         static void* mQualityNames = nullptr;
+        static void* mQualityLevel = nullptr;
         static int highQualityIndex = -1;
         static bool qualityNamesTried = false;
         static void *cRadioModel = nullptr, *mRadioSelected = nullptr;
@@ -20,6 +21,28 @@ namespace Themes {
             void* model = nullptr;
         };
         static RadioSource radioSources[3];
+        static void *cQualityToggle = nullptr, *mNativeMapping = nullptr;
+        static void *mSettingsQuality = nullptr, *mHardwareOverride = nullptr;
+        static void *mQualitySupported = nullptr, *mEnumToString = nullptr;
+        static void* nativeControllers[3]{};
+        static void (*qualityClickOriginal)(void*, void*) = nullptr;
+        // Forward the exact zero-argument virtual callback. This is observation,
+        // never a second click, a synthetic Toggle or a forced hardware override.
+        static void QualityClick(void* self, void* method) {
+            void* model = self ? At<void*>(self, 0x10) : nullptr;
+            bool valid = model && !strcmp(ClassName(objectClass(model)), "SettingsModel");
+            int before = valid ? Unbox<int32_t>(Call(mSettingsQuality, model, {}), -1) : -1;
+            int mapping = Unbox<int32_t>(Call(mNativeMapping, self, {}), -1);
+            bool blocked = valid && Unbox<bool>(Call(mHardwareOverride, model, {}), false);
+            bool supported = Unbox<bool>(Call(mQualitySupported, self, {}), false);
+            Log("[Ultra] native quality click received mapping=%d settingsBefore=%d hardwareOverride=%d "
+                "platformSupported=%d",
+                mapping, before, blocked, supported);
+            qualityClickOriginal(self, method);
+            int after = valid ? Unbox<int32_t>(Call(mSettingsQuality, model, {}), -1) : -1;
+            Log("[Ultra] native quality click forwarded settingsAfter=%d engineLevel=%d", after,
+                Unbox<int32_t>(Call(mQualityLevel, nullptr, {}), -1));
+        }
         static ULONGLONG lastSelectionLog = 0;
         static ULONGLONG lastSyncTick = 0;
 
@@ -59,7 +82,7 @@ namespace Themes {
             {"maximumLODLevel", Kind::Integer, 0}, // highest-detail LOD allowed
             {"billboardsFaceCameraPosition", Kind::Boolean, 1},
         };
-        static void *mQualityLevel = nullptr, *mGraphicsApi = nullptr;
+        static void* mGraphicsApi = nullptr;
         static void *mWidthScale = nullptr, *mHeightScale = nullptr;
         static int lastQuality = -1;
         static double savedVsync = -999, savedFps = -999;
@@ -687,6 +710,36 @@ namespace Themes {
                     radioSources[i].model = model;
                     return true;
                 });
+                VisitLocalComponents(stockOptions[i], [&](void* component) {
+                    if (objectClass(component) != cQualityToggle || !UiRuntime::Remember(component)) {
+                        return false;
+                    }
+                    nativeControllers[i] = component;
+                    bool ok = false;
+                    void* mapping = Call(mNativeMapping, component, {}, &ok);
+                    void* enumName = ok && mapping ? Call(mEnumToString, mapping, {}) : nullptr;
+                    char name[128]{};
+                    NameAscii(enumName, name, sizeof(name));
+                    Log("[Ultra] stock option=%zu controller=GraphicsQualityToggleImpl mapping=%d name=%s", i,
+                        Unbox<int32_t>(mapping, -1), name);
+                    // The serialized High controller is authoritative even if
+                    // its enum is mapped differently on another native platform.
+                    if (i == 2 && enumName) {
+                        void* names = Call(mQualityNames, nullptr, {});
+                        size_t count = (std::min)(ArrayLen(names), size_t(64));
+                        for (size_t n = 0; n < count; ++n) {
+                            char candidate[128]{};
+                            NameAscii(ArrayAt(names, n), candidate, sizeof(candidate));
+                            if (!strcmp(name, candidate)) {
+                                highQualityIndex = int(n);
+                                Log("[Ultra] serialized stock High maps to engine index=%d",
+                                    highQualityIndex);
+                                break;
+                            }
+                        }
+                    }
+                    return true;
+                });
                 Log("[Ultra] stock radio source option=%zu nativeModel=%d", i, !!radioSources[i].model);
             }
             option = highOption;
@@ -698,26 +751,51 @@ namespace Themes {
             return true;
         }
 
+        // The client converts RecRoomQualitySetting to its enum name, searches
+        // QualitySettings.names and passes the matching array index to
+        // SetQualityLevel (0x1087045-0x108713F / 0x1094026-0x1094173).
+        // The stock menu's High maps to RecRoomQualitySetting.Ultra, not a
+        // Unity quality named High. Never assume enum ordinal == engine index.
         static void DiscoverQualityIndex() {
             if (qualityNamesTried || !mQualityNames) {
                 return;
             }
-            qualityNamesTried = true;
-            void* names = Call(mQualityNames, nullptr, {});
+            bool ok = false;
+            void* names = Call(mQualityNames, nullptr, {}, &ok);
             size_t length = ArrayLen(names);
-            if (length <= 64) {
+            if (!ok || !length || length > 64) {
+                return; // startup may precede QualitySettings initialization
+            }
+            qualityNamesTried = true;
+            int matches = 0;
+            int current = Unbox<int32_t>(Call(mQualityLevel, nullptr, {}), -1);
+            for (size_t i = 0; i < length; ++i) {
+                void* name = ArrayAt(names, i);
+                char text[128]{};
+                NameAscii(name, text, sizeof(text));
+                Log("[Ultra] native quality index=%zu name=%s current=%d", i, text, int(i) == current);
+                if (StrEq(name, L"Ultra")) {
+                    highQualityIndex = static_cast<int>(i);
+                    ++matches;
+                }
+            }
+            // Retain compatibility with a named High if no enum-name match is
+            // present. The serialized native controller mapping below can also
+            // resolve a build whose engine names differ from the enum names.
+            if (!matches) {
                 for (size_t i = 0; i < length; ++i) {
                     if (StrEq(ArrayAt(names, i), L"High")) {
-                        if (highQualityIndex >= 0) {
-                            highQualityIndex = -1;
-                            break;
-                        }
                         highQualityIndex = static_cast<int>(i);
+                        ++matches;
                     }
                 }
             }
-            Log("[Ultra] native quality-name discovery count=%zu HighIndex=%d (no assumed index)", length,
-                highQualityIndex);
+            if (matches != 1) {
+                highQualityIndex = -1;
+            }
+            Log("[Ultra] native quality-name discovery count=%zu HighIndex=%d currentLevel=%d "
+                "mapping=RecRoomQualitySetting.Ultra-to-engine-name",
+                length, highQualityIndex, current);
         }
         static void SyncSelection() {
             DiscoverQualityIndex();
@@ -726,7 +804,7 @@ namespace Themes {
             if (qualityOk && levelBox && highQualityIndex >= 0) {
                 int level = Unbox<int32_t>(levelBox, -1);
                 if ((level == highQualityIndex) != selected) {
-                    Log("[Ultra] selection source=QualitySettings.names level=%d HighIndex=%d", level,
+                    Log("[Ultra] selection source=native-enum-name-map level=%d HighIndex=%d", level,
                         highQualityIndex);
                     if (level == highQualityIndex) {
                         SelectUltra();
@@ -742,6 +820,9 @@ namespace Themes {
             // Pooled labels may be rewritten without another title enable event.
             // Only touch the rooted label while it still names this quality entry.
             if (!option || !optionLabel || !Alive(option) || !Alive(optionLabel)) {
+                if (qualityOk && levelBox && highQualityIndex >= 0) {
+                    return;
+                }
                 if (GetTickCount64() - lastSelectionLog >= 10000) {
                     lastSelectionLog = GetTickCount64();
                     Effective("selection-unresolved-no-native-High-name-or-UI");
@@ -759,6 +840,34 @@ namespace Themes {
             }
             if (qualityOk && levelBox && highQualityIndex >= 0) {
                 return;
+            }
+            for (size_t i = 0; i < 3; ++i) {
+                void* controller = nativeControllers[i];
+                if (!controller || !Alive(controller)) {
+                    continue;
+                }
+                // +0x10 is the SettingsModel read by OnModelChanged/OnButtonClicked
+                // at 0x21FAA25 / 0x21FA975; validate its exact runtime class.
+                void* model = At<void*>(controller, 0x10);
+                if (!model || strcmp(ClassName(objectClass(model)), "SettingsModel")) {
+                    continue;
+                }
+                bool ok = false;
+                void* current = Call(mSettingsQuality, model, {}, &ok);
+                void* high = nativeControllers[2] ? Call(mNativeMapping, nativeControllers[2], {}) : nullptr;
+                if (ok && current && high) {
+                    bool active = Unbox<int32_t>(current, -1) == Unbox<int32_t>(high, -2);
+                    if (active != selected) {
+                        Log("[Ultra] selection source=SettingsModel.QualitySetting high=%d current=%d",
+                            Unbox<int32_t>(high, -2), Unbox<int32_t>(current, -1));
+                        if (active) {
+                            SelectUltra();
+                        } else {
+                            DeselectUltra();
+                        }
+                    }
+                    return;
+                }
             }
             for (size_t i = 0; i < stockOptions.size(); ++i) {
                 void* stock = stockOptions[i];
@@ -853,6 +962,9 @@ namespace Themes {
             stockOptions.clear();
             for (auto& source : radioSources) {
                 source = {};
+            }
+            for (auto& controller : nativeControllers) {
+                controller = nullptr;
             }
             qualityNamesTried = false;
             highQualityIndex = -1;
@@ -1007,6 +1119,22 @@ namespace Themes {
                 urp ? classFromName(urp, "UnityEngine.Rendering.Universal", "UniversalRenderPipelineAsset")
                     : nullptr;
             Log("[Ultra] URP currentPipelineGetter=%d assetClass=%d", !!mCurrentPipeline, !!pipelineClass);
+            void* appImage = Image("Assembly-CSharp");
+            cQualityToggle = appImage ? classFromName(appImage, "", "GraphicsQualityToggleImpl") : nullptr;
+            mNativeMapping = Method(cQualityToggle, "ZIQSHKWGPXM", 0);
+            mQualitySupported = Method(cQualityToggle, "FKCIOOAYCSX", 0);
+            void* settings = appImage ? classFromName(appImage, "", "SettingsModel") : nullptr;
+            mSettingsQuality = Method(settings, "get_QualitySetting", 0);
+            mHardwareOverride = Method(settings, "get_QualitySettingsHardwareOverriden", 0);
+            void* corlib = Image("mscorlib");
+            mEnumToString = Method(corlib ? classFromName(corlib, "System", "Enum") : nullptr, "ToString", 0);
+            if (cQualityToggle && mNativeMapping && mSettingsQuality && mHardwareOverride &&
+                mQualitySupported) {
+                HookMethod(Method(cQualityToggle, "OnButtonClicked", 0),
+                           reinterpret_cast<void*>(QualityClick),
+                           reinterpret_cast<void**>(&qualityClickOriginal),
+                           "Ultra native quality click observation");
+            }
             mQualityLevel = Method(quality, "GetQualityLevel", 0);
             mQualityNames = Method(quality, "get_names", 0);
             void* rui = Image("RecRoom.RRUI.Data.Runtime");
