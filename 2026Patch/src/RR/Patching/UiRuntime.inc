@@ -1,4 +1,9 @@
 // Shared main-thread lifetime and scheduling boundary for optional UI features.
+namespace Themes {
+    namespace Ultra {
+        static void ForceUltraPump();
+    }
+}
 namespace UiRuntime {
     using namespace Themes;
     static void (*clearUi)() = nullptr;
@@ -124,6 +129,7 @@ namespace UiRuntime {
             if (pumpUltra) {
                 pumpUltra();
             }
+            ::Themes::Ultra::ForceUltraPump();
             if (pumpUi && Ready()) {
                 pumpUi();
             }
@@ -180,3 +186,4 @@ namespace UiRuntime {
 }
 #include "UiDiscovery.inc"
 #include "UltraGraphics.inc"
+#include "ForceUltra.inc"
