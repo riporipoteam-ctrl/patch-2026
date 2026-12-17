@@ -74,7 +74,8 @@ namespace Themes {
             {"shadowDistance", Kind::Float, 300},
             {"shadowResolution", Kind::Integer, 3}, // VeryHigh
             {"shadowCascades", Kind::Integer, 4},
-            {"lodBias", Kind::Float, 4},
+            {"shadowProjection", Kind::Integer, 1}, // CloseFit for crisper shadows
+            {"lodBias", Kind::Float, 6},
             {"anisotropicFiltering", Kind::Integer, 2}, // ForceEnable
             {"masterTextureLimit", Kind::Integer, 0},
             {"softParticles", Kind::Boolean, 1},
@@ -88,7 +89,7 @@ namespace Themes {
         static void* rsClass = nullptr;
         static void *mAmbientGet = nullptr, *mAmbientSet = nullptr;
         static void *mReflectionGet = nullptr, *mReflectionSet = nullptr;
-        static bool atmoCaptured = false, atmoChanged = false;
+        static bool atmoCaptured = false, atmoChanged = false, atmoReflectionChanged = false;
         static double atmoAmbientOriginal = 1.0, atmoReflectionOriginal = 1.0;
         static void *mWidthScale = nullptr, *mHeightScale = nullptr;
         static int lastQuality = -1;
@@ -250,6 +251,9 @@ namespace Themes {
             {"reflectionProbeBlending", Kind::Boolean, 1},
             {"reflectionProbeBoxProjection", Kind::Boolean, 1},
             {"maxAdditionalLightsCount", Kind::Integer, 8},
+            {"supportsLightCookies", Kind::Boolean, 1},
+            {"supportsMixedLighting", Kind::Boolean, 1},
+            {"colorGradingLutSize", Kind::Integer, 64},
         };
         static void *mCurrentPipeline = nullptr, *pipelineAsset = nullptr;
         static void* pipelineClass = nullptr;
@@ -649,7 +653,7 @@ namespace Themes {
                     atmoAmbientOriginal, atmoReflectionOriginal);
             }
             double current = Unbox<float>(Call(mAmbientGet, nullptr, {}), -1.f);
-            double target = atmoAmbientOriginal > 1.35 ? atmoAmbientOriginal : 1.35;
+            double target = atmoAmbientOriginal > 1.45 ? atmoAmbientOriginal : 1.45;
             if (std::fabs(current - target) > 0.01) {
                 float value = float(target);
                 bool ok = false;
@@ -663,24 +667,44 @@ namespace Themes {
                 }
             }
             if (mReflectionSet && mReflectionGet) {
-                double rcur = Unbox<float>(Call(mReflectionGet, nullptr, {}), -1.f);
-                if (rcur >= 0.0 && rcur < atmoReflectionOriginal) {
-                    float value = float(atmoReflectionOriginal);
+                bool rok = false;
+                void* rbox = Call(mReflectionGet, nullptr, {}, &rok);
+                double rcur = rok && rbox ? Unbox<float>(rbox, -1.f) : -1.0;
+                double rtarget = atmoReflectionOriginal > 1.25 ? atmoReflectionOriginal : 1.25;
+                if (rcur >= 0.0 && std::fabs(rcur - rtarget) > 0.01) {
+                    float value = float(rtarget);
                     bool ok = false;
                     Call(mReflectionSet, nullptr, {&value}, &ok);
+                    bool back = false;
+                    void* bbox = Call(mReflectionGet, nullptr, {}, &back);
+                    double after = back && bbox ? Unbox<float>(bbox, -1.f) : -1.0;
+                    if (ok && after >= 0.0 && std::fabs(after - rtarget) < 0.02) {
+                        if (!atmoReflectionChanged) {
+                            Log("[Ultra] reflectionIntensity %g -> %g", rcur, after);
+                        }
+                        atmoReflectionChanged = true;
+                    }
                 }
             }
         }
         static void RestoreAtmosphere() {
-            if (!atmoCaptured || !atmoChanged || !mAmbientSet) {
-                atmoChanged = false;
+            if (!atmoCaptured) {
+                atmoChanged = atmoReflectionChanged = false;
                 return;
             }
-            float value = float(atmoAmbientOriginal);
-            bool ok = false;
-            Call(mAmbientSet, nullptr, {&value}, &ok);
-            Log("[Ultra] ambientIntensity restored invokeOk=%d", ok);
-            atmoChanged = false;
+            if (atmoChanged && mAmbientSet) {
+                float value = float(atmoAmbientOriginal);
+                bool ok = false;
+                Call(mAmbientSet, nullptr, {&value}, &ok);
+                Log("[Ultra] ambientIntensity restored invokeOk=%d", ok);
+            }
+            if (atmoReflectionChanged && mReflectionSet) {
+                float value = float(atmoReflectionOriginal);
+                bool ok = false;
+                Call(mReflectionSet, nullptr, {&value}, &ok);
+                Log("[Ultra] reflectionIntensity restored invokeOk=%d", ok);
+            }
+            atmoChanged = atmoReflectionChanged = false;
         }
         static void SelectUltra() {
             selected = true;
