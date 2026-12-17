@@ -178,4 +178,5 @@ namespace UiRuntime {
         }
     }
 }
+#include "UiDiscovery.inc"
 #include "UltraGraphics.inc"

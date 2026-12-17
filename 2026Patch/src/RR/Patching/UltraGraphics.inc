@@ -12,6 +12,15 @@ namespace Themes {
         static void* optionLabel = nullptr;
         static std::vector<void*> stockOptions; // Low/Medium/High
         static void* mToggleIsOn = nullptr;
+        static void* mQualityNames = nullptr;
+        static int highQualityIndex = -1;
+        static bool qualityNamesTried = false;
+        static void *cRadioModel = nullptr, *mRadioSelected = nullptr;
+        struct RadioSource {
+            void* model = nullptr;
+        };
+        static RadioSource radioSources[3];
+        static ULONGLONG lastSelectionLog = 0;
         static ULONGLONG lastSyncTick = 0;
 
         // Ultra is fixed-quality, at native resolution regardless of frame time.
@@ -30,6 +39,8 @@ namespace Themes {
             void* get = nullptr;
             void* set = nullptr;
             bool rejected = false;
+            double strongest = 0;
+            bool hasStrongest = false;
         };
         static Knob knobs[] = {
             {"antiAliasing", Kind::Integer, 8},
@@ -176,6 +187,199 @@ namespace Themes {
             return nullptr;
         }
 
+        // Optional URP asset access stays separate from the native selection path.
+        // Values are finite quality floors; biases/mode enums have no numeric
+        // quality ordering and are inspected without guessing a better value.
+        struct PipelineKnob {
+            const char* name;
+            Kind kind;
+            double floor;
+            void *get = nullptr, *set = nullptr;
+            double original = 0, owned = 0;
+            bool captured = false, changed = false, rejected = false;
+        };
+        static PipelineKnob pipelineKnobs[] = {
+            {"msaaSampleCount", Kind::Integer, 8},
+            {"renderScale", Kind::Float, 1},
+            {"shadowDistance", Kind::Float, 300},
+            {"shadowCascadeCount", Kind::Integer, 4},
+            {"shadowDepthBias", Kind::Float, -1},
+            {"shadowNormalBias", Kind::Float, -1},
+            {"supportsSoftShadows", Kind::Boolean, 1},
+            {"supportsHDR", Kind::Boolean, 1},
+            {"additionalLightsShadowmapResolution", Kind::Integer, 4096},
+            {"mainLightShadowmapResolution", Kind::Integer, 4096},
+            {"additionalLightsRenderingMode", Kind::Integer, -1},
+            {"useSRPBatcher", Kind::Boolean, 1},
+            {"supportsCameraDepthTexture", Kind::Boolean, 1},
+            {"supportsCameraOpaqueTexture", Kind::Boolean, 1},
+            {"supportsMainLightShadows", Kind::Boolean, 1},
+            {"supportsAdditionalLightShadows", Kind::Boolean, 1},
+            {"reflectionProbeBlending", Kind::Boolean, 1},
+            {"reflectionProbeBoxProjection", Kind::Boolean, 1},
+            {"maxAdditionalLightsCount", Kind::Integer, 8},
+        };
+        static void *mCurrentPipeline = nullptr, *pipelineAsset = nullptr;
+        static void* pipelineClass = nullptr;
+        // A pipeline asset is shared across scenes. Its single independent root
+        // survives UI cache resets, so a scene unload never lowers active Ultra.
+        static uintptr_t pipelineHandle = 0;
+        static bool pipelineSkipLogged = false;
+        static void* BoundedMethod(void* klass, const char* name, uint32_t argc) {
+            if (!klass || !classMethods || !methodName || !methodParamCount || !methodIsGeneric) {
+                return nullptr;
+            }
+            void* iterator = nullptr;
+            for (int i = 0; i < 512; ++i) {
+                void* method = classMethods(klass, &iterator);
+                if (!method) {
+                    break;
+                }
+                if (!strcmp(methodName(method), name) && methodParamCount(method) == argc &&
+                    !methodIsGeneric(method)) {
+                    return method;
+                }
+            }
+            return nullptr;
+        }
+        static bool PipelineRead(PipelineKnob& k, double& value) {
+            bool ok = false;
+            void* box = Call(k.get, pipelineAsset, {}, &ok);
+            if (!ok || !box) {
+                return false;
+            }
+            value = k.kind == Kind::Float     ? Unbox<float>(box, 0.f)
+                    : k.kind == Kind::Boolean ? (Unbox<bool>(box, false) ? 1 : 0)
+                                              : Unbox<int32_t>(box, 0);
+            return std::isfinite(value);
+        }
+        static bool PipelineWrite(PipelineKnob& k, double value) {
+            int32_t integer = static_cast<int32_t>(value);
+            float real = static_cast<float>(value);
+            bool boolean = value != 0, ok = false;
+            void* arg = k.kind == Kind::Float     ? static_cast<void*>(&real)
+                        : k.kind == Kind::Boolean ? static_cast<void*>(&boolean)
+                                                  : static_cast<void*>(&integer);
+            Call(k.set, pipelineAsset, {arg}, &ok);
+            return ok;
+        }
+        static void RestorePipeline() {
+            if (pipelineAsset && Alive(pipelineAsset)) {
+                for (auto& k : pipelineKnobs) {
+                    double current = 0;
+                    if (k.changed && PipelineRead(k, current) && fabs(current - k.owned) < .001) {
+                        bool ok = PipelineWrite(k, k.original);
+                        double after = 0;
+                        bool read = PipelineRead(k, after);
+                        Log("[Ultra] URP restore %s requested=%g invokeOk=%d readOk=%d effective=%g", k.name,
+                            k.original, ok, read, after);
+                    }
+                }
+            }
+            pipelineAsset = nullptr;
+            if (pipelineHandle) {
+                UiRuntime::Release(&pipelineHandle);
+                pipelineHandle = 0;
+            }
+            for (auto& k : pipelineKnobs) {
+                k.get = k.set = nullptr;
+                k.captured = k.changed = k.rejected = false;
+            }
+        }
+        static void ApplyPipeline() {
+            if (!mCurrentPipeline || !pipelineClass) {
+                return;
+            }
+            bool ok = false;
+            void* asset = Call(mCurrentPipeline, nullptr, {}, &ok);
+            if (!ok || !asset || objectClass(asset) != pipelineClass) {
+                if (!pipelineSkipLogged) {
+                    Log("[Ultra] URP skipped: getterOk=%d asset=%d exactSupportedClass=%d", ok, !!asset,
+                        asset && objectClass(asset) == pipelineClass);
+                    pipelineSkipLogged = true;
+                }
+                if (pipelineAsset) {
+                    RestorePipeline();
+                }
+                return;
+            }
+            pipelineSkipLogged = false;
+            if (asset != pipelineAsset) {
+                RestorePipeline();
+                if (!asset || objectClass(asset) != pipelineClass) {
+                    return; // Unknown/custom render pipelines remain native.
+                }
+                bool rooted = false;
+                void* box = Call(UiRuntime::allocHandle, nullptr, {asset}, &rooted);
+                pipelineHandle = rooted ? Unbox<uintptr_t>(box, 0) : 0;
+                if (!pipelineHandle) {
+                    return;
+                }
+                pipelineAsset = asset;
+                for (auto& k : pipelineKnobs) {
+                    char name[96]{};
+                    snprintf(name, sizeof(name), "get_%s", k.name);
+                    k.get = BoundedMethod(pipelineClass, name, 0);
+                    snprintf(name, sizeof(name), "set_%s", k.name);
+                    k.set = BoundedMethod(pipelineClass, name, 1);
+                    k.captured = PipelineRead(k, k.original);
+                    Log("[Ultra] URP probe %s readable=%d writable=%d stock=%g%s", k.name, k.captured,
+                        !!k.set, k.original, k.floor < 0 ? " (preserved: no numeric quality ordering)" : "");
+                }
+            }
+            if (!pipelineAsset) {
+                return;
+            }
+            for (auto& k : pipelineKnobs) {
+                if (!k.captured || !k.set || k.rejected || k.floor < 0) {
+                    continue;
+                }
+                double before = 0, after = 0;
+                if (!PipelineRead(k, before)) {
+                    k.rejected = true;
+                    continue;
+                }
+                // Native render scale is explicit policy. All other changes
+                // preserve a stock/game value already higher than our floor.
+                double target =
+                    !strcmp(k.name, "renderScale") ? 1 : (std::max)((std::max)(before, k.floor), k.original);
+                if (k.changed && strcmp(k.name, "renderScale")) {
+                    target = (std::max)(target, k.owned);
+                }
+                if (fabs(before - target) < .001) {
+                    continue;
+                }
+                bool wrote = PipelineWrite(k, target);
+                bool read = PipelineRead(k, after);
+                if (!wrote || !read || fabs(after - target) > .001) {
+                    // Reject clamped writes; return the exact pre-write value.
+                    bool rollback = PipelineWrite(k, before);
+                    double restored = 0;
+                    bool rollbackRead = PipelineRead(k, restored);
+                    k.rejected = true;
+                    Log("[Ultra] URP rejected %s requested=%g readback=%g invokeOk=%d; rollback requested=%g "
+                        "invokeOk=%d readOk=%d effective=%g",
+                        k.name, target, after, wrote, before, rollback, rollbackRead, restored);
+                    continue;
+                }
+                k.changed = true;
+                k.owned = after;
+                Log("[Ultra] URP applied %s before=%g requested=%g effective=%g", k.name, before, target,
+                    after);
+            }
+        }
+        static void PipelineEffective(const char* phase) {
+            if (!pipelineAsset) {
+                return;
+            }
+            for (auto& k : pipelineKnobs) {
+                double value = 0;
+                bool ok = PipelineRead(k, value);
+                Log("[Ultra] URP effective phase=%s %s=%g readable=%d writable=%d rejected=%d", phase, k.name,
+                    value, ok, !!k.set, k.rejected);
+            }
+        }
+
         // ---- applying Ultra ----------------------------------------------------------
         static bool Read(Knob& knob, double& value) {
             bool ok = false;
@@ -203,12 +407,14 @@ namespace Themes {
         }
         static void Effective(const char* phase) {
             int level = Unbox<int32_t>(Call(mQualityLevel, nullptr, {}), -1);
-            Log("[Ultra] effective phase=%s qualityLevel=%d requestedScale=%.2f factors=%.3f/%.3f "
+            Log("[Ultra] effective phase=%s qualityLevel=%d requestedScale=1.00 lastAcceptedScale=%.2f "
+                "factors=%.3f/%.3f "
                 "frameEmaMs=%.2f mode=fixed-native (diagnostics only)",
                 phase, level, appliedScale, Unbox<float>(Call(mWidthScale, nullptr, {}), -1.f),
                 Unbox<float>(Call(mHeightScale, nullptr, {}), -1.f), frameEmaMs);
             Log("[Ultra] effective graphicsDeviceType=%d",
                 Unbox<int32_t>(Call(mGraphicsApi, nullptr, {}), -1));
+            PipelineEffective(phase);
             for (auto& knob : knobs) {
                 double value = 0;
                 bool ok = Read(knob, value);
@@ -229,16 +435,32 @@ namespace Themes {
                     Log("[Ultra] dropped %s: getter failed", knob.name);
                     continue;
                 }
-                if (fabs(before - knob.target) < 0.001) {
+                bool lowerIsBetter =
+                    !strcmp(knob.name, "masterTextureLimit") || !strcmp(knob.name, "maximumLODLevel");
+                bool pacing = !strcmp(knob.name, "vSyncCount") || !strcmp(knob.name, "targetFrameRate");
+                double target = pacing          ? knob.target
+                                : lowerIsBetter ? (std::min)(before, knob.target)
+                                                : (std::max)(before, knob.target);
+                if (!pacing && knob.hasStrongest) {
+                    target = lowerIsBetter ? (std::min)(target, knob.strongest)
+                                           : (std::max)(target, knob.strongest);
+                }
+                if (!pacing) {
+                    knob.strongest = target;
+                    knob.hasStrongest = true;
+                }
+                if (fabs(before - target) < 0.001) {
                     continue;
                 }
                 bool ok = false;
-                Write(knob, knob.target, ok);
+                Write(knob, target, ok);
                 double after = 0;
-                if (!ok || !Read(knob, after) || fabs(after - knob.target) > 0.001) {
+                if (!ok || !Read(knob, after) || fabs(after - target) > 0.001) {
+                    bool rollback = false;
+                    Write(knob, before, rollback);
                     knob.rejected = true;
                     Log("[Ultra] dropped %s requested=%g readback=%g invokeOk=%d (unsupported/clamped)",
-                        knob.name, knob.target, after, ok);
+                        knob.name, target, after, ok);
                 } else {
                     changed = true;
                     if (canLog) {
@@ -354,6 +576,9 @@ namespace Themes {
         }
         static void SelectUltra() {
             selected = true;
+            for (auto& knob : knobs) {
+                knob.hasStrongest = false;
+            }
             Effective("native-High-before-Ultra");
             savedVsync = savedFps = -999;
             Read(knobs[11], savedVsync);
@@ -362,6 +587,7 @@ namespace Themes {
             frameEmaMs = 16.7;
             LockCameraResolution();
             ApplyKnobs();
+            ApplyPipeline();
             ApplyScale(true);
             Effective("Ultra-after-apply");
             lastEffectiveLog = GetTickCount64();
@@ -371,6 +597,7 @@ namespace Themes {
                 return;
             }
             selected = false;
+            RestorePipeline();
             // Native Low/Medium owns quality knobs. Restore only our process-wide
             // pacing override, and only if nobody has changed it since our write.
             for (int i = 11; i <= 12; ++i) {
@@ -450,6 +677,18 @@ namespace Themes {
                 return false; // refuse a common ancestor that is not three distinct options
             }
             stockOptions = discovered;
+            for (size_t i = 0; i < 3; ++i) {
+                radioSources[i] = {};
+                VisitLocalComponents(stockOptions[i], [&](void* component) {
+                    void* model = ModelOf(component, cRadioModel);
+                    if (!model || !UiRuntime::Remember(model)) {
+                        return false;
+                    }
+                    radioSources[i].model = model;
+                    return true;
+                });
+                Log("[Ultra] stock radio source option=%zu nativeModel=%d", i, !!radioSources[i].model);
+            }
             option = highOption;
             optionLabel = high;
             if (!StrEq(TmpText(high), L"Ultra")) {
@@ -459,10 +698,54 @@ namespace Themes {
             return true;
         }
 
+        static void DiscoverQualityIndex() {
+            if (qualityNamesTried || !mQualityNames) {
+                return;
+            }
+            qualityNamesTried = true;
+            void* names = Call(mQualityNames, nullptr, {});
+            size_t length = ArrayLen(names);
+            if (length <= 64) {
+                for (size_t i = 0; i < length; ++i) {
+                    if (StrEq(ArrayAt(names, i), L"High")) {
+                        if (highQualityIndex >= 0) {
+                            highQualityIndex = -1;
+                            break;
+                        }
+                        highQualityIndex = static_cast<int>(i);
+                    }
+                }
+            }
+            Log("[Ultra] native quality-name discovery count=%zu HighIndex=%d (no assumed index)", length,
+                highQualityIndex);
+        }
         static void SyncSelection() {
+            DiscoverQualityIndex();
+            bool qualityOk = false;
+            void* levelBox = Call(mQualityLevel, nullptr, {}, &qualityOk);
+            if (qualityOk && levelBox && highQualityIndex >= 0) {
+                int level = Unbox<int32_t>(levelBox, -1);
+                if ((level == highQualityIndex) != selected) {
+                    Log("[Ultra] selection source=QualitySettings.names level=%d HighIndex=%d", level,
+                        highQualityIndex);
+                    if (level == highQualityIndex) {
+                        SelectUltra();
+                    } else {
+                        DeselectUltra();
+                    }
+                }
+                if (GetTickCount64() - lastSelectionLog >= 10000) {
+                    lastSelectionLog = GetTickCount64();
+                    Effective(selected ? "native-High-active" : "native-other-quality");
+                }
+            }
             // Pooled labels may be rewritten without another title enable event.
             // Only touch the rooted label while it still names this quality entry.
             if (!option || !optionLabel || !Alive(option) || !Alive(optionLabel)) {
+                if (GetTickCount64() - lastSelectionLog >= 10000) {
+                    lastSelectionLog = GetTickCount64();
+                    Effective("selection-unresolved-no-native-High-name-or-UI");
+                }
                 return;
             }
             void* text = TmpText(optionLabel);
@@ -474,8 +757,28 @@ namespace Themes {
                 stockOptions.clear();
                 return;
             }
-            for (void* stock : stockOptions) {
-                if (IndicatorOn(stock)) {
+            if (qualityOk && levelBox && highQualityIndex >= 0) {
+                return;
+            }
+            for (size_t i = 0; i < stockOptions.size(); ++i) {
+                void* stock = stockOptions[i];
+                bool on = false, known = false;
+                if (i < 3 && radioSources[i].model && mRadioSelected) {
+                    void* boxed = Call(mRadioSelected, radioSources[i].model, {}, &known);
+                    on = known && Unbox<bool>(boxed, false);
+                }
+                if (!known) {
+                    on = IndicatorOn(stock);
+                }
+                if (on) {
+                    if (GetTickCount64() - lastSelectionLog >= 10000) {
+                        lastSelectionLog = GetTickCount64();
+                        Effective(stock == option ? "radio-High-active" : "radio-other-active");
+                    }
+                    if ((stock == option) != selected) {
+                        Log("[Ultra] selection source=%s option=%zu",
+                            known ? "native-radio-model" : "indicator", i);
+                    }
                     if (stock == option && !selected) {
                         SelectUltra();
                     } else if (stock != option && selected) {
@@ -483,6 +786,10 @@ namespace Themes {
                     }
                     return;
                 }
+            }
+            if (GetTickCount64() - lastSelectionLog >= 10000) {
+                lastSelectionLog = GetTickCount64();
+                Effective("selection-unresolved-no-active-radio");
             }
         }
 
@@ -521,6 +828,7 @@ namespace Themes {
                     Effective("quality-change-before-reassert");
                 }
                 ApplyKnobs();
+                ApplyPipeline();
                 LockCameraResolution();
                 // Native scene/preset code may reset buffer factors independently
                 // of our cached requested scale. Reassert on this slow timer.
@@ -537,9 +845,17 @@ namespace Themes {
         }
 
         static void Clear() {
+            if (UiRuntime::faulted) {
+                RestorePipeline();
+            }
             pendingLabel = option = optionLabel = nullptr;
             buildTries = 0;
             stockOptions.clear();
+            for (auto& source : radioSources) {
+                source = {};
+            }
+            qualityNamesTried = false;
+            highQualityIndex = -1;
             // Keep the last native choice across scene loads, as the game does.
             lastSyncTick = 0;
             lastFrameTick = lastReassertTick = 0;
@@ -683,7 +999,19 @@ namespace Themes {
                 Log("[Ultra] API %s read=%d write=%d%s", knob.name, !!knob.get, !!knob.set,
                     knob.get && knob.set ? "" : " (dropped: unavailable)");
             }
+            void* graphics =
+                core ? classFromName(core, "UnityEngine.Rendering", "GraphicsSettings") : nullptr;
+            mCurrentPipeline = BoundedMethod(graphics, "get_currentRenderPipeline", 0);
+            void* urp = Image("Unity.RenderPipelines.Universal.Runtime");
+            pipelineClass =
+                urp ? classFromName(urp, "UnityEngine.Rendering.Universal", "UniversalRenderPipelineAsset")
+                    : nullptr;
+            Log("[Ultra] URP currentPipelineGetter=%d assetClass=%d", !!mCurrentPipeline, !!pipelineClass);
             mQualityLevel = Method(quality, "GetQualityLevel", 0);
+            mQualityNames = Method(quality, "get_names", 0);
+            void* rui = Image("RecRoom.RRUI.Data.Runtime");
+            cRadioModel = rui ? classFromName(rui, "RRUI.Data", "DynamicRadioButtonModel") : nullptr;
+            mRadioSelected = Method(cRadioModel, "get_IsSelected", 0);
             void* info = core ? classFromName(core, "UnityEngine", "SystemInfo") : nullptr;
             mGraphicsApi = Method(info, "get_graphicsDeviceType", 0);
             void* scaler = core ? classFromName(core, "UnityEngine", "ScalableBufferManager") : nullptr;
@@ -725,7 +1053,8 @@ namespace Themes {
                 hooksActive = true;
                 UiRuntime::clearUltra = &Clear;
                 UiRuntime::pumpUltra = &Pump;
-                Log("[Ultra] ready=1 mode=replace-stock-High (native selection)");
+                Log("[Ultra] ready=1 mode=replace-stock-High (native selection); legacy UltraGraphics "
+                    "ignored");
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 UiRuntime::Fault();
                 Log("[Ultra] startup fault; Ultra disabled");

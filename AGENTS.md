@@ -938,3 +938,76 @@ scene-cache clearing and no managed calls on the per-frame fast path. Bounded
 hierarchy discovery and formatting/diff checks passed. Windows MSVC packaging,
 physical native rendering, visual realism and live scene/menu regressions remain
 unverified; no FPS improvement or universal effect availability is claimed.
+
+
+### Duo #125 routed Challenges and Ultra detection correction (2026-12-17)
+
+Duo #125/v1.1.33 on c757cdb showed Low/Medium/Ultra labels but Medium still
+selected; no Ultra application block was observed. This does not establish an
+Ultra visual result. The expired Challenges page remained despite a hidden tab.
+Its recorded title ancestry is Text - Change Text Here / [Text] Title /
+Container / [PageBar] / TopBarContainer - Drop Bars Here / Root /
+(ProgressionEvents)(Clone) / Page: (ProgressionEvents)(Clone) / Router.
+The title is separate from the shared tab row; never treat its failed tab-context
+walk, or a successful button invocation, as a completed navigation.
+
+The title now triggers a separate bounded page-local component lookup (256 nodes,
+12 levels, 32 components/node). RRUI.Data.ModelController<T>.model is resolved
+through inherited field metadata and checked against the exact model class.
+Supported-client metadata/native inspection identifies zero-argument
+ProgressionEventsModel.ShowChallengesPage (0x271C0C0) and the alternate
+GoToDailyChallengesButtonController.OnButtonClicked (0x289C0B0) as native
+navigation paths. No new RVA hook or arbitrary ancestor click is installed.
+Discovery has 20 attempts and navigation five requests per page opening.
+Only an active Daily Challenges PageBar title plus an inactive old progression
+page logs destination confirmation; missing context logs first/final evidence.
+The actual Limited Time tab remains hidden with post-write activeSelf checking.
+
+Ultra checks bounded QualitySettings.names (<=64) for a unique High entry and
+polls GetQualityLevel before requiring any menu objects. There is no assumed
+numeric quality index. If no named level is available, bounded local discovery
+uses DynamicRadioButtonModel.get_IsSelected (0xA4345A0), with the previous
+indicator fallback retained. Native radio state is read only: no synthetic
+selection or persistence writes. Before/after, periodic current-state and
+unresolved-selection diagnostics distinguish application from a label change.
+The legacy UltraGraphics INI line remains ignored; the explicit diagnostic
+environment opt-out is retained.
+
+Optional GraphicsSettings.currentRenderPipeline inspection accepts only exact
+UniversalRenderPipelineAsset metadata from Unity.RenderPipelines.Universal.Runtime.
+Accessor discovery is capped at 512 declared methods/property lookup. Runtime
+getters/setters, boxed types and exception results go through runtimeInvoke.
+Quality floors are msaaSampleCount 8, shadowDistance 300, shadowCascadeCount 4,
+main/additional shadowmap resolution 4096, maxAdditionalLightsCount 8; soft
+shadows, HDR, main/additional shadows, reflection probe blending/box projection,
+SRP batcher and camera depth/opaque textures request true only with both accessors.
+Biases and additionalLightsRenderingMode are probed/read but preserved: larger
+numeric bias or enum values do not imply better quality. renderScale is exactly
+1.0; all other quality floors preserve higher live values. Missing accessors,
+failed getters and rejected/clamped writes are logged; rejected writes request
+rollback to the pre-write value. Each effective value is read back. Native
+QualitySettings writes also preserve stronger existing values and request rollback
+on a rejected write. There is no frame-pressure reduction or sub-native request.
+
+The shared URP asset has one independent strong GCHandle that survives UI scene
+cache resets, avoiding a temporary stock-quality restoration while Ultra stays
+active. Asset changes/Ultra exit restore only values still owned by the patch,
+then release that root. No asset enumeration or managed call occurs on the
+ordinary per-frame maintenance path; checks run on the existing slow timer.
+Saved metadata exposes most URP accessors, but not the requested
+supportsCameraOpaqueTexture pair. Stripped native QualitySettings shadows,
+resolution, cascades, anisotropic filtering, mip limit, soft particles, realtime
+probes, maximumLODLevel and billboard setters remain unsupported; URP shadow/probe
+properties are separate capabilities, not proof those native APIs work.
+
+Validation: stubbed C++17 syntax for optional includes and TextFix; extracted-source
+harnesses for the recorded page hierarchy, request versus destination confirmation,
+bounded retries, native selection without UI/nonstandard High index/radio fallback,
+pooled labels, bounded hierarchy discovery, URP floors/stronger stock preservation,
+missing/throwing/clamped APIs/rollback, drift and owned restoration. Fixed-mode
+regression covers 1,200 simulated slow frames, exclusively native scale requests,
+camera/pacing restoration and no managed calls on ordinary frames. Formatting and
+diff checks passed. These checks do not validate MSVC packaging, live Daily
+navigation, real radio interaction, effective URP rendering, scene stability,
+visual realism or GPU performance. The next restarted-client run must verify
+those outcomes; no live screenshots or measured improvements are claimed here.

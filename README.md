@@ -77,10 +77,13 @@ and `Verbose` to `EnableTracing`. On/off settings accept `true`/`false` or `1`/`
   before your next launch, reproduce the issue, then set it back to `false`.
   The log resets each launch and is limited to 1 MiB, so save it before launching again.
 
-The Graphics Quality selector's High option is labelled Ultra. It requests 8x
-MSAA, eight pixel lights, shadow distance 300 and LOD bias 4, plus the highest
-supported shadow, texture, anisotropic, particle and reflection settings exposed
-by the client. Missing or rejected APIs are logged and skipped.
+The Graphics Quality selector's High option is labelled Ultra. Selecting it
+requests at least 8x MSAA, eight pixel lights, shadow distance 300 and LOD bias 4.
+On the supported URP asset, optional readback-verified requests include four
+shadow cascades, 4096 main/additional-light shadowmaps, soft shadows, HDR,
+light shadows and reflection probe blending/box projection. Higher existing
+quality values are preserved. Missing or rejected properties are logged and
+skipped; the patch cannot add effects stripped from the game.
 
 Ultra is fixed at **native 100% render scale**. It never reduces quality or
 resolution in response to slow frames; adaptive scaling and performance tiers
@@ -90,7 +93,7 @@ active. Low and Medium retain their native quality behavior; the old
 
 Ultra requests uncapped FPS and disables vsync; tearing can occur depending on
 the display/driver. Leaving Ultra restores its pacing and camera overrides where
-possible. The log records effective settings before/after Ultra, periodic
+possible, including owned URP asset changes. The log records effective settings before/after Ultra, periodic
 readbacks, native scale and unavailable APIs. Supported settings are reasserted
 after drift or scene changes. Visual effects still depend on the active render
 pipeline and need in-game verification.
