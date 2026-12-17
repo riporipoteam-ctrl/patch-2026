@@ -14,19 +14,11 @@ namespace Themes {
         static void* mToggleIsOn = nullptr;
         static ULONGLONG lastSyncTick = 0;
 
-        // Adaptive spatial render scale (linear).
-        static constexpr float kScaleStart = 0.85f;
-        static constexpr float kScaleMin = 0.45f;
-        static constexpr float kScaleMax = 1.00f;
-        static constexpr float kScaleStep = 0.10f;
-        static float renderScale = kScaleStart;
+        // Ultra is fixed-quality, at native resolution regardless of frame time.
         static float appliedScale = -1.f;
-        static double frameEmaMs = 16.7;
-        static ULONGLONG lastFrameTick = 0, lastEvalTick = 0, lastReassertTick = 0;
-        static ULONGLONG lastEffectiveLog = 0;
-        static int fastWindows = 0, slowWindows = 0, performanceTier = 0;
-        static float scaleFloor = 0.60f;
-        static ULONGLONG lastTierTick = 0, lastApplyLog = 0;
+        static double frameEmaMs = 16.7; // diagnostics only; never controls quality
+        static ULONGLONG lastFrameTick = 0, lastReassertTick = 0;
+        static ULONGLONG lastEffectiveLog = 0, lastApplyLog = 0;
 
         // Finite high-quality targets, not invented hardware-dependent "maximums".
         // Getter/setter readback distinguishes missing, rejected and clamped APIs.
@@ -34,7 +26,7 @@ namespace Themes {
         struct Knob {
             const char* name;
             Kind kind;
-            double target;
+            const double target;
             void* get = nullptr;
             void* set = nullptr;
             bool rejected = false;
@@ -53,15 +45,19 @@ namespace Themes {
             {"realtimeReflectionProbes", Kind::Boolean, 1},
             {"vSyncCount", Kind::Integer, 0},
             {"targetFrameRate", Kind::Integer, -1},
+            {"maximumLODLevel", Kind::Integer, 0}, // highest-detail LOD allowed
+            {"billboardsFaceCameraPosition", Kind::Boolean, 1},
         };
-        static void *mQualityLevel = nullptr, *mGpuMemory = nullptr, *mGraphicsApi = nullptr;
+        static void *mQualityLevel = nullptr, *mGraphicsApi = nullptr;
         static void *mWidthScale = nullptr, *mHeightScale = nullptr;
         static int lastQuality = -1;
         static double savedVsync = -999, savedFps = -999;
 
         static void* mResizeBuffers = nullptr; // ScalableBufferManager.ResizeBuffers(float,float)
         static void *cCamera = nullptr, *mCameraMain = nullptr, *mSetAllowDynamic = nullptr;
-        static void* mXrActive = nullptr; // XRSettings.get_isDeviceActive
+        static void* mGetAllowDynamic = nullptr;
+        static void* lockedCamera = nullptr;
+        static bool savedCameraDynamic = false;
         static void* mGetActiveSelf = nullptr;
         static void* tToggleU = nullptr;
         static void *mScreenWidth = nullptr, *mScreenHeight = nullptr, *mAppFocused = nullptr;
@@ -181,10 +177,6 @@ namespace Themes {
         }
 
         // ---- applying Ultra ----------------------------------------------------------
-        static bool VrActive() {
-            // Unknown XR state must never shrink a headset eye buffer.
-            return !mXrActive || Unbox<bool>(Call(mXrActive, nullptr, {}), true);
-        }
         static bool Read(Knob& knob, double& value) {
             bool ok = false;
             void* boxed = Call(knob.get, nullptr, {}, &ok);
@@ -212,9 +204,9 @@ namespace Themes {
         static void Effective(const char* phase) {
             int level = Unbox<int32_t>(Call(mQualityLevel, nullptr, {}), -1);
             Log("[Ultra] effective phase=%s qualityLevel=%d requestedScale=%.2f factors=%.3f/%.3f "
-                "frameEmaMs=%.2f tier=%d (frame-time proxy, not GPU time)",
+                "frameEmaMs=%.2f mode=fixed-native (diagnostics only)",
                 phase, level, appliedScale, Unbox<float>(Call(mWidthScale, nullptr, {}), -1.f),
-                Unbox<float>(Call(mHeightScale, nullptr, {}), -1.f), frameEmaMs, performanceTier);
+                Unbox<float>(Call(mHeightScale, nullptr, {}), -1.f), frameEmaMs);
             Log("[Ultra] effective graphicsDeviceType=%d",
                 Unbox<int32_t>(Call(mGraphicsApi, nullptr, {}), -1));
             for (auto& knob : knobs) {
@@ -258,86 +250,55 @@ namespace Themes {
                 lastApplyLog = GetTickCount64();
             }
         }
-        static void SetPerformanceTier(int tier, const char* reason) {
-            if (tier == performanceTier) {
-                return;
+        // Opt the main camera OUT of dynamic resolution as well as requesting
+        // native global factors. Keep its previous flag for native Low/Medium.
+        // The remembered camera is cleared before scene roots are released.
+        static void RestoreCameraResolution() {
+            if (lockedCamera && Alive(lockedCamera) && mSetAllowDynamic && mGetAllowDynamic &&
+                !Unbox<bool>(Call(mGetAllowDynamic, lockedCamera, {}), true)) {
+                Call(mSetAllowDynamic, lockedCamera, {&savedCameraDynamic});
             }
-            performanceTier = tier;
-            // Runtime-supported knobs only. Strong machines always recover the
-            // complete Ultra targets; missing/clamped setters remain retired.
-            knobs[0].target = tier >= 2 ? 2 : tier == 1 ? 4 : 8;
-            knobs[1].target = tier == 3 ? 1 : tier == 2 ? 2 : tier == 1 ? 4 : 8;
-            knobs[3].target = tier == 3 ? 30 : tier == 2 ? 60 : tier == 1 ? 150 : 300;
-            knobs[5].target = tier >= 2 ? 2 : 4;
-            knobs[6].target = tier == 3 ? 1 : tier == 2 ? 1.5 : tier == 1 ? 2 : 4;
-            lastApplyLog = 0;
-            ApplyKnobs();
-            Log("[Ultra] performance tier=%d reason=%s frameEmaMs=%.2f scale=%.2f "
-                "targets: aa=%g lights=%g shadowDistance=%g cascades=%g lod=%g",
-                tier, reason, frameEmaMs, renderScale, knobs[0].target, knobs[1].target, knobs[3].target,
-                knobs[5].target, knobs[6].target);
+            lockedCamera = nullptr;
         }
-        static float ScaleFloor(int memoryMb) {
-            return memoryMb > 0 && memoryMb <= 2048   ? kScaleMin
-                   : memoryMb > 0 && memoryMb <= 4096 ? 0.50f
-                                                      : 0.60f;
-        }
-        static void Adapt(ULONGLONG now, bool scaleAllowed) {
-            if (frameEmaMs > 19.2) { // sustained below ~52 fps; target is ~60
-                fastWindows = 0;
-                if (++slowWindows >= 2) {
-                    slowWindows = 0;
-                    if (scaleAllowed && renderScale > scaleFloor + 0.001f) {
-                        renderScale = (std::max)(scaleFloor, renderScale - kScaleStep);
-                    }
-                    if ((renderScale <= scaleFloor + 0.001f || frameEmaMs > 33.3 || !mResizeBuffers ||
-                         !scaleAllowed) &&
-                        performanceTier < 3 && now - lastTierTick >= 2000) {
-                        lastTierTick = now;
-                        SetPerformanceTier(performanceTier + 1, "sustained-pressure");
-                    }
-                }
-            } else if (frameEmaMs < 16.8) { // stable ~60 fps; probe recovery even under driver caps
-                slowWindows = 0;
-                if (++fastWindows >= 2) {
-                    fastWindows = 0;
-                    if (performanceTier > 0 && now - lastTierTick >= 2000) {
-                        lastTierTick = now;
-                        SetPerformanceTier(performanceTier - 1, "headroom-restored");
-                    } else if (performanceTier == 0 && scaleAllowed) {
-                        renderScale = (std::min)(kScaleMax, renderScale + kScaleStep);
-                    }
-                }
-            } else {
-                slowWindows = fastWindows = 0;
-            }
-        }
-        static float InitialScale(int memoryMb) {
-            return memoryMb > 0 && memoryMb <= 2048   ? 0.65f
-                   : memoryMb > 0 && memoryMb <= 4096 ? 0.75f
-                                                      : kScaleStart;
-        }
-        // Dynamic resolution only takes effect on cameras that opt in. Camera.main
-        // changes per scene, so this is re-asserted on the slow timer, never per frame.
-        static void AllowDynamicResolution() {
-            if (!mCameraMain || !mSetAllowDynamic) {
+        static void LockCameraResolution() {
+            if (!mCameraMain || !mSetAllowDynamic || !mGetAllowDynamic) {
                 return;
             }
             void* cam = Call(mCameraMain, nullptr, {});
-            bool yes = true;
-            if (cam) {
-                Call(mSetAllowDynamic, cam, {&yes});
+            if (!cam) {
+                return;
+            }
+            bool changedCamera = cam != lockedCamera;
+            if (changedCamera) {
+                bool readOk = false;
+                void* boxed = Call(mGetAllowDynamic, cam, {}, &readOk);
+                if (!readOk || !boxed) {
+                    return;
+                }
+                bool wasDynamic = Unbox<bool>(boxed, false);
+                if (!UiRuntime::Remember(cam)) {
+                    return;
+                }
+                RestoreCameraResolution();
+                savedCameraDynamic = wasDynamic;
+                lockedCamera = cam;
+            }
+            bool no = false;
+            bool ok = false;
+            Call(mSetAllowDynamic, cam, {&no}, &ok);
+            if (changedCamera) {
+                Log("[Ultra] main camera native lock: invokeOk=%d allowDynamicResolution=%d", ok,
+                    Unbox<bool>(Call(mGetAllowDynamic, cam, {}), true));
             }
         }
         static void ApplyScale(bool force) {
             if (!mResizeBuffers) {
                 return; // stripped from this build: maxed knobs only, logged at startup
             }
-            float scale = VrActive() ? 1.0f : renderScale;
+            float scale = 1.0f; // invariant: no sub-native request exists in this feature
             if (!force && fabsf(scale - appliedScale) < 0.009f) {
                 return; // ResizeBuffers reallocates buffers; never call it per frame
             }
-            AllowDynamicResolution();
             bool ok = false;
             Call(mResizeBuffers, nullptr, {&scale, &scale}, &ok);
             if (!ok) {
@@ -349,8 +310,8 @@ namespace Themes {
                 appliedScale = scale;
                 float width = Unbox<float>(Call(mWidthScale, nullptr, {}), -1.f);
                 float height = Unbox<float>(Call(mHeightScale, nullptr, {}), -1.f);
-                if (width <= 0.f || height <= 0.f || fabsf(width - scale) > 0.04f ||
-                    fabsf(height - scale) > 0.04f) {
+                if (width <= 0.f || height <= 0.f || fabsf(width - scale) > 0.001f ||
+                    fabsf(height - scale) > 0.001f) {
                     float native = 1.f;
                     Call(mResizeBuffers, nullptr, {&native, &native});
                     mResizeBuffers = nullptr;
@@ -397,14 +358,9 @@ namespace Themes {
             savedVsync = savedFps = -999;
             Read(knobs[11], savedVsync);
             Read(knobs[12], savedFps);
-            int memoryMb = Unbox<int32_t>(Call(mGpuMemory, nullptr, {}), 0);
-            renderScale = InitialScale(memoryMb);
-            scaleFloor = ScaleFloor(memoryMb);
-            SetPerformanceTier(0, "Ultra-selected");
-            Log("[Ultra] initial scale=%.2f floor=%.2f graphicsMemoryMB=%d (capacity hint, not GPU speed)",
-                renderScale, scaleFloor, memoryMb);
+            Log("[Ultra] fixed quality selected: native scale=1.00, no adaptive lowering");
             frameEmaMs = 16.7;
-            fastWindows = slowWindows = 0;
+            LockCameraResolution();
             ApplyKnobs();
             ApplyScale(true);
             Effective("Ultra-after-apply");
@@ -424,7 +380,7 @@ namespace Themes {
                     Write(knobs[i], saved, ok);
                 }
             }
-            renderScale = 1.0f;
+            RestoreCameraResolution();
             ApplyScale(true); // back to native resolution after the game applies its preset
             Log("[Ultra] deselected: native render scale restored");
         }
@@ -530,7 +486,7 @@ namespace Themes {
             }
         }
 
-        // ---- adaptive controller (main thread, from EventSystem.Update) ----------
+        // ---- fixed-quality maintenance (main thread, EventSystem.Update) --------
         static void Tick() {
             if (!UiRuntime::Ready()) {
                 lastFrameTick = 0;
@@ -553,7 +509,6 @@ namespace Themes {
                 if ((mAppFocused && !Unbox<bool>(Call(mAppFocused, nullptr, {}), true)) ||
                     (mScreenWidth && Unbox<int32_t>(Call(mScreenWidth, nullptr, {}), 1) <= 0) ||
                     (mScreenHeight && Unbox<int32_t>(Call(mScreenHeight, nullptr, {}), 1) <= 0)) {
-                    lastEvalTick = now;
                     lastFrameTick = 0; // frame EMA must not learn the minimized gap
                     return;
                 }
@@ -566,12 +521,12 @@ namespace Themes {
                     Effective("quality-change-before-reassert");
                 }
                 ApplyKnobs();
-                AllowDynamicResolution();
+                LockCameraResolution();
                 // Native scene/preset code may reset buffer factors independently
                 // of our cached requested scale. Reassert on this slow timer.
                 float width = Unbox<float>(Call(mWidthScale, nullptr, {}), appliedScale);
                 float height = Unbox<float>(Call(mHeightScale, nullptr, {}), appliedScale);
-                if (fabsf(width - appliedScale) > 0.009f || fabsf(height - appliedScale) > 0.009f) {
+                if (fabsf(width - appliedScale) > 0.001f || fabsf(height - appliedScale) > 0.001f) {
                     ApplyScale(true);
                 }
                 if (now - lastEffectiveLog >= 10000) {
@@ -579,12 +534,6 @@ namespace Themes {
                     Effective("steady");
                 }
             }
-            if (now - lastEvalTick < 500) {
-                return;
-            }
-            lastEvalTick = now;
-            Adapt(now, !VrActive());
-            ApplyScale(false);
         }
 
         static void Clear() {
@@ -593,7 +542,8 @@ namespace Themes {
             stockOptions.clear();
             // Keep the last native choice across scene loads, as the game does.
             lastSyncTick = 0;
-            lastFrameTick = lastEvalTick = lastReassertTick = 0;
+            lastFrameTick = lastReassertTick = 0;
+            lockedCamera = nullptr;
             appliedScale = -1.f;
         }
         static void Observe(void* label, void* value) {
@@ -735,7 +685,6 @@ namespace Themes {
             }
             mQualityLevel = Method(quality, "GetQualityLevel", 0);
             void* info = core ? classFromName(core, "UnityEngine", "SystemInfo") : nullptr;
-            mGpuMemory = Method(info, "get_graphicsMemorySize", 0);
             mGraphicsApi = Method(info, "get_graphicsDeviceType", 0);
             void* scaler = core ? classFromName(core, "UnityEngine", "ScalableBufferManager") : nullptr;
             mResizeBuffers = Method(scaler, "ResizeBuffers", 2);
@@ -744,14 +693,12 @@ namespace Themes {
             cCamera = core ? classFromName(core, "UnityEngine", "Camera") : nullptr;
             mCameraMain = Method(cCamera, "get_main", 0);
             mSetAllowDynamic = Method(cCamera, "set_allowDynamicResolution", 1);
+            mGetAllowDynamic = Method(cCamera, "get_allowDynamicResolution", 0);
             void* cApp = core ? classFromName(core, "UnityEngine", "Application") : nullptr;
             mAppFocused = Method(cApp, "get_isFocused", 0);
             void* cScreen = core ? classFromName(core, "UnityEngine", "Screen") : nullptr;
             mScreenWidth = Method(cScreen, "get_width", 0);
             mScreenHeight = Method(cScreen, "get_height", 0);
-            void* xrImage = Image("UnityEngine.XRModule");
-            void* xr = xrImage ? classFromName(xrImage, "UnityEngine.XR", "XRSettings") : nullptr;
-            mXrActive = Method(xr, "get_isDeviceActive", 0);
             Log("[Ultra] APIs scaler=%d", !!mResizeBuffers);
             if (!mResizeBuffers) {
                 Log("[Ultra] ScalableBufferManager unavailable: readback-supported quality overrides "

@@ -892,3 +892,49 @@ physical spatial upscale, UI sharpness, GPU-vendor coverage, cap/tearing behavio
 stability and FPS gains remain unverified. The reported ~10x improvement is the
 user's observation of an earlier build, not a benchmark of this change. Collect
 before/after effective lines plus performance/scale lines in the next duo run.
+
+### Fixed full-quality Ultra correction (2026-12-17)
+
+The maintainer explicitly rejected any Ultra quality reduction. This supersedes
+the adaptive performance behavior above: all pressure tiers, scale floors,
+GPU-memory heuristics, recovery logic and their state are removed entirely.
+There is no substitute adaptive mode outside Ultra. Slow frame time is recorded
+only as diagnostic evidence; it cannot affect any quality target or render scale.
+Targets are const members, preventing the removed controller from mutating them.
+
+Ultra requests native factors 1.00/1.00 on desktop and VR, without any sub-native
+request path, and opts Camera.main out of dynamic resolution. Both flags/factors
+are reasserted on the existing 500 ms drift timer, including scene changes.
+Camera references use the existing bounded GC roots; prior camera state is
+restored when switching cameras or leaving Ultra, if the flag is still owned by
+the patch. Scene cache clearing drops the camera before releasing roots. Missing
+camera/resize APIs remain optional and diagnosed; accepted property values still
+do not establish the active renderer's physical output or support an absolute
+claim about external engine/driver behavior between observations.
+
+Fixed targets are MSAA 8, pixel lights 8, shadow distance 300, LOD bias 4, shadows
+All (2), shadow resolution VeryHigh (3), four cascades, forced anisotropic
+filtering (2), mip limit 0, soft particles on and realtime reflection probes on.
+Two additional safe public-property probes request maximumLODLevel 0 (highest
+mesh detail) and billboardsFaceCameraPosition true. Like every quality override,
+these require both getter and setter and successful readback; saved metadata does
+not expose a maximumLODLevel pair or a billboards setter, so neither is advertised
+as a verified live effect. No unverified native offsets, shaders, engine patches
+or texture-memory-budget changes were added to bypass stripped APIs. Existing
+vsync/FPS targets 0/-1 and their conditional restoration are retained. Low/Medium
+keep their native quality callbacks. UiFix hiding and menu behavior is unchanged.
+
+Before/after/periodic effective-value diagnostics remain, now marked
+mode=fixed-native. Missing, throwing and clamped API behavior still retires that
+write path; the patch never chooses a cheaper fallback. Native-factor readback
+and drift detection use a 0.001 tolerance. Settings/pixel realism on the actual
+pipeline remain subject to runtime support, not the presence of a named method.
+
+The current optional includes plus TextFix passed the stubbed C++17 syntax check.
+The extracted-source harness passed fixed targets/readbacks, missing/clamped APIs,
+1,200 frames at simulated 10 FPS without quality degradation, all scale requests
+exactly 1.00, external preset/factor/camera drift repair, camera/pacing restoration,
+scene-cache clearing and no managed calls on the per-frame fast path. Bounded
+hierarchy discovery and formatting/diff checks passed. Windows MSVC packaging,
+physical native rendering, visual realism and live scene/menu regressions remain
+unverified; no FPS improvement or universal effect availability is claimed.

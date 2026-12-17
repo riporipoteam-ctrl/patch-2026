@@ -78,24 +78,22 @@ and `Verbose` to `EnableTracing`. On/off settings accept `true`/`false` or `1`/`
   The log resets each launch and is limited to 1 MiB, so save it before launching again.
 
 The Graphics Quality selector's High option is labelled Ultra. It requests 8x
-MSAA, eight pixel lights, shadow distance 300 and LOD bias 4 where the client
-supports those settings. Sustained slow frames temporarily reduce expensive
-settings, then restore Ultra when headroom returns. Low and Medium retain their
-native behavior; the old `UltraGraphics` INI key is ignored.
+MSAA, eight pixel lights, shadow distance 300 and LOD bias 4, plus the highest
+supported shadow, texture, anisotropic, particle and reflection settings exposed
+by the client. Missing or rejected APIs are logged and skipped.
 
-Portable spatial scaling starts at 65%, 75% or 85% according to reported graphics
-memory. Its adaptive floor is 45%, 50% or 60%, with recovery to 100%; VR keeps native
-scale. This uses frame time, not a GPU timer or DLSS. It needs a compatible render
-pipeline: an available API or accepted scale factor alone does not prove pixels
-were scaled. Missing/ignored APIs are logged and skipped. Display resolution is
-unchanged; screen-space overlay UI can remain native, while world/camera UI still
-needs in-game verification. Ultra requests uncapped FPS and disables vsync; tearing
-can occur depending on the display/driver. Leaving Ultra restores its pacing
-overrides where possible.
+Ultra is fixed at **native 100% render scale**. It never reduces quality or
+resolution in response to slow frames; adaptive scaling and performance tiers
+have been removed. The main camera opts out of dynamic resolution while Ultra is
+active. Low and Medium retain their native quality behavior; the old
+`UltraGraphics` INI key is ignored.
 
-The log records effective settings before/after Ultra, periodic readbacks, scale
-changes, unavailable APIs and performance tiers. Use these diagnostics to verify
-actual effects on your machine; higher settings do not guarantee higher FPS.
+Ultra requests uncapped FPS and disables vsync; tearing can occur depending on
+the display/driver. Leaving Ultra restores its pacing and camera overrides where
+possible. The log records effective settings before/after Ultra, periodic
+readbacks, native scale and unavailable APIs. Supported settings are reasserted
+after drift or scene changes. Visual effects still depend on the active render
+pipeline and need in-game verification.
 To troubleshoot optional UI changes, set `FLUXREC_DISABLE_UIFIX=1` or
 `FLUXREC_DISABLE_ULTRA=1` in the launch environment and restart the client.
 
