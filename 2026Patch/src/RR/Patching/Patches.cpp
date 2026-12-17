@@ -756,7 +756,7 @@ namespace RR::Patches {
             std::string value;
             RR::Config::Url url;
             if (StringUtf8(text, value) && RR::Config::ParseUrl(value, url)) {
-                const bool provider = url.scheme == "https" && url.host == "api.openai.com";
+                const bool provider = (url.scheme == "https" || url.scheme == "wss") && url.host == "api.openai.com";
                 const bool defaultTlsPort = url.port.empty() || url.port == "443";
                 const bool realtimeRoute = url.authorityEnd == value.size() ||
                                            value[url.authorityEnd] == '?' ||
@@ -766,7 +766,7 @@ namespace RR::Patches {
                     Log("[Roomie] realtime URI observed explicit_tls_port=%d route_match=%d",
                         url.port.empty() ? 0 : 1, realtimeRoute ? 1 : 0);
                 }
-                if (!provider || !defaultTlsPort || !realtimeRoute) {
+                if (!provider || !defaultTlsPort || !realtimeRoute || networkConfig.roomieRealtimeHost.empty()) {
                     roomieUriCtorOriginal(instance, text, method);
                     return;
                 }
