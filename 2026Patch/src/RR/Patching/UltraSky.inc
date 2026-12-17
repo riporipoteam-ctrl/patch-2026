@@ -234,11 +234,11 @@ namespace Themes {
             const float camY = inner + camH;
             float cIn[3] = {0.f, 0.f, 0.f}, cOut[3] = {0.f, 0.f, 0.f};
             if (dy >= 0.f) {
-                float far = std::sqrt(outer2 + dy * dy - inner) - inner * dy;
+                float farDist = std::sqrt(outer2 + dy * dy - inner) - inner * dy;
                 float depth = std::exp(sScaleOver * (-camH));
                 float startAngle = dy * camY / camY;
                 float startOffset = depth * SkyPScale(startAngle);
-                float sampleLength = far * 0.5f;
+                float sampleLength = farDist * 0.5f;
                 float scaledLength = sampleLength * sScale;
                 float sx = dx * sampleLength, sy = dy * sampleLength, sz = dz * sampleLength;
                 float px = sx * 0.5f, py = camY + sy * 0.5f, pz = sz * 0.5f;
@@ -268,8 +268,8 @@ namespace Themes {
                 }
             } else {
                 float minD = dy < -0.001f ? dy : -0.001f;
-                float far = (-camH) / minD;
-                float posX = dx * far, posY = camY + dy * far, posZ = dz * far;
+                float farDist = (-camH) / minD;
+                float posX = dx * farDist, posY = camY + dy * farDist, posZ = dz * farDist;
                 float depth = std::exp((-camH) * 4.f);
                 float cameraAngle = -(dx * posX + dy * posY + dz * posZ);
                 float lightAngle = L[0] * posX + L[1] * posY + L[2] * posZ;
@@ -277,7 +277,7 @@ namespace Themes {
                 float lightScale = SkyPScale(lightAngle);
                 float cameraOffset = depth * cameraScale;
                 float temp = lightScale + cameraScale;
-                float sampleLength = far * 0.5f;
+                float sampleLength = farDist * 0.5f;
                 float scaledLength = sampleLength * sScale;
                 float px = dx * sampleLength * 0.5f;
                 float py = camY + dy * sampleLength * 0.5f;
