@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       script:
-        description: base64 python script to run in repo root
+        description: python script to run in repo root
         required: true
       message:
         description: commit message
@@ -31,11 +31,13 @@ jobs:
           git config user.email "ripo.ripoteam@gmail.com"
       - name: Run script
         env:
-          SCRIPT_B64: ${{ inputs.script }}
+          SCRIPT: ${{ inputs.script }}
         run: |
           set -e
-          printf '%s' "$SCRIPT_B64" | base64 -d > /tmp/script.py
-          python3 /tmp/script.py | tee /tmp/out.txt
+          python3 - <<'PYEOF' | tee /tmp/out.txt
+          import os
+          exec(os.environ['SCRIPT'])
+          PYEOF
           cp /tmp/out.txt DEV_RESULTS.txt
       - name: Commit and push
         run: |
