@@ -1,0 +1,28 @@
+name: One-off ultra sky edit
+
+on:
+  push:
+    paths:
+      - '.github/oneoff-trigger'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  edit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply edits
+        run: python3 .github/oneoff_ultra_edit.py
+      - name: Commit and push
+        run: |
+          git config user.name "riporipoteam-ctrl"
+          git config user.email "ripo.ripoteam@gmail.com"
+          git add -A
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Ultra: 1.5x supersampling, vsync fix, volumetric cloud sky on Ultra only"
+          git push
