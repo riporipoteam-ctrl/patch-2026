@@ -2118,7 +2118,7 @@ namespace TextFix {
                     bool limitedShowing = limitedLabel && Alive(limitedLabel) &&
                                           IsActive(GameObjectOf(limitedLabel), mActiveInHierarchy);
                     bool redirect = limitedShowing && nowTick - lastRedirectTick >= 1000;
-                    if (active && (!dailyClickedThisOpen || redirect)) {
+                    if (active && redirect) {
                         dailyClickedThisOpen = true;
                         if (redirect) {
                             lastRedirectTick = nowTick;
