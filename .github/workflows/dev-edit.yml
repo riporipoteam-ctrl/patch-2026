@@ -1,0 +1,49 @@
+name: Dev edit (agent helper)
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: base64 python script to run in repo root
+        required: true
+      message:
+        description: commit message
+        required: false
+        default: agent edit
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  edit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Prepare branch
+        run: |
+          git fetch origin work/next || true
+          if git show-ref --verify --quiet refs/remotes/origin/work/next; then
+            git checkout -B work/next origin/work/next
+          else
+            git checkout -B work/next
+          fi
+          git config user.name "riporipoteam-ctrl"
+          git config user.email "ripo.ripoteam@gmail.com"
+      - name: Run script
+        env:
+          SCRIPT_B64: ${{ inputs.script }}
+        run: |
+          set -e
+          printf '%s' "$SCRIPT_B64" | base64 -d > /tmp/script.py
+          python3 /tmp/script.py | tee /tmp/out.txt
+          cp /tmp/out.txt DEV_RESULTS.txt
+      - name: Commit and push
+        run: |
+          git add -A
+          git commit -m "${{ inputs.message }}" || echo "no changes"
+          git push origin HEAD:work/next --force
+      - name: Ensure PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr list --head work/next --json number -q '.[0].number' | grep -q . || gh pr create --head work/next --base main --title "Agent fixes: next patch" --body "Automated patch work"
