@@ -45,6 +45,8 @@ namespace Themes {
         struct SkyProcedural {
             float skyTint[3];
             float ground[3];
+            float horizon[3];
+            float warm[3];
             float atmosphere;
             float exposure;
             float sunSize;
@@ -109,246 +111,127 @@ namespace Themes {
 
         // ---- volumetric cloud model (metres, spherical cloud shell) ----------
         static const float skyEarthR = 6371000.f;
-        static const float skyCloudBase = 850.f;
-        static const float skyCloudTop = 2600.f;
+        static const float skyCloudBase = 800.f;
+        static const float skyCloudTop = 3400.f;
         static float skySunX = 0.4468f, skySunY = 0.3345f, skySunZ = 0.8297f;
 
         static float SkyDensity(float px, float py, float pz) {
-            float hfrac = (py - skyCloudBase) / (skyCloudTop - skyCloudBase);
-            if (hfrac <= 0.f || hfrac >= 1.f) {
+            float hf = (py - skyCloudBase) / (skyCloudTop - skyCloudBase);
+            if (hf <= 0.f || hf >= 1.f) {
                 return 0.f;
             }
-            float cover = SkyFbm(px * 0.00011f + 3.1f, 7.3f, pz * 0.00011f + 1.9f, 3);
-            float coverMask = SkySmooth(0.34f, 0.51f, cover);
-            if (coverMask <= 0.001f) {
+            float cover = SkyFbm(px * 0.00022f + 3.1f, 7.3f, pz * 0.00022f + 1.9f, 3);
+            float cm = SkySmooth(0.52f, 0.63f, cover);
+            if (cm <= 0.001f) {
                 return 0.f;
             }
-            float profile = SkySmooth(0.f, 0.16f, hfrac) * SkySmooth(1.f, 0.46f, hfrac);
-            float base = SkyFbm(px * 0.00050f, py * 0.00070f, pz * 0.00050f, 4);
-            float detail = SkyFbm(px * 0.0020f, py * 0.0023f, pz * 0.0020f, 3);
-            float shape = base * 0.68f + detail * 0.32f;
-            float d = (shape * coverMask * 3.40f - 0.80f) * profile;
-            return SkyClamp01(d);
+            float shape = SkyFbm(px * 0.00060f, py * 0.00075f, pz * 0.00060f, 3);
+            float detail = SkyFbm(px * 0.0020f, py * 0.0023f + 4.f, pz * 0.0020f, 2);
+            float prof = SkySmooth(0.f, 0.08f, hf) * (1.f - SkySmooth(0.55f, 1.f, hf));
+            float sh = shape * 0.75f + detail * 0.25f;
+            float d = cm * SkySmooth(0.45f, 0.68f, sh) * prof;
+            return SkyClamp01(d * 2.0f);
         }
-        static void SkyCloudColor(float dx, float dy, float dz, float& outR, float& outG, float& outB,
-                                  float& outA) {
-            outR = outG = outB = outA = 0.f;
-            if (dy <= 0.004f) {
-                return;
-            }
-            float b = dy * skyEarthR;
-            float disc0 = b * b + 2.f * skyEarthR * skyCloudBase;
-            float disc1 = b * b + 2.f * skyEarthR * skyCloudTop;
-            float t0 = -b + std::sqrt(disc0 > 0.f ? disc0 : 0.f);
-            float t1 = -b + std::sqrt(disc1 > 0.f ? disc1 : 0.f);
-            if (t1 > 90000.f) {
-                t1 = 90000.f;
+
+        // March the volumetric clouds for one sky direction and composite them over the
+        // palette sky. Values are final display colours (0..1), no extra tone map stage.
+        static void SkyCloudApply(float dx, float dy, float dz, const SkyProcedural& p, float& r,
+                                  float& g, float& b) {
+            const float earthR = 6371000.f;
+            float sx = p.sunDir[0], sy = p.sunDir[1], sz = p.sunDir[2];
+            float bb = dy * earthR;
+            float disc0 = bb * bb + 2.f * earthR * skyCloudBase;
+            float disc1 = bb * bb + 2.f * earthR * skyCloudTop;
+            float t0 = -bb + std::sqrt(disc0 > 0.f ? disc0 : 0.f);
+            float t1 = -bb + std::sqrt(disc1 > 0.f ? disc1 : 0.f);
+            if (t1 > 30000.f) {
+                t1 = 30000.f;
             }
             if (!(t1 > t0)) {
                 return;
             }
-            const int steps = 14;
+            const int steps = 32;
             float dt = (t1 - t0) / float(steps);
-            float cosSun = dx * skySunX + dy * skySunY + dz * skySunZ;
+            float cosSun = dx * sx + dy * sy + dz * sz;
             if (cosSun < 0.f) {
                 cosSun = 0.f;
             }
-            const float g = 0.72f;
-            float denom = 1.f + g * g - 2.f * g * cosSun;
-            float phase = (1.f - g * g) / (denom * std::sqrt(denom));
-            float sunPhase = 0.34f + 0.92f * phase;
-            if (sunPhase > 3.1f) {
-                sunPhase = 3.1f;
+            const float gph = 0.5f;
+            float den = 1.f + gph * gph - 2.f * gph * cosSun;
+            float ph = (1.f - gph * gph) / (den * std::sqrt(den));
+            float sunPhase = 0.5f + 0.6f * ph;
+            if (sunPhase > 1.8f) {
+                sunPhase = 1.8f;
             }
-            float jitter = SkyHash(int(dx * 8191.f) & 1023, int(dy * 8191.f) & 1023, 17);
-            float t = t0 + dt * jitter;
+            float jit = SkyHash(int(dx * 8191.f) & 1023, int(dy * 8191.f) & 1023, 17);
+            float tt = t0 + dt * jit;
             float trans = 1.f;
             float accR = 0.f, accG = 0.f, accB = 0.f;
-            const float lightDist[3] = {180.f, 480.f, 950.f};
-            for (int i = 0; i < steps; ++i, t += dt) {
-                float px = dx * t, pz = dz * t;
-                float py = dy * t + (t * t) / (2.f * skyEarthR);
+            for (int i = 0; i < steps; ++i, tt += dt) {
+                float px = dx * tt, pz = dz * tt;
+                float py = dy * tt + (tt * tt) / (2.f * earthR);
                 float dens = SkyDensity(px, py, pz);
                 if (dens <= 0.004f) {
                     continue;
                 }
                 float tau = 0.f;
-                for (int j = 0; j < 3; ++j) {
+                const float lightDist[4] = {140.f, 340.f, 760.f, 1500.f};
+                for (int j = 0; j < 4; ++j) {
                     float q = lightDist[j];
-                    tau += SkyDensity(px + skySunX * q, py + skySunY * q, pz + skySunZ * q);
+                    tau += SkyDensity(px + sx * q, py + sy * q, pz + sz * q);
                 }
-                float sunT = std::exp(-tau * 1.15f);
-                float hfrac = (py - skyCloudBase) / (skyCloudTop - skyCloudBase);
-                float amb = 0.17f + 0.20f * SkyClamp01(hfrac);
-                float lit = sunT * (2.70f * sunPhase) + amb;
-                float rr = lit * 1.00f + 0.025f;
-                float gg = lit * 0.98f + 0.040f;
-                float bb = lit * 0.95f + 0.070f;
-                float stepT = std::exp(-dens * dt * 0.0014f);
-                float alpha = 1.f - stepT;
-                accR += trans * alpha * rr;
-                accG += trans * alpha * gg;
-                accB += trans * alpha * bb;
-                trans *= stepT;
-                if (trans < 0.03f) {
+                float sunT = std::exp(-tau * 0.75f);
+                float hf = (py - skyCloudBase) / (skyCloudTop - skyCloudBase);
+                if (hf < 0.f) {
+                    hf = 0.f;
+                } else if (hf > 1.f) {
+                    hf = 1.f;
+                }
+                float amb = 0.50f + 0.20f * hf;
+                float lit = sunT * sunPhase * 2.3f;
+                float ar = amb * 0.72f + 0.06f;
+                float ag = amb * 0.82f + 0.07f;
+                float ab = amb * 1.00f + 0.10f;
+                float st = std::exp(-dens * dt * 0.0011f);
+                float alpha = 1.f - st;
+                float w = trans * alpha;
+                accR += w * (lit * p.lightCol[0] + ar);
+                accG += w * (lit * p.lightCol[1] + ag);
+                accB += w * (lit * p.lightCol[2] + ab);
+                trans *= st;
+                if (trans < 0.02f) {
                     break;
                 }
             }
-            outA = 1.f - trans;
-            outR = accR;
-            outG = accG;
-            outB = accB;
+            float a = 1.f - trans;
+            if (a > 0.002f) {
+                float cr = 1.f - std::exp(-accR * 1.05f);
+                float cg = 1.f - std::exp(-accG * 1.05f);
+                float cb = 1.f - std::exp(-accB * 1.05f);
+                cr /= a;
+                cg /= a;
+                cb /= a;
+                if (cr > 1.f) {
+                    cr = 1.f;
+                }
+                if (cg > 1.f) {
+                    cg = 1.f;
+                }
+                if (cb > 1.f) {
+                    cb = 1.f;
+                }
+                float tm = (t0 + t1) * 0.5f;
+                float fog = 1.f - std::exp(-tm / 45000.f);
+                cr = SkyMix(cr, p.horizon[0], fog * 0.6f);
+                cg = SkyMix(cg, p.horizon[1], fog * 0.6f);
+                cb = SkyMix(cb, p.horizon[2], fog * 0.6f);
+                a *= 0.97f;
+                r = r * (1.f - a) + cr * a;
+                g = g * (1.f - a) + cg * a;
+                b = b * (1.f - a) + cb * a;
+            }
         }
 
-        // ---- stock Skybox/Procedural bake (Unity built-in shader math) -------
-        static inline float SkyPScale(float inCos) {
-            float x = 1.f - inCos;
-            return 0.25f *
-                   std::exp(-0.00287f + x * (0.459f + x * (3.83f + x * (-6.80f + x * 5.25f))));
-        }
-        static void SkyProceduralColor(float dx, float dy, float dz, const SkyProcedural& p,
-                                       float& outR, float& outG, float& outB) {
-            float tintGamma[3];
-            const float defW[3] = {0.65f, 0.57f, 0.475f};
-            float invW[3];
-            for (int c = 0; c < 3; ++c) {
-                tintGamma[c] = std::pow(p.skyTint[c] > 0.f ? p.skyTint[c] : 0.f, 1.f / 2.2f);
-                float w = (defW[c] - 0.15f) + 0.30f * (1.f - tintGamma[c]);
-                if (w < 0.05f) {
-                    w = 0.05f;
-                }
-                invW[c] = 1.f / std::pow(w, 4.f);
-            }
-            float kR = 0.0025f * std::pow(p.atmosphere > 0.f ? p.atmosphere : 0.f, 2.5f);
-            float kKrESun = kR * 20.f;
-            float kKr4PI = kR * 4.f * skyPi;
-            const float kKmESun = 0.02f;
-            const float kKm4PI = 0.001f * 4.f * skyPi;
-            const float outer = 1.025f;
-            const float inner = 1.f;
-            const float outer2 = outer * outer;
-            const float camH = 0.0001f;
-            const float sScale = 40.f;
-            const float sScaleOver = 160.f;
-            const float* L = p.sunDir;
-            const float camY = inner + camH;
-            float cIn[3] = {0.f, 0.f, 0.f}, cOut[3] = {0.f, 0.f, 0.f};
-            if (dy >= 0.f) {
-                float farDist = std::sqrt(outer2 + dy * dy - inner) - inner * dy;
-                float depth = std::exp(sScaleOver * (-camH));
-                float startAngle = dy * camY / camY;
-                float startOffset = depth * SkyPScale(startAngle);
-                float sampleLength = farDist * 0.5f;
-                float scaledLength = sampleLength * sScale;
-                float sx = dx * sampleLength, sy = dy * sampleLength, sz = dz * sampleLength;
-                float px = sx * 0.5f, py = camY + sy * 0.5f, pz = sz * 0.5f;
-                float front[3] = {0.f, 0.f, 0.f};
-                for (int i = 0; i < 2; ++i) {
-                    float h = std::sqrt(px * px + py * py + pz * pz);
-                    depth = std::exp(sScaleOver * (inner - h));
-                    float lightAngle = (L[0] * px + L[1] * py + L[2] * pz) / h;
-                    float cameraAngle = (dx * px + dy * py + dz * pz) / h;
-                    float scatter = startOffset + depth * (SkyPScale(lightAngle) - SkyPScale(cameraAngle));
-                    if (scatter < 0.f) {
-                        scatter = 0.f;
-                    } else if (scatter > 50.f) {
-                        scatter = 50.f;
-                    }
-                    for (int c = 0; c < 3; ++c) {
-                        float att = std::exp(-scatter * (invW[c] * kKr4PI + kKm4PI));
-                        front[c] += att * (depth * scaledLength);
-                    }
-                    px += sx;
-                    py += sy;
-                    pz += sz;
-                }
-                for (int c = 0; c < 3; ++c) {
-                    cIn[c] = front[c] * (invW[c] * kKrESun);
-                    cOut[c] = front[c] * kKmESun;
-                }
-            } else {
-                float minD = dy < -0.001f ? dy : -0.001f;
-                float farDist = (-camH) / minD;
-                float posX = dx * farDist, posY = camY + dy * farDist, posZ = dz * farDist;
-                float depth = std::exp((-camH) * 4.f);
-                float cameraAngle = -(dx * posX + dy * posY + dz * posZ);
-                float lightAngle = L[0] * posX + L[1] * posY + L[2] * posZ;
-                float cameraScale = SkyPScale(cameraAngle);
-                float lightScale = SkyPScale(lightAngle);
-                float cameraOffset = depth * cameraScale;
-                float temp = lightScale + cameraScale;
-                float sampleLength = farDist * 0.5f;
-                float scaledLength = sampleLength * sScale;
-                float px = dx * sampleLength * 0.5f;
-                float py = camY + dy * sampleLength * 0.5f;
-                float pz = dz * sampleLength * 0.5f;
-                float h = std::sqrt(px * px + py * py + pz * pz);
-                depth = std::exp(sScaleOver * (inner - h));
-                float scatter = depth * temp - cameraOffset;
-                if (scatter < 0.f) {
-                    scatter = 0.f;
-                } else if (scatter > 50.f) {
-                    scatter = 50.f;
-                }
-                for (int c = 0; c < 3; ++c) {
-                    float att = std::exp(-scatter * (invW[c] * kKr4PI + kKm4PI));
-                    cIn[c] = att * (depth * scaledLength) * (invW[c] * kKrESun + kKmESun);
-                    cOut[c] = att < 0.f ? 0.f : (att > 1.f ? 1.f : att);
-                }
-            }
-            float eyeCos = L[0] * dx + L[1] * dy + L[2] * dz;
-            float rayleigh = 0.75f + 0.75f * eyeCos * eyeCos;
-            float skyCol[3], groundCol[3], col[3];
-            for (int c = 0; c < 3; ++c) {
-                skyCol[c] = p.exposure * (cIn[c] * rayleigh);
-                groundCol[c] = p.exposure * (cIn[c] + p.ground[c] * cOut[c]);
-            }
-            float yv = (-dy) / 0.02f;
-            float blend = SkyClamp01(yv);
-            for (int c = 0; c < 3; ++c) {
-                col[c] = skyCol[c] * (1.f - blend) + groundCol[c] * blend;
-            }
-            if (p.sunDisk > 0.5f && yv < 0.f) {
-                float lcLen = std::sqrt(p.lightCol[0] * p.lightCol[0] + p.lightCol[1] * p.lightCol[1] +
-                                        p.lightCol[2] * p.lightCol[2]);
-                float li = lcLen < 0.25f ? 0.25f : (lcLen > 1.f ? 1.f : lcLen);
-                float atten = 0.f;
-                if (p.sunDisk < 1.5f) {
-                    float ddx = L[0] - dx, ddy = L[1] - dy, ddz = L[2] - dz;
-                    float dist = std::sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
-                    float spot = 1.f - SkySmooth(0.f, p.sunSize > 1e-4f ? p.sunSize : 1e-4f, dist);
-                    atten = spot * spot;
-                    for (int c = 0; c < 3; ++c) {
-                        float sc = 27.f * SkyClamp01(cOut[c] * 8000.f);
-                        col[c] += sc * p.lightCol[c] / li * atten;
-                    }
-                } else {
-                    float dotLD = L[0] * dx + L[1] * dy + L[2] * dz;
-                    if (dotLD < 0.f) {
-                        dotLD = 0.f;
-                    }
-                    float focused = std::pow(dotLD, p.sunConv > 0.1f ? p.sunConv : 0.1f);
-                    float ec = -focused;
-                    float temp = 1.f + 0.9801f - 2.f * (-0.99f) * ec;
-                    if (temp < 1e-4f) {
-                        temp = 1e-4f;
-                    }
-                    float expn = std::pow(p.sunSize > 0.f ? p.sunSize : 0.f, 0.65f) * 10.f;
-                    temp = std::pow(temp, expn);
-                    if (temp < 1e-6f) {
-                        temp = 1e-6f;
-                    }
-                    atten = 1.5f * ((1.f - 0.9801f) / (2.f + 0.9801f)) * (1.f + ec * ec) / temp;
-                    for (int c = 0; c < 3; ++c) {
-                        float sc = 15.f * SkyClamp01(cOut[c]);
-                        col[c] += sc * p.lightCol[c] / li * atten;
-                    }
-                }
-            }
-            outR = col[0];
-            outG = col[1];
-            outB = col[2];
-        }
         static void SkyPixels(std::vector<unsigned char>& pixels, const SkyProcedural& p) {
             pixels.resize(size_t(skyWidth) * size_t(skyHeight) * 4);
             skySunX = p.sunDir[0];
@@ -362,20 +245,34 @@ namespace Themes {
                     float u = (float(x) + 0.5f) / float(skyWidth);
                     float lon = (0.5f - u) * 2.f * skyPi;
                     float dx = cl * std::cos(lon), dy = slat, dz = cl * std::sin(lon);
-                    float r, g, b;
-                    SkyProceduralColor(dx, dy, dz, p, r, g, b);
-                    if (dy > 0.004f) {
-                        float cr = 0.f, cg = 0.f, cb = 0.f, ca = 0.f;
-                        SkyCloudColor(dx, dy, dz, cr, cg, cb, ca);
-                        if (ca > 0.001f) {
-                            r = r * (1.f - ca) + cr;
-                            g = g * (1.f - ca) + cg;
-                            b = b * (1.f - ca) + cb;
-                        }
+                    float dypos = dy > 0.f ? dy : 0.f;
+                    float t = std::pow(SkyClamp01(dypos / 0.65f), 0.65f);
+                    float r = SkyMix(p.horizon[0], p.skyTint[0], t);
+                    float g = SkyMix(p.horizon[1], p.skyTint[1], t);
+                    float b = SkyMix(p.horizon[2], p.skyTint[2], t);
+                    float wb = std::exp(-dypos * 9.f);
+                    r = SkyMix(r, p.warm[0], 0.55f * wb);
+                    g = SkyMix(g, p.warm[1], 0.55f * wb);
+                    b = SkyMix(b, p.warm[2], 0.55f * wb);
+                    float dot = dx * p.sunDir[0] + dy * p.sunDir[1] + dz * p.sunDir[2];
+                    if (dot < 0.f) {
+                        dot = 0.f;
                     }
-                    r = std::pow(SkyTone(r), 1.f / 2.2f);
-                    g = std::pow(SkyTone(g), 1.f / 2.2f);
-                    b = std::pow(SkyTone(b), 1.f / 2.2f);
+                    float glow = std::pow(dot, 24.f) * 0.55f + std::pow(dot, 200.f) * 1.2f;
+                    if (glow > 1.2f) {
+                        glow = 1.2f;
+                    }
+                    r += glow * p.lightCol[0] * 0.55f;
+                    g += glow * p.lightCol[1] * 0.55f;
+                    b += glow * p.lightCol[2] * 0.55f;
+                    if (dy <= 0.f) {
+                        float t2 = SkyClamp01(-dy / 0.3f);
+                        r = SkyMix(r, p.ground[0], t2);
+                        g = SkyMix(g, p.ground[1], t2);
+                        b = SkyMix(b, p.ground[2], t2);
+                    } else if (dy > 0.004f) {
+                        SkyCloudApply(dx, dy, dz, p, r, g, b);
+                    }
                     size_t i = (size_t(y) * size_t(skyWidth) + size_t(x)) * 4;
                     pixels[i + 0] = (unsigned char)(SkyClamp01(r) * 255.f + 0.5f);
                     pixels[i + 1] = (unsigned char)(SkyClamp01(g) * 255.f + 0.5f);
@@ -524,68 +421,65 @@ namespace Themes {
         }
         static bool SkyReadProcedural(void* mat, SkyProcedural& p) {
             std::memset(&p, 0, sizeof(p));
-            p.skyTint[0] = p.skyTint[1] = p.skyTint[2] = 0.214f;
-            p.ground[0] = 0.369f;
-            p.ground[1] = 0.349f;
-            p.ground[2] = 0.341f;
+            // Rec Room's stock sky is a hazy pale-blue daylight sky with a warm horizon glow,
+            // drawn by its own custom skybox shader rather than Unity's Skybox/Procedural.
+            // We bake that look from a fixed palette matching Rec Room's sky and put the
+            // volumetric clouds on top; the stock material is still restored on exit/failure.
+            p.skyTint[0] = 0.63f;
+            p.skyTint[1] = 0.72f;
+            p.skyTint[2] = 0.79f;
+            p.horizon[0] = 0.88f;
+            p.horizon[1] = 0.90f;
+            p.horizon[2] = 0.87f;
+            p.warm[0] = 1.00f;
+            p.warm[1] = 0.93f;
+            p.warm[2] = 0.76f;
+            p.ground[0] = 0.50f;
+            p.ground[1] = 0.56f;
+            p.ground[2] = 0.50f;
             p.atmosphere = 1.f;
-            p.exposure = 1.3f;
-            p.sunSize = 0.04f;
-            p.sunConv = 5.f;
-            p.sunDisk = 2.f;
+            p.exposure = 1.f;
             p.sunDir[0] = 0.4468f;
             p.sunDir[1] = 0.3345f;
             p.sunDir[2] = 0.8297f;
             p.lightCol[0] = 1.f;
             p.lightCol[1] = 0.95f;
             p.lightCol[2] = 0.85f;
-            if (!skyGetShader || !skyGetName) {
-                return false;
-            }
-            bool ok = false;
-            void* shader = Call(skyGetShader, mat, {}, &ok);
-            if (!ok || !shader) {
-                Log("[UltraSky] skybox material has no shader; leaving stock sky alone");
-                return false;
-            }
-            bool nok = false;
-            void* name = Call(skyGetName, shader, {}, &nok);
-            char buf[96];
-            SkyNameAscii(nok ? name : nullptr, buf, sizeof(buf));
-            bool proc = nok && StrEq(name, L"Skybox/Procedural");
-            Log("[UltraSky] skybox shader=\"%s\" procedural=%d", buf, proc ? 1 : 0);
-            if (!proc) {
-                return false;
-            }
-            SkyGetColorProp(mat, "_SkyTint", p.skyTint);
-            SkyGetColorProp(mat, "_GroundColor", p.ground);
-            SkyGetFloatProp(mat, "_AtmosphereThickness", p.atmosphere);
-            SkyGetFloatProp(mat, "_Exposure", p.exposure);
-            SkyGetFloatProp(mat, "_SunSize", p.sunSize);
-            SkyGetFloatProp(mat, "_SunSizeConvergence", p.sunConv);
-            SkyGetFloatProp(mat, "_SunDisk", p.sunDisk);
-            if (p.atmosphere < 0.f) {
-                p.atmosphere = 0.f;
-            } else if (p.atmosphere > 5.f) {
-                p.atmosphere = 5.f;
-            }
-            if (p.sunConv < 1.f) {
-                p.sunConv = 1.f;
-            } else if (p.sunConv > 10.f) {
-                p.sunConv = 10.f;
-            }
-            if (p.sunSize < 0.f) {
-                p.sunSize = 0.f;
-            } else if (p.sunSize > 1.f) {
-                p.sunSize = 1.f;
+            if (skyGetShader && skyGetName) {
+                bool ok = false;
+                void* shader = Call(skyGetShader, mat, {}, &ok);
+                if (ok && shader) {
+                    bool nok = false;
+                    void* name = Call(skyGetName, shader, {}, &nok);
+                    char buf[96];
+                    SkyNameAscii(nok ? name : nullptr, buf, sizeof(buf));
+                    Log("[UltraSky] stock skybox shader=\"%s\"; baking Rec Room sky + "
+                        "volumetric clouds",
+                        buf);
+                }
             }
             SkyReadSun(p);
-            Log("[UltraSky] procedural sky tint=%.3f,%.3f,%.3f ground=%.3f,%.3f,%.3f atm=%.2f "
-                "exp=%.2f sun=%.2f/%.2f disk=%.0f",
-                p.skyTint[0], p.skyTint[1], p.skyTint[2], p.ground[0], p.ground[1], p.ground[2],
-                p.atmosphere, p.exposure, p.sunSize, p.sunConv, p.sunDisk);
+            float mx = p.lightCol[0];
+            if (p.lightCol[1] > mx) {
+                mx = p.lightCol[1];
+            }
+            if (p.lightCol[2] > mx) {
+                mx = p.lightCol[2];
+            }
+            if (mx > 0.001f) {
+                p.lightCol[0] /= mx;
+                p.lightCol[1] /= mx;
+                p.lightCol[2] /= mx;
+            } else {
+                p.lightCol[0] = 1.f;
+                p.lightCol[1] = 0.95f;
+                p.lightCol[2] = 0.85f;
+            }
+            Log("[UltraSky] sky palette + volumetric clouds prepared (sun=%.2f,%.2f,%.2f)",
+                p.sunDir[0], p.sunDir[1], p.sunDir[2]);
             return true;
         }
+
         static bool SkyResolve() {
             if (skyResolved) {
                 return !skyUnavailable;
