@@ -1,90 +1,599 @@
-=== ./README.md (110 lines, 3 hits) ===
-38: settings of the supplied INI and set `VoiceKeyXml` if your operator requires it.
-41: `SuppressDuidMismatch`, `EnableTracing` and `VoiceKeyXml` keep their 2025 names
-52: | `VoiceKeyXml` | Your operator's RSA **public** key, on one line, containing only `Modulus` and `Exponent`. Blank keeps the client's key. Never enter a private key. |
-=== ./2026patch.ini (72 lines, 6 hits) ===
+=== 2026patch.ini 1-100 ===
+1: ; Rec Room 2026 patch configuration for client 20260323.14 only.
+2: ; Keep this file beside 2026patch.dll. Edit settings before launching the game.
+3: ; Changes take effect on the next launch.
+4: ; No server address or key is included. Use the details from your server operator.
+5: ; Missing/blank overrides keep the client's existing connection details.
+6: ; Lines starting with a semicolon are notes. Keep each setting on one line.
+7: ; Keys shared with 2025patch.ini (ApiHost, SuppressDuidMismatch, EnableTracing,
 8: ; VoiceKeyXml) keep their names and meaning; other 2025 keys are ignored here.
+9: 
+10: [config]
+11: 
+12: ; Backend host. Bare host name -- no scheme, no path. Example: ns.example.com
+13: ; ApiHost rewrites ns.rec.net in the game's discovery requests; discovery supplies
+14: ; the other service URLs (API, authentication, notifications, images, etc.).
+15: ; A port (localhost:8080) or a full origin (http://localhost:8080) is also accepted;
+16: ; without a scheme the request keeps its own. No trailing slash, path or query.
+17: ; Leave it EMPTY to leave the client's discovery URL unchanged.
+18: ApiHost=
+19: 
+20: ; Service domain, without a scheme, path or port. Example: example.com
+21: ; When ApiHost is set too, its host must be this domain or a subdomain of it.
+22: ; Certificate compatibility checks and API cache fixes apply to this domain
+23: ; and its subdomains. It must cover the service hosts returned by discovery.
+24: ; Missing/blank disables domain-based overrides; client service URLs stay intact.
+25: ServerDomain=
+26: 
+27: ; Previous backend domain whose service URLs were cached by the client.
+28: ; Example: old.example.org rewrites api.old.example.org to api.example.com
+29: ; when ServerDomain=example.com. Service prefixes and ports are retained.
+30: ; Already-current URLs are left alone. Requires ServerDomain; blank disables it.
+31: CachedServerDomain=
+32: 
 33: ; Optional Roomie realtime origin host. Leave blank until its handshake is supported.
 34: RoomieRealtimeHost=
+35: 
+36: ; true = bypass the legacy certificate pin check for ServerDomain/subdomains only.
+37: ; Other hosts retain their original certificate policy. false = keep native checks.
+38: ; Default true provides compatibility with custom backend certificates.
+39: DisableCertificatePinning=true
+40: 
+41: ; true = accept images not signed by the retired official image service.
+42: ; This setting applies to all images checked by the patch.
+43: ; false = keep original image signature checks. Default: true.
+44: AllowUnsignedImages=true
+45: 
+46: ; Default: 0 = keep original client screen-sharing presets. Set 1-60 for a target FPS.
+47: ; Adaptive throttling and waiting for earlier frames can lower the delivered rate.
+48: ; Higher values require more upload bandwidth; resolution/quality are unchanged.
+49: FramesPerSecond=0
+50: 
+51: ; Force the device-id (DUID) mismatch check to false. Fixes the launch / Create Account
+52: ; hang on a machine with a corrupt stored device id; a no-op on healthy machines.
+53: ; Default: true. Same setting as in 2025patch.ini.
+54: SuppressDuidMismatch=true
+55: 
+56: ; false = startup, connection state and failures only (default).
+57: ; true = extra HTTP/hook diagnostics for troubleshooting; turn off after testing.
+58: ; Log: 2026patch.log beside the DLL. Reset each launch, capped at 1 MiB.
+59: ; HTTP paths, queries, headers and image contents are not logged.
+60: EnableTracing=false
+61: 
 62: ; Voice (Tachyon) RSA PUBLIC key, .NET <RSAKeyValue> XML on ONE line. Never put a
+63: ; private key here.
+64: ; Format: <RSAKeyValue><Modulus>BASE64_MODULUS</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>
+65: ; Obtain the public key from your server operator. Only Modulus and Exponent
+66: ; fields are allowed. The matching private key stays on the Tachyon server.
 67: ; EMPTY = keep the client's key. The room/voice endpoint always comes from
+68: ; matchmaking; a supplied key applies to that endpoint.
 69: VoiceKeyXml=
-=== ./AGENTS.md (1083 lines, 11 hits) ===
-182: with `ApiHost`, `SuppressDuidMismatch`, `EnableTracing` and `VoiceKeyXml` keeping their 2025 names and
-216: leftover keys in an INI are ignored. `VoiceKeyXml` replaces only the Tachyon RSA
-230: target room `+0x30`, DTO voice address `+0x40` and server ID `+0x48`; the removed
-235: spawn/RPC contracts or voice transport. Keep those backend requirements distinct
-276: Roomie HasNoEnergy `0x2778370` normally selects locomotion-blocking activity 12.
-391: offline branch at `0x9AA4A36` if VoiceConnectionInfo is empty. NetcodeImpl
-397: | Match DTO | VoiceConnectionInfo `+0x40`, VoiceServerId `+0x48`, Experiments `+0x50` |
-824: realtimeReflectionProbes accessors. The previous feature list overstated what
-854: anisotropic filtering (2), mip limit 0, soft particles and realtime probes on.
-917: filtering (2), mip limit 0, soft particles on and realtime reflection probes on.
-999: resolution, cascades, anisotropic filtering, mip limit, soft particles, realtime
-=== ./2026Patch/src/RR/Offsets.h (101 lines, 4 hits) ===
-58: namespace RR::Offsets::RoomieManager {
-60:     inline constexpr uintptr_t CompanionAccess = 0x4C;
-63: namespace RR::Offsets::RoomieTool {
-67: namespace RR::Offsets::RoomieController {
-=== ./2026Patch/src/RR/NetworkConfig.h (252 lines, 3 hits) ===
-99:         std::string apiHost, serverDomain, cachedServerDomain, roomieRealtimeHost;
-121:                    (roomieRealtimeHost.empty() || (Host(roomieRealtimeHost) && !serverDomain.empty() &&
-122:                                                    InDomain(roomieRealtimeHost, serverDomain)));
-=== ./2026Patch/src/RR/Methods.h (144 lines, 1 hits) ===
-128: namespace RR::Methods::Roomie {
-=== ./2026Patch/src/RR/Config.h (136 lines, 8 hits) ===
+70: 
+71: ; Optional Ultra graphics selection; also updated by the in-game radio.
+72: UltraGraphics=0
+=== 2026Patch/src/RR/Config.h 1-136 ===
+1: #pragma once
+2: 
+3: #include <windows.h>
+4: #include <fstream>
+5: #include "NetworkConfig.h"
+6: 
+7: namespace RR::Config {
+8:     // One snapshot feeds both preflight and the DLL. Runtime callbacks copy the
+9:     // values they need; there is no live INI reload while hooks are executing.
+10:     // Zero FPS and false flags are native-behavior defaults when options are absent.
+11:     // SuppressDuidMismatch keeps the 2025 patch's default of true: it changes
+12:     // nothing on machines whose stored device ID already matches.
+13:     struct Settings {
+14:         Network network;
 15:         std::string voiceKeyXml;
+16:         int framesPerSecond = 0;
+17:         bool verbose = false;
+18:         bool suppressDuidMismatch = true;
+19:     };
+20: 
+21:     // Win32 INI reads return the fallback for an absent field. Empty routing
+22:     // values are intentional, not a parse error. Reject truncation before UTF-8
+23:     // conversion so a shortened hostname or RSA key cannot become an override.
+24:     inline bool ReadIni(const std::wstring& path, const wchar_t* name, std::string& value) {
+25:         wchar_t text[4098]{};
+26:         char utf8[16392]{};
+27:         const DWORD length = GetPrivateProfileStringW(L"config", name, L"", text, 4098, path.c_str());
+28:         if (length >= 4097 || !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1, utf8,
+29:                                                    sizeof(utf8), nullptr, nullptr)) {
+30:             return false;
+31:         }
+32:         value = utf8;
+33:         return true;
+34:     }
+35: 
+36:     // Flags use the 2025 patch's spellings (true/false, 1/0, yes/no, on/off).
+37:     // An absent or blank flag keeps the caller's native-behavior default; any
+38:     // other text is rejected instead of being read as a silent false.
+39:     inline bool ReadFlag(const std::wstring& path, const wchar_t* name, bool& value) {
+40:         std::string text;
+41:         if (!ReadIni(path, name, text)) {
+42:             return false;
+43:         }
+44:         text = Lower(text);
+45:         if (text == "true" || text == "1" || text == "yes" || text == "on") {
+46:             value = true;
+47:         } else if (text == "false" || text == "0" || text == "no" || text == "off") {
+48:             value = false;
+49:         } else if (!text.empty()) {
+50:             return false;
+51:         }
+52:         return true;
+53:     }
+54: 
+55:     // The file itself must exist, but ApiHost and ServerDomain can be omitted
+56:     // independently. Validate supplied values before installing any hooks; avoid
+57:     // silently mixing a mistyped operator endpoint with the client's fallback.
+58:     inline bool Load(const std::wstring& path, Settings& settings, std::string& error) {
+59:         if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+60:             error = "2026patch.ini is missing. Place it beside 2026patch.dll.";
+61:             return false;
+62:         }
+63:         // Settings moved to the 2025 patch's single [config] section. A file in
+64:         // the earlier layout would parse and apply nothing, which is
+65:         // indistinguishable from an unconfigured install, so refuse it.
+66:         for (const wchar_t* section : {L"Network", L"ScreenShare", L"Logging"}) {
+67:             wchar_t legacy[8]{};
+68:             if (GetPrivateProfileSectionW(section, legacy, 8, path.c_str())) {
+69:                 error = "2026patch.ini uses the previous section layout. Move every setting under [config]; "
+70:                         "ServerUrl is now ApiHost and Verbose is now EnableTracing.";
+71:                 return false;
+72:             }
+73:         }
+74:         if (!ReadIni(path, L"ApiHost", settings.network.apiHost) ||
+75:             !ReadIni(path, L"ServerDomain", settings.network.serverDomain) ||
+76:             !ReadIni(path, L"CachedServerDomain", settings.network.cachedServerDomain) ||
 77:             !ReadIni(path, L"RoomieRealtimeHost", settings.network.roomieRealtimeHost) ||
 78:             !ReadIni(path, L"VoiceKeyXml", settings.voiceKeyXml)) {
+79:             error = "A configuration setting is too long or contains invalid text.";
+80:             return false;
+81:         }
+82:         settings.network.serverDomain = Lower(settings.network.serverDomain);
+83:         settings.network.cachedServerDomain = Lower(settings.network.cachedServerDomain);
 84:         settings.network.roomieRealtimeHost = Lower(settings.network.roomieRealtimeHost);
+85:         if (!settings.network.Valid()) {
+86:             error = "When supplied, ApiHost must be a host name or HTTP(S) origin and ServerDomain a valid "
+87:                     "service domain covering it.";
+88:             return false;
+89:         }
+90:         if (!ReadFlag(path, L"DisableCertificatePinning", settings.network.disableCertificatePinning) ||
+91:             !ReadFlag(path, L"AllowUnsignedImages", settings.network.allowUnsignedImages) ||
+92:             !ReadFlag(path, L"EnableTracing", settings.verbose) ||
+93:             !ReadFlag(path, L"SuppressDuidMismatch", settings.suppressDuidMismatch)) {
+94:             error = "DisableCertificatePinning, AllowUnsignedImages, EnableTracing and SuppressDuidMismatch "
+95:                     "must be "
+96:                     "true or false.";
+97:             return false;
+98:         }
+99:         settings.framesPerSecond =
+100:             static_cast<int>(GetPrivateProfileIntW(L"config", L"FramesPerSecond", 0, path.c_str()));
+101:         if (settings.framesPerSecond < 0 || settings.framesPerSecond > 60) {
+102:             error = "FramesPerSecond must be between 0 and 60 (0 retains the client presets).";
+103:             return false;
+104:         }
+105:         // The developer launcher override is process-local and applied after the
+106:         // INI. Both injector and client inherit it, so preflight sees exactly
+107:         // the same key as the DLL. A public-key file path is never logged.
+108:         wchar_t keyPath[32768]{};
+109:         const DWORD keyLength = GetEnvironmentVariableW(L"PATCH26_TACHYON_PUBLIC_KEY", keyPath, 32768);
+110:         if (keyLength >= 32768) {
+111:             error = "Public key path is too long.";
+112:             return false;
+113:         }
+114:         if (keyLength) {
+115:             std::ifstream input(keyPath, std::ios::binary);
+116:             char key[4097]{};
+117:             if (!input) {
+118:                 error = "Cannot open the Tachyon public key file.";
+119:                 return false;
+120:             }
+121:             input.read(key, sizeof(key));
 122:             settings.voiceKeyXml.assign(key, static_cast<size_t>(input.gcount()));
 123:             if (settings.voiceKeyXml.empty()) {
+124:                 error = "The public key file is empty.";
+125:                 return false;
+126:             }
+127:         }
+128:         // Private RSA material belongs on the server and is rejected here; the
+129:         // endpoint and server ID always come from matchmaking.
 130:         if (!settings.voiceKeyXml.empty() && !PublicKey(settings.voiceKeyXml)) {
 131:             error = "VoiceKeyXml must contain only public RSA Modulus and Exponent fields.";
-=== ./2026Patch/src/RR/Patching/DevOnly.inc (326 lines, 3 hits) ===
-12:                                               "Timeout 1h", "Ban", "Unban", "Voice Ban 1h", "Remove Voice Ban",
-220:                 case 8: Post("voiceban/set", "{" + u + ",\"duration_minutes\":60}", "@" + selected + " voice banned for 1 hour"); break;
-221:                 case 9: Post("voiceban/set", "{" + u + ",\"duration_minutes\":-1}", "@" + selected + " voice ban removed"); break;
-=== ./2026Patch/src/RR/Patching/Patches.cpp (1242 lines, 50 hits) ===
+132:             return false;
+133:         }
+134:         return true;
+135:     }
+136: }
+=== 2026Patch/src/RR/NetworkConfig.h 80-140 ===
+80:         const auto authority = value.substr(url.authorityStart, url.authorityEnd - url.authorityStart);
+81:         url.port.clear();
+82:         if (authority.find(':') != std::string::npos) {
+83:             return Endpoint(authority, url.host, url.port);
+84:         }
+85:         url.host = Lower(authority);
+86:         return Host(url.host);
+87:     }
+88: 
+89:     // A suffix match alone would include lookalikes such as notexample.com.
+90:     // Require equality or the separating dot; an empty domain grants no scope.
+91:     inline bool InDomain(const std::string& host, const std::string& domain) {
+92:         return !domain.empty() &&
+93:                (host == domain || (host.size() > domain.size() &&
+94:                                    host.compare(host.size() - domain.size(), domain.size(), domain) == 0 &&
+95:                                    host[host.size() - domain.size() - 1] == '.'));
+96:     }
+97: 
+98:     struct Network {
+99:         std::string apiHost, serverDomain, cachedServerDomain, roomieRealtimeHost;
+100:         bool disableCertificatePinning = false;
+101:         bool allowUnsignedImages = false;
+102: 
+103:         // ApiHost shares the 2025 patch's key. A bare host[:port] replaces only
+104:         // the authority, so the request keeps its scheme as it does there; a
+105:         // full http(s) origin replaces the scheme as well.
+106:         bool ApiOrigin() const {
+107:             return apiHost.find("://") != std::string::npos;
+108:         }
+109: 
+110:         bool Valid() const {
+111:             Url url;
+112:             const std::string origin = ApiOrigin() ? apiHost : "https://" + apiHost;
+113:             if (!apiHost.empty() &&
+114:                 (!ParseUrl(origin, url) || (url.scheme != "https" && url.scheme != "http") ||
+115:                  url.authorityEnd != origin.size())) {
+116:                 return false;
+117:             }
+118:             return (serverDomain.empty() || Host(serverDomain)) &&
+119:                    (apiHost.empty() || serverDomain.empty() || InDomain(url.host, serverDomain)) &&
+120:                    (cachedServerDomain.empty() || Host(cachedServerDomain)) &&
+121:                    (roomieRealtimeHost.empty() || (Host(roomieRealtimeHost) && !serverDomain.empty() &&
+122:                                                    InDomain(roomieRealtimeHost, serverDomain)));
+123:         }
+124: 
+125:         // ns.rec.net is the stock client's discovery seam, not an operator
+126:         // default. Replace its origin only when configured. Service discovery
+127:         // still supplies other endpoints; cached-domain migration changes only
+128:         // explicitly recognized old hosts, retaining service prefixes and ports.
+129:         bool Rewrite(std::string& value) const {
+130:             Url url;
+131:             if (!ParseUrl(value, url)) {
+132:                 return false;
+133:             }
+134:             // The 2026 client still requests stock room and user images from
+135:             // img.rec.net. Serve those keys through the maintained image edge;
+136:             // keep the path, query (including signature), and any explicit port.
+137:             if (url.host == "img.rec.net" && (url.scheme == "https" || url.scheme == "http")) {
+138:                 const auto authority =
+139:                     "img.recflare.net" + (url.port.empty() ? std::string() : ":" + url.port);
+140:                 value.replace(url.authorityStart, url.authorityEnd - url.authorityStart, authority);
+=== 2026Patch/src/RR/Offsets.h 45-101 ===
+45: namespace RR::Offsets::ScreenShare {
+46:     inline constexpr uintptr_t PrimaryPreset = 0x80;
+47:     inline constexpr uintptr_t SecondaryPreset = 0x88;
+48: }
+49: 
+50: namespace RR::Offsets::ScreenSharePreset {
+51:     inline constexpr uintptr_t FramesPerSecond = 0x10;
+52: }
+53: 
+54: namespace RR::Offsets::CircuitRegistry {
+55:     inline constexpr uintptr_t Declarations = 0x78;
+56: }
+57: 
+58: namespace RR::Offsets::RoomieManager {
+59:     inline constexpr uintptr_t ConversationAccess = 0x4A;
+60:     inline constexpr uintptr_t CompanionAccess = 0x4C;
+61: }
+62: 
+63: namespace RR::Offsets::RoomieTool {
+64:     inline constexpr uintptr_t Controller = 0x80;
+65: }
+66: 
+67: namespace RR::Offsets::RoomieController {
+68:     inline constexpr uintptr_t Manager = 0x70;
+69: }
+70: 
+71: namespace RR::Offsets::ByteArray {
+72:     inline constexpr uintptr_t Length = 0x18;
+73:     inline constexpr uintptr_t Data = 0x20;
+74: }
+75: 
+76: namespace RR::Offsets::Tachyon {
+77:     inline constexpr uintptr_t RsaProvider = 0x48;
+78: }
+79: 
+80: namespace RR::Offsets::RsaClass {
+81:     inline constexpr uintptr_t ImportXml = 0x208;
+82:     inline constexpr uintptr_t ImportXmlMethod = 0x210;
+83: }
+84: 
+85: namespace RR::Offsets::String {
+86:     inline constexpr uintptr_t Length = 0x10;
+87:     inline constexpr uintptr_t Characters = 0x14;
+88: }
+89: 
+90: namespace RR::Offsets::HTTPRequest {
+91:     inline constexpr uintptr_t Uri = 0x10;
+92:     inline constexpr uintptr_t Response = 0x70;
+93: }
+94: 
+95: namespace RR::Offsets::TlsAuthentication {
+96:     inline constexpr uintptr_t TargetUri = 0x20;
+97: }
+98: 
+99: namespace RR::Offsets::HTTPResponse {
+100:     inline constexpr uintptr_t StatusCode = 0x18;
+101: }
+=== 2026Patch/src/RR/Methods.h 115-144 ===
+115:     inline constexpr uintptr_t FatalQuit = 0x2056EE0;
+116:     inline constexpr uintptr_t ModuleScanDetected = 0x203C270;
+117:     // CheatManager.CheckForDUIDMismatch(out string mismatchedDUID, out string
+118:     // actualDUID) -> bool, an instance method on this build (2025 had one out).
+119:     // The entry is prologue-stolen like HTTP::SendRequest: the live image reads
+120:     // `nop; jmp <thunk outside the module>` and the on-disk bytes are filler.
+121:     inline constexpr uintptr_t CheckForDUIDMismatch = 0x202CC40;
+122: }
+123: 
+124: namespace RR::Methods::Circuits {
+125:     inline constexpr uintptr_t RemoveFunction = 0x114FEB0;
+126: }
+127: 
+128: namespace RR::Methods::Roomie {
+129:     inline constexpr uintptr_t IsInNoCreditMode = 0x14C9290;
+130:     inline constexpr uintptr_t HasNoEnergy = 0x2778370;
+131:     inline constexpr uintptr_t WheelAccess = 0x127D460;
+132:     // Return site, not hook target: restrict the shared getter override to the
+133:     // equipment wheel. The callback must remain noinline for _ReturnAddress.
+134:     inline constexpr uintptr_t WheelAccessReturn = 0x1F99718;
+135: }
+136: 
+137: namespace RR::Methods::Referee {
+138:     // Injector bootstrap slot/instruction and diagnostic fault sites. Use the
+139:     // Referee base, never the GameAssembly base or another client's address table.
+140:     inline constexpr uintptr_t ArenaSlot = 0x6C10858;
+141:     inline constexpr uintptr_t BootstrapInstruction = 0x69839D;
+142:     inline constexpr uintptr_t ObservedFault1 = 0x62BB0B;
+143:     inline constexpr uintptr_t ObservedFault2 = 0x216D035;
+144: }
+=== 2026Patch/src/RR/Patching/Patches.cpp 430-520 ===
+430:                     *reinterpret_cast<float*>(preset + RR::Offsets::ScreenSharePreset::FramesPerSecond) =
+431:                         static_cast<float>(screenShareFps);
+432:                 }
+433:             }
+434:         }
+435:         desktopUpdateOriginal(instance, method);
+436:     }
+437:     static void RemoveCircuitFunction(void* instance, int32_t functionId, void* method) {
+438:         // 20260323.14: NFXWIKIZYTG (114FEB0) removes a declaration from the
+439:         // registry at +78. LifecycleDidInitialize (114E2C0, store at 114EA60)
+440:         // builds that registry from the completed circuit state. Initial graph
+441:         // construction can destroy temporary declarations before this callback;
+442:         // there is no registered declaration to remove until the registry exists.
+443:         // The archived Studio scene reaches this path in GAZDYIJZLZA and otherwise
+444:         // aborts CV2 initialization, followed by PlayerLogicComponent failures.
+445:         // Keep all initialized-state removals, and all their errors, unchanged.
+446:         if (instance && !*reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(instance) +
+447:                                                    RR::Offsets::CircuitRegistry::Declarations)) {
+448:             LogVerbose("[Circuits] pre-initialization function removal skipped id=%d", functionId);
+449:             return;
+450:         }
+451:         removeCircuitFunctionOriginal(instance, functionId, method);
+452:     }
 453:     static bool (*roomieHasNoEnergyOriginal)(void*, void*) = nullptr;
 454:     static bool (*roomieIsInNoCreditMode)(void*, void*) = nullptr;
 455:     static __declspec(noinline) bool RoomieWheelAccess(void* instance, void*) {
+456:         // This getter is a shared IL2CPP body reading byte +4A. Preserve that
+457:         // read for every caller except MRWEFGVREGP.AEBAWBHPOGT's equipment-wheel
+458:         // check. Its call at 1F99713 dispatches through the tail-jumping 2350
+459:         // interface helper, so the return address remains 1F99718. Unlike
+460:         // PlayerBackpack.CanLocalPlayerEnableTool, this callback only checks
+461:         // conversation access and silently ignores the supported no-credit path.
+462:         const auto address = reinterpret_cast<uintptr_t>(instance);
+463:         const bool access =
 464:             instance && *reinterpret_cast<bool*>(address + RR::Offsets::RoomieManager::ConversationAccess);
+465:         if (!access &&
 466:             reinterpret_cast<uintptr_t>(_ReturnAddress()) == game + RR::Methods::Roomie::WheelAccessReturn &&
 467:             instance && *reinterpret_cast<bool*>(address + RR::Offsets::RoomieManager::CompanionAccess) &&
 468:             roomieIsInNoCreditMode(instance, nullptr)) {
 469:             LogVerbose("[Roomie] equipment wheel accepted no-credit companion fallback");
+470:             return true;
+471:         }
+472:         return access;
+473:     }
 474:     static bool RoomieHasNoEnergy(void* instance, void* method) {
 475:         // Fingerprinted 20260323.14 schema: RoomieTool.roomieAIController +80,
 476:         // RoomieAIController._roomieManager +70. RefreshActivities (2774C70)
+477:         // installs activity 12 when HasNoEnergy is true; IsAllowedToMove
+478:         // (1F8BE60) explicitly blocks that activity. Keep local activities usable
+479:         // for the recognized no-credit fallback, without granting conversation
+480:         // access or changing the energy DTO/session lifecycle.
+481:         if (instance) {
+482:             auto controller = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(instance) +
 483:                                                         RR::Offsets::RoomieTool::Controller);
+484:             auto manager = controller ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(controller) +
 485:                                                                   RR::Offsets::RoomieController::Manager)
+486:                                       : nullptr;
 487:             if (manager && roomieIsInNoCreditMode(manager, nullptr)) {
+488:                 static LONG logged = 0;
+489:                 if (InterlockedCompareExchange(&logged, 1, 0) == 0) {
 490:                     Log("[Roomie] no-credit companion activities enabled; conversation access unchanged");
+491:                 }
+492:                 return false;
+493:             }
+494:         }
 495:         return roomieHasNoEnergyOriginal(instance, method);
+496:     }
+497:     static thread_local bool sendingScreenChunk = false;
+498:     static int (*sendScreenChunkOriginal)(void*, void*) = nullptr;
+499:     static void (*serializeArrayOriginal)(void*, void*, ScreenShareWire::WriterHandle*, void*) = nullptr;
+500:     static bool (*writerReserve)(ScreenShareWire::WriterHandle**, int, void*) = nullptr;
+501:     static LONG screenByteCode = 0;
+502:     static int SendScreenChunk(void* instance, void* method) {
+503:         // Scope the fast array path to the native screen-share packet dispatch.
+504:         // Keep routing, delivery, fragmentation, counters and backpressure native.
+505:         const bool previous = sendingScreenChunk;
+506:         sendingScreenChunk = true;
+507:         LARGE_INTEGER begin{}, end{};
+508:         QueryPerformanceCounter(&begin);
+509:         int result = 0;
+510:         __try {
+511:             result = sendScreenChunkOriginal(instance, method);
+512:         } __finally {
+513:             sendingScreenChunk = previous;
+514:         }
+515:         QueryPerformanceCounter(&end);
+516:         static LONG count = 0;
+517:         const LONG frame = InterlockedIncrement(&count);
+518:         if (frame <= 3 || frame % 30 == 1) {
+519:             LogVerbose("[DesktopCapture] send chunk=%ld serialize/dispatch=%.2fms thread=%lu", frame,
+520:                        DesktopCapture::Milliseconds(begin, end), GetCurrentThreadId());
+=== 2026Patch/src/RR/Patching/Patches.cpp 730-810 ===
+730:             return false;
+731:         }
+732:         const int length =
+733:             *reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(string) + RR::Offsets::String::Length);
+734:         if (length < 0 || length > 8192) {
+735:             return false;
+736:         }
+737:         const auto chars = reinterpret_cast<const wchar_t*>(reinterpret_cast<uintptr_t>(string) +
+738:                                                             RR::Offsets::String::Characters);
+739:         const int bytes =
+740:             WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, chars, length, nullptr, 0, nullptr, nullptr);
+741:         if (!bytes) {
+742:             return false;
+743:         }
+744:         output.resize(bytes);
+745:         return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, chars, length, output.data(), bytes,
+746:                                    nullptr, nullptr) == bytes;
+747:     }
 748:     static void (*roomieUriCtorOriginal)(void*, void*, void*) = nullptr;
 749:     static LONG roomieUriObserved = 0;
 750:     static LONG roomieUriRedirected = 0;
 751:     static void RoomieUriCtor(void* instance, void* text, void* method) {
 752:         // Roomie uses the normal HTTPS endpoint. Some client code spells the
+753:         // default TLS port explicitly; normalize that authority too, while
+754:         // preserving the original path, query and fragment byte-for-byte.
+755:         try {
+756:             std::string value;
+757:             RR::Config::Url url;
+758:             if (StringUtf8(text, value) && RR::Config::ParseUrl(value, url)) {
 759:                 const bool provider = url.scheme == "https" && url.host == "api.openai.com";
+760:                 const bool defaultTlsPort = url.port.empty() || url.port == "443";
 761:                 const bool realtimeRoute = url.authorityEnd == value.size() ||
+762:                                            value[url.authorityEnd] == '?' ||
 763:                                            value.compare(url.authorityEnd, 12, "/v1/realtime") == 0 ||
+764:                                            value.substr(url.authorityEnd) == "/";
 765:                 if (provider && InterlockedCompareExchange(&roomieUriObserved, 1, 0) == 0) {
 766:                     Log("[Roomie] realtime URI observed explicit_tls_port=%d route_match=%d",
 767:                         url.port.empty() ? 0 : 1, realtimeRoute ? 1 : 0);
+768:                 }
 769:                 if (!provider || !defaultTlsPort || !realtimeRoute) {
 770:                     roomieUriCtorOriginal(instance, text, method);
+771:                     return;
+772:                 }
+773:                 std::string replacement = value;
+774:                 replacement.replace(url.authorityStart, url.authorityEnd - url.authorityStart,
 775:                                     networkConfig.roomieRealtimeHost);
+776:                 if (void* rewritten = stringNew(replacement.c_str())) {
 777:                     if (InterlockedCompareExchange(&roomieUriRedirected, 1, 0) == 0) {
 778:                         Log("[Roomie] realtime URI redirected to configured worker");
+779:                     }
 780:                     roomieUriCtorOriginal(instance, rewritten, method);
+781:                     return;
+782:                 }
+783:             }
+784:         } catch (...) {
 785:             LogVerbose("[Roomie] URI redirect failed; original retained");
+786:         }
 787:         roomieUriCtorOriginal(instance, text, method);
-989:         tachyonPublicKey = settings.voiceKeyXml;
+788:     }
+789:     // Runtime schema and disassembly verify this static signature on 20260323.14.
+790:     // Observe the reason before the client discards its message; preserve shutdown.
+791:     static void (*fatalQuitOriginal)(int, void*, void*) = nullptr;
+792:     static void FatalQuit(int reason, void* message, void* method) {
+793:         Log("[Exit] SessionManager.FatalApplicationQuit reason=%d", reason);
+794:         void* frames[16]{};
+795:         const USHORT count = CaptureStackBackTrace(0, 16, frames, nullptr);
+796:         for (USHORT i = 0; i < count; ++i) {
+797:             const auto address = reinterpret_cast<uintptr_t>(frames[i]);
+798:             if (address >= game && address < game + RR::Methods::GameAssembly::ImageSize) {
+799:                 Log("[Exit] caller GameAssembly+%llX", address - game);
+800:             }
+801:         }
+802:         fatalQuitOriginal(reason, message, method);
+803:     }
+804:     // 20260323.14 module-scan closure: +0x10 holds the module list; its only
+805:     // action is FatalApplicationQuit(533223478, list). Live tracing confirmed this
+806:     // exit during development room entry. Replace only this
+807:     // callback; all other fatal reasons and user-requested exits retain their flow.
+808:     static void ModuleScanDetected(void*, void*) {
+809:         static LONG logged = 0;
+810:         if (InterlockedCompareExchange(&logged, 1, 0) == 0) {
+=== 2026Patch/src/RR/Patching/Patches.cpp 1080-1185 ===
+1080:             Gate(reinterpret_cast<void*>(game + RR::Methods::Friends::PromiseError)));
+1081:         if (!resolveCaptureType || !initializeClass || !sendFriendRequest || !receiveGestureFriend ||
+1082:             !gestureOwnedLocally || !gestureObjectExists || !gestureHandTransform ||
+1083:             !gestureTransformPosition || !gestureNetworkPlayer || !byteArrayNew || !classMethods ||
+1084:             !methodName || !importCleanup || !importError || !importIsSelected || !importToggleSelected ||
+1085:             !importEventInvoke || !importActionConstructor || !importErrorActionConstructor ||
+1086:             !allPromiseConstructor || !promiseThen || !promiseError ||
+1087:             !Hook(RR::Methods::Friends::ImportSelected, reinterpret_cast<void*>(ImportSelectedFriends),
+1088:                   reinterpret_cast<void**>(&importSelectedOriginal),
+1089:                   "FriendImportModel.NativeSelectedRequests") ||
+1090:             !Hook(RR::Methods::Friends::RequestWrapper, reinterpret_cast<void*>(FriendRequest),
+1091:                   reinterpret_cast<void**>(&friendRequestOriginal), "Relationships.NativeFriendRequests") ||
+1092:             !Hook(RR::Methods::Friends::ToggleRelationship, reinterpret_cast<void*>(ToggleRelationship),
+1093:                   reinterpret_cast<void**>(&toggleRelationshipOriginal),
+1094:                   "BaseAccountModel.NativeFriendRequests") ||
+1095:             !Hook(RR::Methods::Friends::SendGestureRequest, reinterpret_cast<void*>(GestureFriendRequest),
+1096:                   reinterpret_cast<void**>(&gestureFriendOriginal), "PlayerParty.NativeHandshakeFriends") ||
+1097:             !Hook(RR::Methods::Friends::PartyGesture, reinterpret_cast<void*>(PartyGesture),
+1098:                   reinterpret_cast<void**>(&partyGestureOriginal), "PlayerParty.DetectedHandshakeFriends")) {
+1099:             MH_Uninitialize();
+1100:             return 5;
+1101:         }
+1102:         if (desktopBounds && byteArrayNew && resolveCaptureType) {
+1103:             if (!Hook(RR::Methods::DesktopCapture::Capture, reinterpret_cast<void*>(CaptureDesktop), nullptr,
+1104:                       "DesktopCapture.WindowsJPEG")) {
+1105:                 MH_Uninitialize();
+1106:                 return 5;
+1107:             }
+1108:         } else {
+1109:             Log("[DesktopCapture] Windows capture initialization failed");
+1110:         }
 1111:         if ((!networkConfig.roomieRealtimeHost.empty() &&
 1112:              !Hook(RR::Methods::Uri::Constructor, reinterpret_cast<void*>(RoomieUriCtor),
 1113:                    reinterpret_cast<void**>(&roomieUriCtorOriginal), "Roomie.RealtimeOrigin")) ||
+1114:             !Hook(RR::Methods::HTTP::SendRequest, reinterpret_cast<void*>(Send),
+1115:                   reinterpret_cast<void**>(&sendOriginal), "HTTPManager.SendRequest") ||
+1116:             !Hook(RR::Methods::HTTP::NotifyServerCertificate, reinterpret_cast<void*>(Certificate),
+1117:                   reinterpret_cast<void**>(&certificateOriginal),
+1118:                   "LegacyTlsAuthentication.NotifyServerCertificate") ||
+1119:             !Hook(RR::Methods::HTTP::CallCallback, reinterpret_cast<void*>(Callback),
+1120:                   reinterpret_cast<void**>(&callbackOriginal), "HTTPRequest.CallCallback") ||
+1121:             (networkConfig.allowUnsignedImages &&
+1122:              !Hook(RR::Methods::Images::Verify, reinterpret_cast<void*>(ImageVerify), nullptr,
+1123:                    "Images.BNYRIKRSADD")) ||
+1124:             (verboseLogging && !Hook(RR::Methods::Netcode::SetOffline, reinterpret_cast<void*>(SetOffline),
+1125:                                      reinterpret_cast<void**>(&offlineOriginal), "Netcode.SetOffline")) ||
+1126:             !Hook(RR::Methods::Session::FatalQuit, reinterpret_cast<void*>(FatalQuit),
+1127:                   reinterpret_cast<void**>(&fatalQuitOriginal),
+1128:                   "SessionManager.FatalApplicationQuit.Diagnostic") ||
+1129:             !Hook(RR::Methods::Session::ModuleScanDetected, reinterpret_cast<void*>(ModuleScanDetected),
+1130:                   nullptr, "CheatManager.ModuleScanDetected") ||
+1131:             (suppressDuidMismatch &&
+1132:              !Hook(RR::Methods::Session::CheckForDUIDMismatch, reinterpret_cast<void*>(DuidMismatch),
+1133:                    reinterpret_cast<void**>(&duidMismatchOriginal), "CheatManager.CheckForDUIDMismatch")) ||
+1134:             !Hook(RR::Methods::Circuits::RemoveFunction, reinterpret_cast<void*>(RemoveCircuitFunction),
+1135:                   reinterpret_cast<void**>(&removeCircuitFunctionOriginal),
+1136:                   "CircuitsV2.RemoveFunction.Lifecycle")) {
+1137:             MH_Uninitialize();
+1138:             return 5;
+1139:         }
 1140:         roomieIsInNoCreditMode = reinterpret_cast<decltype(roomieIsInNoCreditMode)>(
 1141:             Gate(reinterpret_cast<void*>(game + RR::Methods::Roomie::IsInNoCreditMode)));
 1142:         if (!roomieIsInNoCreditMode ||
@@ -93,8 +602,41 @@
 1145:                   "RoomieTool.NoCreditCompanionActivities") ||
 1146:             !Hook(RR::Methods::Roomie::WheelAccess, reinterpret_cast<void*>(RoomieWheelAccess), nullptr,
 1147:                   "Roomie.EquipmentWheelNoCreditAccess")) {
+1148:             MH_Uninitialize();
+1149:             return 5;
+1150:         }
+1151:         // MinHook's trampoline lives outside the verified GameAssembly call path.
+1152:         // Wrap this particular original call in the same measured Unity gate;
+1153:         // preserve the callback signature and the noinline wheel caller check.
 1154:         roomieHasNoEnergyOriginal = reinterpret_cast<decltype(roomieHasNoEnergyOriginal)>(
 1155:             Gate(reinterpret_cast<void*>(roomieHasNoEnergyOriginal)));
 1156:         if (!roomieHasNoEnergyOriginal) {
-=== ./2026Patch/src/RR/Patching/UltraGraphics.inc (1367 lines, 1 hits) ===
-82:             {"realtimeReflectionProbes", Kind::Boolean, 1},
+1157:             MH_Uninitialize();
+1158:             return 5;
+1159:         }
+1160:         writerReserve = reinterpret_cast<decltype(writerReserve)>(
+1161:             Gate(reinterpret_cast<void*>(game + RR::Methods::DesktopCapture::WriterReserve)));
+1162:         if (!writerReserve ||
+1163:             !Hook(RR::Methods::DesktopCapture::SendChunk, reinterpret_cast<void*>(SendScreenChunk),
+1164:                   reinterpret_cast<void**>(&sendScreenChunkOriginal), "DesktopCapture.SendChunk") ||
+1165:             !Hook(RR::Methods::DesktopCapture::SerializeArray, reinterpret_cast<void*>(SerializeScreenArray),
+1166:                   reinterpret_cast<void**>(&serializeArrayOriginal), "DesktopCapture.BulkByteArray")) {
+1167:             MH_Uninitialize();
+1168:             return 5;
+1169:         }
+1170:         sendScreenChunkOriginal = reinterpret_cast<decltype(sendScreenChunkOriginal)>(
+1171:             Gate(reinterpret_cast<void*>(sendScreenChunkOriginal)));
+1172:         serializeArrayOriginal = reinterpret_cast<decltype(serializeArrayOriginal)>(
+1173:             Gate(reinterpret_cast<void*>(serializeArrayOriginal)));
+1174:         if (!sendScreenChunkOriginal || !serializeArrayOriginal) {
+1175:             MH_Uninitialize();
+1176:             return 5;
+1177:         }
+1178:         if (settings.verbose) {
+1179:             if (!Hook(RR::Methods::DesktopCapture::ReceiveFrame, reinterpret_cast<void*>(ReceiveScreenFrame),
+1180:                       reinterpret_cast<void**>(&receiveScreenFrameOriginal),
+1181:                       "DesktopCapture.ReceiveFrameTiming")) {
+1182:                 MH_Uninitialize();
+1183:                 return 5;
+1184:             }
+1185:             receiveScreenFrameOriginal = reinterpret_cast<decltype(receiveScreenFrameOriginal)>(
