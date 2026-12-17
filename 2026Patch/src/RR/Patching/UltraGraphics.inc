@@ -14,6 +14,8 @@ namespace Themes {
         static void* mToggleIsOn = nullptr;
         static void* mQualityNames = nullptr;
         static void* mQualityLevel = nullptr;
+        static void* mSetQualityLevel = nullptr;
+        static int mSetQualityArgc = 0;
         static int highQualityIndex = -1;
         static bool qualityNamesTried = false;
         static void *cRadioModel = nullptr, *mRadioSelected = nullptr;
@@ -83,6 +85,11 @@ namespace Themes {
             {"billboardsFaceCameraPosition", Kind::Boolean, 1},
         };
         static void* mGraphicsApi = nullptr;
+        static void* rsClass = nullptr;
+        static void *mAmbientGet = nullptr, *mAmbientSet = nullptr;
+        static void *mReflectionGet = nullptr, *mReflectionSet = nullptr;
+        static bool atmoCaptured = false, atmoChanged = false;
+        static double atmoAmbientOriginal = 1.0, atmoReflectionOriginal = 1.0;
         static void *mWidthScale = nullptr, *mHeightScale = nullptr;
         static int lastQuality = -1;
         static double savedVsync = -999, savedFps = -999;
@@ -90,6 +97,8 @@ namespace Themes {
         static void* mResizeBuffers = nullptr; // ScalableBufferManager.ResizeBuffers(float,float)
         static void *cCamera = nullptr, *mCameraMain = nullptr, *mSetAllowDynamic = nullptr;
         static void* mGetAllowDynamic = nullptr;
+        static void *mGetAllowMSAA = nullptr, *mSetAllowMSAA = nullptr, *mGetAllowHDR = nullptr,
+                    *mSetAllowHDR = nullptr;
         static void* lockedCamera = nullptr;
         static bool savedCameraDynamic = false;
         static void* mGetActiveSelf = nullptr;
@@ -531,6 +540,24 @@ namespace Themes {
             bool no = false;
             bool ok = false;
             Call(mSetAllowDynamic, cam, {&no}, &ok);
+            if (mSetAllowMSAA) {
+                bool on = true;
+                bool msaaOk = false;
+                Call(mSetAllowMSAA, cam, {&on}, &msaaOk);
+                if (changedCamera) {
+                    bool read = mGetAllowMSAA && Unbox<bool>(Call(mGetAllowMSAA, cam, {}), false);
+                    Log("[Ultra] main camera allowMSAA invokeOk=%d effective=%d", msaaOk, read);
+                }
+            }
+            if (mSetAllowHDR) {
+                bool on = true;
+                bool hdrOk = false;
+                Call(mSetAllowHDR, cam, {&on}, &hdrOk);
+                if (changedCamera) {
+                    bool read = mGetAllowHDR && Unbox<bool>(Call(mGetAllowHDR, cam, {}), false);
+                    Log("[Ultra] main camera allowHDR invokeOk=%d effective=%d", hdrOk, read);
+                }
+            }
             if (changedCamera) {
                 Log("[Ultra] main camera native lock: invokeOk=%d allowDynamicResolution=%d", ok,
                     Unbox<bool>(Call(mGetAllowDynamic, cam, {}), true));
@@ -597,6 +624,64 @@ namespace Themes {
             }
             return false;
         }
+        static void ApplyAtmosphere() {
+            if (!mAmbientGet || !mAmbientSet) {
+                return;
+            }
+            if (!atmoCaptured) {
+                bool ok = false;
+                void* boxed = Call(mAmbientGet, nullptr, {}, &ok);
+                if (!ok || !boxed) {
+                    return;
+                }
+                atmoAmbientOriginal = Unbox<float>(boxed, 1.f);
+                atmoCaptured = true;
+                double refl = 1.0;
+                if (mReflectionGet) {
+                    bool rok = false;
+                    void* rbox = Call(mReflectionGet, nullptr, {}, &rok);
+                    if (rok && rbox) {
+                        refl = Unbox<float>(rbox, 1.f);
+                    }
+                }
+                atmoReflectionOriginal = refl;
+                Log("[Ultra] atmosphere probe ambientIntensity=%g reflectionIntensity=%g",
+                    atmoAmbientOriginal, atmoReflectionOriginal);
+            }
+            double current = Unbox<float>(Call(mAmbientGet, nullptr, {}), -1.f);
+            double target = atmoAmbientOriginal > 1.35 ? atmoAmbientOriginal : 1.35;
+            if (std::fabs(current - target) > 0.01) {
+                float value = float(target);
+                bool ok = false;
+                Call(mAmbientSet, nullptr, {&value}, &ok);
+                double after = Unbox<float>(Call(mAmbientGet, nullptr, {}), -1.f);
+                if (ok && std::fabs(after - target) < 0.02) {
+                    if (!atmoChanged) {
+                        Log("[Ultra] ambientIntensity %g -> %g", current, after);
+                    }
+                    atmoChanged = true;
+                }
+            }
+            if (mReflectionSet && mReflectionGet) {
+                double rcur = Unbox<float>(Call(mReflectionGet, nullptr, {}), -1.f);
+                if (rcur >= 0.0 && rcur < atmoReflectionOriginal) {
+                    float value = float(atmoReflectionOriginal);
+                    bool ok = false;
+                    Call(mReflectionSet, nullptr, {&value}, &ok);
+                }
+            }
+        }
+        static void RestoreAtmosphere() {
+            if (!atmoCaptured || !atmoChanged || !mAmbientSet) {
+                atmoChanged = false;
+                return;
+            }
+            float value = float(atmoAmbientOriginal);
+            bool ok = false;
+            Call(mAmbientSet, nullptr, {&value}, &ok);
+            Log("[Ultra] ambientIntensity restored invokeOk=%d", ok);
+            atmoChanged = false;
+        }
         static void SelectUltra() {
             selected = true;
             for (auto& knob : knobs) {
@@ -611,6 +696,7 @@ namespace Themes {
             LockCameraResolution();
             ApplyKnobs();
             ApplyPipeline();
+            ApplyAtmosphere();
             ApplyScale(true);
             Effective("Ultra-after-apply");
             lastEffectiveLog = GetTickCount64();
@@ -621,6 +707,7 @@ namespace Themes {
             }
             selected = false;
             RestorePipeline();
+            RestoreAtmosphere();
             // Native Low/Medium owns quality knobs. Restore only our process-wide
             // pacing override, and only if nobody has changed it since our write.
             for (int i = 11; i <= 12; ++i) {
@@ -804,12 +891,55 @@ namespace Themes {
             if (qualityOk && levelBox && highQualityIndex >= 0) {
                 int level = Unbox<int32_t>(levelBox, -1);
                 if ((level == highQualityIndex) != selected) {
-                    Log("[Ultra] selection source=native-enum-name-map level=%d HighIndex=%d", level,
-                        highQualityIndex);
-                    if (level == highQualityIndex) {
-                        SelectUltra();
+                    // The settings panel can drop the engine level back to Default while its
+                    // model/radio still selects Ultra. Reassert native Ultra instead of
+                    // oscillating between applied and restored state.
+                    bool uiUltra = false;
+                    void* qualityController = nativeControllers[2];
+                    if (mSettingsQuality && mNativeMapping && qualityController &&
+                        Alive(qualityController)) {
+                        void* model = At<void*>(qualityController, 0x10);
+                        if (model && !strcmp(ClassName(objectClass(model)), "SettingsModel")) {
+                            bool gotCurrent = false, gotWant = false;
+                            void* current = Call(mSettingsQuality, model, {}, &gotCurrent);
+                            void* want = Call(mNativeMapping, qualityController, {}, &gotWant);
+                            if (gotCurrent && gotWant && current && want) {
+                                uiUltra = Unbox<int32_t>(current, -1) == Unbox<int32_t>(want, -2);
+                            }
+                        }
+                    }
+                    if (!uiUltra && radioSources[2].model && mRadioSelected) {
+                        bool radioOk = false;
+                        void* radio = Call(mRadioSelected, radioSources[2].model, {}, &radioOk);
+                        uiUltra = radioOk && Unbox<bool>(radio, false);
+                    }
+                    if (level != highQualityIndex && uiUltra && mSetQualityLevel) {
+                        bool ok = false;
+                        if (mSetQualityArgc == 1) {
+                            int32_t index = highQualityIndex;
+                            Call(mSetQualityLevel, nullptr, {&index}, &ok);
+                        } else if (mSetQualityArgc == 2) {
+                            int32_t index = highQualityIndex;
+                            bool apply = true;
+                            Call(mSetQualityLevel, nullptr, {&index, &apply}, &ok);
+                        }
+                        int after = Unbox<int32_t>(Call(mQualityLevel, nullptr, {}), -1);
+                        if (GetTickCount64() - lastSelectionLog >= 2000) {
+                            lastSelectionLog = GetTickCount64();
+                            Log("[Ultra] UI still selects Ultra; reasserted level=%d invokeOk=%d after=%d",
+                                highQualityIndex, ok, after);
+                        }
+                        if (!selected) {
+                            SelectUltra();
+                        }
                     } else {
-                        DeselectUltra();
+                        Log("[Ultra] selection source=native-enum-name-map level=%d HighIndex=%d", level,
+                            highQualityIndex);
+                        if (level == highQualityIndex) {
+                            SelectUltra();
+                        } else {
+                            DeselectUltra();
+                        }
                     }
                 }
                 if (GetTickCount64() - lastSelectionLog >= 10000) {
@@ -938,6 +1068,7 @@ namespace Themes {
                 }
                 ApplyKnobs();
                 ApplyPipeline();
+                ApplyAtmosphere();
                 LockCameraResolution();
                 // Native scene/preset code may reset buffer factors independently
                 // of our cached requested scale. Reassert on this slow timer.
@@ -1136,12 +1267,25 @@ namespace Themes {
                            "Ultra native quality click observation");
             }
             mQualityLevel = Method(quality, "GetQualityLevel", 0);
+            mSetQualityLevel = Method(quality, "SetQualityLevel", 1);
+            mSetQualityArgc = mSetQualityLevel ? 1 : 0;
+            if (!mSetQualityLevel) {
+                mSetQualityLevel = Method(quality, "SetQualityLevel", 2);
+                mSetQualityArgc = mSetQualityLevel ? 2 : 0;
+            }
             mQualityNames = Method(quality, "get_names", 0);
             void* rui = Image("RecRoom.RRUI.Data.Runtime");
             cRadioModel = rui ? classFromName(rui, "RRUI.Data", "DynamicRadioButtonModel") : nullptr;
             mRadioSelected = Method(cRadioModel, "get_IsSelected", 0);
             void* info = core ? classFromName(core, "UnityEngine", "SystemInfo") : nullptr;
             mGraphicsApi = Method(info, "get_graphicsDeviceType", 0);
+            rsClass = classFromName(core, "UnityEngine", "RenderSettings");
+            mAmbientGet = Method(rsClass, "get_ambientIntensity", 0);
+            mAmbientSet = Method(rsClass, "set_ambientIntensity", 1);
+            mReflectionGet = Method(rsClass, "get_reflectionIntensity", 0);
+            mReflectionSet = Method(rsClass, "set_reflectionIntensity", 1);
+            Log("[Ultra] RenderSettings ambient=%d/%d reflection=%d/%d", !!mAmbientGet,
+                !!mAmbientSet, !!mReflectionGet, !!mReflectionSet);
             void* scaler = core ? classFromName(core, "UnityEngine", "ScalableBufferManager") : nullptr;
             mResizeBuffers = Method(scaler, "ResizeBuffers", 2);
             mWidthScale = Method(scaler, "get_widthScaleFactor", 0);
@@ -1150,6 +1294,12 @@ namespace Themes {
             mCameraMain = Method(cCamera, "get_main", 0);
             mSetAllowDynamic = Method(cCamera, "set_allowDynamicResolution", 1);
             mGetAllowDynamic = Method(cCamera, "get_allowDynamicResolution", 0);
+            mGetAllowMSAA = Method(cCamera, "get_allowMSAA", 0);
+            mSetAllowMSAA = Method(cCamera, "set_allowMSAA", 1);
+            mGetAllowHDR = Method(cCamera, "get_allowHDR", 0);
+            mSetAllowHDR = Method(cCamera, "set_allowHDR", 1);
+            Log("[Ultra] camera flags msaa=%d hdr=%d allowDynamic=%d", !!mSetAllowMSAA,
+                !!mSetAllowHDR, !!mSetAllowDynamic);
             void* cApp = core ? classFromName(core, "UnityEngine", "Application") : nullptr;
             mAppFocused = Method(cApp, "get_isFocused", 0);
             void* cScreen = core ? classFromName(core, "UnityEngine", "Screen") : nullptr;
