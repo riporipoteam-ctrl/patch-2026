@@ -857,11 +857,28 @@ namespace Radio {
         }
     }
     static void SetNativeRadioEnabled(bool on) {
-        // v1.1.58: do NOT disable the native Radio component - v1.1.57 showed
-        // that leaves the prop completely silent. Auto-advance is handled by
-        // debounced detection + mute + volume guard instead.
-        (void)on;
-        nativeRadioDisabled = false;
+        // v1.1.62: disable the native Radio component while a Flux station is
+        // active so its Update cannot auto-advance the prop's own playlist when
+        // our buffering stops the AudioSource (that walked 42..50 and dropped
+        // back onto native OST tracks). v1.1.58 reverted this thinking it
+        // silenced the prop, but the real cause was ResolveAudio failing on
+        // optional bindings (fixed in v1.1.61). RadioScreen still calls methods
+        // on a disabled Behaviour, so Next/Prev and GetNowPlayingString work.
+        if (!activeRadio || !Alive(activeRadio)) {
+            return;
+        }
+        if (!mSetEnabled) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                Log("[Radio] native Radio set_enabled unavailable; relying on volume guard");
+            }
+            nativeRadioDisabled = false;
+            return;
+        }
+        bool v = on;
+        Call(mSetEnabled, activeRadio, {&v});
+        nativeRadioDisabled = !on;
     }
     static void MuteSourceNow() {
         if (source && Alive(source) && mSrcSetVolume) {
@@ -880,8 +897,11 @@ namespace Radio {
                 Call(mSrcSetClip, source, {nullptr}); // release the audio clip
             }
             if (restoreVolume) {
-                if (nativeVol >= 0.f && mSrcSetVolume) {
-                    float v = nativeVol;
+                if (mSrcSetVolume) {
+                    // If the prop's original volume was never captured, restore
+                    // a sane audible value instead of leaving the 0 we set while
+                    // buffering.
+                    float v = nativeVol >= 0.f ? nativeVol : 1.f;
                     Call(mSrcSetVolume, source, {&v}); // undo buffering duck/override
                 }
                 if (nativeLoopSaved && mSrcSetLoop) {
@@ -1023,10 +1043,30 @@ namespace Radio {
     // Pump only, main thread. pick: 0 = Off, 1..9 = station.
     static void StartStation(int pick) {
         ++stationEpoch;
+        Log("[Radio] StartStation pick=%d", pick);
+        // v1.1.62: resolve + freeze the native Radio component BEFORE stopping
+        // its AudioSource. The native Update auto-advances the prop playlist
+        // whenever the source is not playing, so our buffer window or a retry
+        // walked 42..50 and dropped back onto a native Rec Room OST song.
+        bool resolved = false;
+        if (pick >= 1 && pick <= kStationCount) {
+            resolved = ResolveAudio();
+            if (activeRadio && Alive(activeRadio)) {
+                SetNativeRadioEnabled(false);
+            }
+            // Capture the prop's own volume BEFORE muting it. The old order
+            // called MuteSourceNow() first, so the first pick captured 0 and
+            // BeginInitialPlayback computed vol=0 (silent stream).
+            if (source && Alive(source) && nativeVol < 0.f && mSrcGetVolume) {
+                float captured = Unbox<float>(Call(mSrcGetVolume, source, {}), -1.f);
+                if (captured > 0.001f && captured <= 1.f) {
+                    nativeVol = captured;
+                }
+            }
+        }
         // Any station pick keeps the native placeholder muted until the real
         // station clip is ready; only leaving stations (pick 0) restores volume.
         StopCurrent(pick == 0);
-        Log("[Radio] StartStation pick=%d", pick);
         currentPick = pick;
         retryAtTick = 0;
         if (pick == 0) {
@@ -1049,26 +1089,13 @@ namespace Radio {
         }
         const Station& s = kStations[pick - 1];
         appliedNativeTrack = s.id;
-        bool resolved = ResolveAudio();
-        // v1.1.57: keep playing unfocused, mute native placeholder NOW, and
-        // stop the native Radio component so its end-of-track auto-advance
-        // cannot walk the station list or play an OST clip under our stream.
+        // v1.1.57: keep playing unfocused; mute the placeholder native clip
+        // NOW so failures stay silent instead of playing native OST tracks.
         KeepBackgroundAudio();
         MuteSourceNow();
-        if (activeRadio && Alive(activeRadio)) {
-            SetNativeRadioEnabled(false);
-        }
-        // Capture the prop's own volume once and mute the placeholder native
-        // clip BEFORE any network/AudioClip work, so failures stay silent
-        // instead of playing native OST tracks.
-        if (source && Alive(source)) {
-            if (nativeVol < 0.f && mSrcGetVolume) {
-                nativeVol = Unbox<float>(Call(mSrcGetVolume, source, {}), 0.5f);
-            }
-            if (mSrcSetVolume) {
-                float zeroVol = 0.f;
-                Call(mSrcSetVolume, source, {&zeroVol});
-            }
+        if (source && Alive(source) && mSrcSetVolume) {
+            float zeroVol = 0.f;
+            Call(mSrcSetVolume, source, {&zeroVol});
         }
         if (!resolved || !MakeHost()) {
             if (!resolveFailed) {
