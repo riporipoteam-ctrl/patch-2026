@@ -70,47 +70,450 @@ namespace Radio {
         const char* url;
         double durationSec;
         float gainDb;
+        const uint32_t* bounds; // parts+1 byte offsets aligned to MP3 frames
+        int parts;
     };
-    static constexpr double kByteRate = 12000.0;      // 96 kbps CBR
-    static constexpr double kEpochUtc = 1767225600.0; // 2026-01-01T00:00:00Z
+    // 60 s frame-aligned byte ranges (720,039 / 720,040 bytes per full part) for
+    // HTTP Range chunking. Each part decodes as a standalone ~60 s MP3; this keeps
+    // main-thread AudioClip decode/memory small instead of decoding a 30-min mix.
+    static const uint32_t kPartBounds42[] = {
+
+        
+0u,
+720039u,
+1440078u,
+2160117u,
+2880156u,
+3600195u,
+4320235u,
+5040274u,
+5760313u,
+6480352u,
+7200391u,
+7920431u,
+
+        
+8640470u,
+9360509u,
+10080548u,
+10800587u,
+11520626u,
+12240666u,
+12960705u,
+13680744u,
+14400783u,
+15120822u,
+15840862u,
+16560901u,
+
+        
+17280940u,
+18000979u,
+18721018u,
+19441058u,
+20161097u,
+20881136u,
+21601175u,
+22321214u,
+23041253u,
+23761293u,
+23844362u
+
+    };
+
+    static const uint32_t kPartBounds43[] = {
+
+        
+0u,
+720039u,
+1440078u,
+2160117u,
+2880156u,
+3600195u,
+4320235u,
+5040274u,
+5760313u,
+6480352u,
+7200391u,
+7920431u,
+
+        
+8640470u,
+9360509u,
+10080548u,
+10800587u,
+11520626u,
+12240666u,
+12960705u,
+13680744u,
+14400783u,
+15120822u,
+15840862u,
+16560901u,
+
+        
+17280940u,
+18000979u,
+18721018u,
+19441058u,
+20161097u,
+20881136u,
+21601175u,
+22321214u,
+23041253u,
+23761293u,
+24041848u
+
+    };
+
+    static const uint32_t kPartBounds44[] = {
+
+        
+0u,
+720039u,
+1440078u,
+2160117u,
+2880156u,
+3600195u,
+4320235u,
+5040274u,
+5760313u,
+6480352u,
+7200391u,
+7920431u,
+
+        
+8640470u,
+9360509u,
+10080548u,
+10800587u,
+11520626u,
+12240666u,
+12960705u,
+13680744u,
+14400783u,
+15120822u,
+15840862u,
+16560901u,
+
+        
+17280940u,
+18000979u,
+18721018u,
+19441058u,
+20161097u,
+20881136u,
+21601175u,
+22321214u,
+23041253u,
+23761293u,
+24036832u
+
+    };
+
+    static const uint32_t kPartBounds45[] = {
+
+        
+0u,
+720039u,
+1440078u,
+2160117u,
+2880156u,
+3600195u,
+4320235u,
+5040274u,
+5760313u,
+6480352u,
+7200391u,
+7920431u,
+
+        
+8640470u,
+9360509u,
+10080548u,
+10800587u,
+11520626u,
+12240666u,
+12960705u,
+13680744u,
+14400783u,
+15120822u,
+15840862u,
+16560901u,
+
+        
+17280940u,
+18000979u,
+18721018u,
+19441058u,
+20161097u,
+20881136u,
+21601175u,
+22321214u,
+23041253u,
+23761293u,
+23846243u
+
+    };
+
+    static const uint32_t kPartBounds46[] = {
+
+        
+0u,
+720039u,
+1440078u,
+2160117u,
+2880156u,
+3600195u,
+4320235u,
+5040274u,
+5760313u,
+6480352u,
+7200391u,
+7920431u,
+
+        
+8640470u,
+9360509u,
+10080548u,
+10800587u,
+11520626u,
+12240666u,
+12960705u,
+13680744u,
+14400783u,
+15120822u,
+15840862u,
+16560901u,
+
+        
+17280940u,
+18000979u,
+18721018u,
+19441058u,
+20161097u,
+20881136u,
+21601175u,
+21702426u
+
+    };
+
+    static const uint32_t kPartBounds47[] = {
+
+        
+0u,
+720039u,
+1440078u,
+2160117u,
+2880156u,
+3600195u,
+4320235u,
+5040274u,
+5760313u,
+6480352u,
+7200391u,
+7920431u,
+
+        
+8640470u,
+9360509u,
+10080548u,
+10800587u,
+11520626u,
+12240666u,
+12960705u,
+13680744u,
+14400783u,
+15120822u,
+15840862u,
+16560901u,
+
+        
+17280940u,
+18000979u,
+18721018u,
+19441058u,
+19593090u
+
+    };
+
+    static const uint32_t kPartBounds48[] = {
+
+        
+0u,
+720039u,
+1440078u,
+2160117u,
+2880156u,
+3600195u,
+4320235u,
+5040274u,
+5760313u,
+6480352u,
+7200391u,
+7920431u,
+
+        
+8640470u,
+9360509u,
+10080548u,
+10800587u,
+11520626u,
+12240666u,
+12960705u,
+13680744u,
+14400783u,
+15120822u,
+15840862u,
+16560901u,
+
+        
+17280940u,
+18000979u,
+18721018u,
+19441058u,
+20161097u,
+20881136u,
+21542556u
+
+    };
+
+    static const uint32_t kPartBounds49[] = {
+
+        
+0u,
+720039u,
+1440078u,
+2160117u,
+2880156u,
+3600195u,
+4320235u,
+5040274u,
+5760313u,
+6480352u,
+7200391u,
+7920431u,
+
+        
+8640470u,
+9360509u,
+10080548u,
+10800587u,
+11520626u,
+12240666u,
+12960705u,
+13680744u,
+14400783u,
+15120822u,
+15840862u,
+16560901u,
+
+        
+17280940u,
+18000979u,
+18721018u,
+19441058u,
+20161097u,
+20881136u,
+21601175u,
+21733146u
+
+    };
+
+    static const uint32_t kPartBounds50[] = {
+
+        
+0u,
+720039u,
+1440078u,
+2160117u,
+2880156u,
+3600195u,
+4320235u,
+5040274u,
+5760313u,
+6480352u,
+7200391u,
+7920431u,
+
+        
+8640470u,
+9360509u,
+10080548u,
+10800587u,
+11520626u,
+12240666u,
+12960705u,
+13680744u,
+14400783u,
+15120822u,
+15840862u,
+16560901u,
+
+        
+17280940u,
+18000979u,
+18721018u,
+19441058u,
+20161097u,
+20881136u,
+21601175u,
+22321214u,
+23041253u,
+23761293u,
+24481332u,
+25201371u,
+
+        
+25921410u,
+26641449u,
+27361489u,
+28081528u,
+28801567u,
+29521606u,
+30241645u,
+30961684u,
+31592385u
+
+    };
     static constexpr int kStationCount = 9;
     static const Station kStations[kStationCount] = {
         {42, "FLUX FM",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/42-flux-fm.mp3",
-         1986.966, 0.8f},
+         1986.966, 0.8f, kPartBounds42, 34},
         {43, "NEON FM",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/43-neon-fm.mp3",
-         2003.421, 1.0f},
+         2003.421, 1.0f, kPartBounds43, 34},
         {44, "F-ROCK",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/44-f-rock.mp3",
-         2003.009, 0.8f},
+         2003.009, 0.8f, kPartBounds44, 34},
         {45, "LOBBY CLASSICS",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/45-lobby-classics.mp3",
-         1987.127, 0.8f},
+         1987.127, 0.8f, kPartBounds45, 34},
         {46, "VELVET FM",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/46-velvet-fm.mp3",
-         1808.478, 0.9f},
+         1808.478, 0.9f, kPartBounds46, 31},
         {47, "STROBE FM",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/47-strobe-fm.mp3",
-         1632.691, 0.9f},
+         1632.691, 0.9f, kPartBounds47, 28},
         {48, "PERREO FM",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/48-perreo-fm.mp3",
-         1795.143, 0.9f},
+         1795.143, 0.9f, kPartBounds48, 30},
         {49, "RIMO CTRL FM",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/49-rimo-ctrl-fm.mp3",
-         1811.021, 0.8f},
+         1811.021, 0.8f, kPartBounds49, 31},
         {50, "NORTH POLE FM",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/50-north-pole-fm.mp3",
-         2632.640, 0.8f},
+         2632.64, 0.8f, kPartBounds50, 44},
     };
     // Card option labels: index 0 = Off, 1..9 = stations 42..50.
     static const char* const kOptionNames[kStationCount + 1] = {
@@ -123,6 +526,26 @@ namespace Radio {
     static int currentPick = 0;  // 0 = Off, 1..9 = station index+1
     enum State { Idle, Buffering, Playing };
     static State state = Idle;
+    // Chunked 60 s Range playback state (v1.1.56): the full mix is fetched as
+    // a queue of independent frame-aligned MP3 parts, so no single 30-minute
+    // AudioClip is ever decoded on the main thread.
+    static int partIndex = 0;
+    static int requestPart = -1;
+    static int prefetchPart = -1;
+    static void* prefetchReq = nullptr;
+    static void* prefetchClip = nullptr;
+    static double prefetchClipLen = 0.0;
+    static bool prefetchReady = false;
+    static ULONGLONG nextPrefetchAtTick = 0;
+    static void* retireReq = nullptr;
+    static double retireAtDsp = 0.0;
+    static double partStartDsp = 0.0;
+    static double curClipLen = 0.0;
+    static bool paused = false;
+    static double pauseAtDsp = 0.0;
+    static bool nativeLoopSaved = false;
+    static bool nativeLoopWasOn = false;
+    static constexpr float kVolumeBump = 1.025f; // +2.5% owner-requested tiny bump
     static void* host = nullptr;       // DontDestroyOnLoad clone holding the source
     static void* source = nullptr;     // AudioSource component on host
     static void* request = nullptr;    // UnityWebRequest (held for whole playback)
@@ -162,9 +585,10 @@ namespace Radio {
     static bool audioResolved = false;
     static void *mGetAudioClip, *mHandlerSetStream, *mHandlerGetClip;
     static void *mReqGetHandler, *mReqSend, *mReqIsDone, *mReqResult, *mReqDownloaded, *mReqError,
-        *mReqDispose, *mReqSetTimeout;
-    static void *mSrcSetClip, *mSrcPlay, *mSrcStop, *mSrcSetVolume, *mSrcSetLoop, *mSrcSetTime, *mSrcGetTime,
-        *mSrcIsPlaying, *mSrcSetSpatialBlend, *mSrcSetPlayOnAwake;
+        *mReqDispose, *mReqSetTimeout, *mReqSetHeader;
+    static void *mSrcSetClip, *mSrcPlay, *mSrcPlayOneShot, *mSrcStop, *mSrcSetVolume, *mSrcSetLoop, *mSrcGetLoop,
+        *mSrcSetTime, *mSrcGetTime, *mSrcIsPlaying, *mSrcSetSpatialBlend, *mSrcSetPlayOnAwake;
+    static void *mSettingsDspTime;
     static void *mClipLength, *mDontDestroyOnLoad, *mSrcGetVolume, *mSrcGetClip;
     static void* tAudioSource = nullptr;
 
@@ -175,13 +599,19 @@ namespace Radio {
         // FILETIME epoch 1601-01-01, 100 ns ticks; unix epoch offset in ticks.
         return double(ticks - 116444736000000000ULL) / 10000000.0;
     }
-    static double PosFor(const Station& s) {
-        double pos = fmod(SystemUtcNow() - kEpochUtc, s.durationSec);
-        return pos < 0 ? pos + s.durationSec : pos;
+    static double DspNow() {
+        if (mSettingsDspTime) {
+            bool ok = false;
+            double d = Unbox<double>(Call(mSettingsDspTime, nullptr, {}, &ok), 0.0);
+            if (ok) {
+                return d;
+            }
+        }
+        return double(GetTickCount64()) / 1000.0;
     }
     static float StationVolume(const Station& s) {
         float gainDb = (std::max)(-6.f, (std::min)(6.f, s.gainDb));
-        float v = userVol * powf(10.f, gainDb / 20.f);
+        float v = userVol * powf(10.f, gainDb / 20.f) * kVolumeBump;
         return (std::max)(0.f, (std::min)(1.f, v));
     }
 
@@ -277,12 +707,17 @@ namespace Radio {
         mReqError = Method(cRequest, "get_error", 0);
         mReqDispose = Method(cRequest, "Dispose", 0);
         mReqSetTimeout = Method(cRequest, "set_timeout", 1); // optional
+        mReqSetHeader = Method(cRequest, "SetRequestHeader", 2);
+        void* cSettings = coreImg ? classFromName(coreImg, "UnityEngine", "AudioSettings") : nullptr;
+        mSettingsDspTime = Method(cSettings, "get_dspTime", 0); // optional fallback to tick clock
         mSrcSetClip = Method(cSource, "set_resource", 1);
         if (!mSrcSetClip) {
             mSrcSetClip = Method(cSource, "set_clip", 1);
         }
         mSrcPlay = Method(cSource, "Play", 0);
+        mSrcPlayOneShot = Method(cSource, "PlayOneShot", 2);
         mSrcStop = Method(cSource, "Stop", 0);
+        mSrcGetLoop = Method(cSource, "get_loop", 0); // optional loop-state capture
         mSrcSetVolume = Method(cSource, "set_volume", 1);
         mSrcSetLoop = Method(cSource, "set_loop", 1);
         mSrcSetTime = Method(cSource, "set_time", 1);
@@ -319,8 +754,10 @@ namespace Radio {
             {"UnityWebRequest.get_downloadedBytes", mReqDownloaded},
             {"UnityWebRequest.get_error", mReqError},
             {"UnityWebRequest.Dispose", mReqDispose},
+            {"UnityWebRequest.SetRequestHeader", mReqSetHeader},
             {"AudioSource.set_clip", mSrcSetClip},
             {"AudioSource.Play", mSrcPlay},
+            {"AudioSource.PlayOneShot", mSrcPlayOneShot},
             {"AudioSource.Stop", mSrcStop},
             {"AudioSource.set_volume", mSrcSetVolume},
             {"AudioSource.set_loop", mSrcSetLoop},
@@ -350,10 +787,9 @@ namespace Radio {
             return false;
         }
         audioResolved = true;
-        Log("[Radio] audio APIs resolved (timeout setter %s, streamAudio %s -> %s)",
-            mReqSetTimeout ? "present" : "absent, optional",
-            mHandlerSetStream ? "present" : "absent",
-            mHandlerSetStream ? "streaming" : "full-download");
+        Log("[Radio] audio APIs resolved (timeout setter %s, range header %s, dspTime %s, playOneShot %s -> chunked 60s ranges)",
+            mReqSetTimeout ? "present" : "absent, optional", mReqSetHeader ? "present" : "absent",
+            mSettingsDspTime ? "present" : "absent, tick fallback", mSrcPlayOneShot ? "present" : "absent");
         return true;
     }
 
@@ -375,29 +811,53 @@ namespace Radio {
 
     // ---- stop / start ------------------------------------------------------------
     static void StopCurrentUnsafe(bool restoreVolume) {
-        if (source && Alive(source) && clip && mSrcGetClip && Call(mSrcGetClip, source, {}) == clip) {
+        if (source && Alive(source)) {
             if (mSrcStop) {
-                Call(mSrcStop, source, {});
+                Call(mSrcStop, source, {}); // stops main clip and any PlayOneShot chunk
             }
             if (mSrcSetClip) {
                 Call(mSrcSetClip, source, {nullptr}); // release the audio clip
             }
+            if (restoreVolume) {
+                if (nativeVol >= 0.f && mSrcSetVolume) {
+                    float v = nativeVol;
+                    Call(mSrcSetVolume, source, {&v}); // undo buffering duck/override
+                }
+                if (nativeLoopSaved && mSrcSetLoop) {
+                    bool on = nativeLoopWasOn;
+                    Call(mSrcSetLoop, source, {&on});
+                }
+            }
         }
         if (restoreVolume) {
-            if (source && Alive(source) && nativeVol >= 0.f && mSrcSetVolume) {
-                float v = nativeVol;
-                Call(mSrcSetVolume, source, {&v}); // undo buffering duck/override
-            }
             nativeVol = -1.f;
+            nativeLoopSaved = false;
         }
         if (request && mReqDispose) {
-            // Dispose only on stop/switch/failure, never while playing:
-            // whether disposing kills a live clip is unproven in this client,
-            // so the request is held for the whole playback. One at a time.
             Call(mReqDispose, request, {});
         }
+        if (prefetchReq && mReqDispose) {
+            Call(mReqDispose, prefetchReq, {});
+        }
+        if (retireReq && mReqDispose) {
+            Call(mReqDispose, retireReq, {});
+        }
         request = nullptr;
+        prefetchReq = nullptr;
+        retireReq = nullptr;
         clip = nullptr;
+        prefetchClip = nullptr;
+        prefetchReady = false;
+        prefetchPart = -1;
+        requestPart = -1;
+        partIndex = 0;
+        prefetchClipLen = 0.0;
+        curClipLen = 0.0;
+        paused = false;
+        pauseAtDsp = 0.0;
+        partStartDsp = 0.0;
+        retireAtDsp = 0.0;
+        nextPrefetchAtTick = 0;
         state = Idle;
         sawPlaying = false;
         waitForWrap = false;
@@ -408,11 +868,16 @@ namespace Radio {
             StopCurrentUnsafe(restoreVolume);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             request = nullptr;
+            prefetchReq = nullptr;
+            retireReq = nullptr;
             clip = nullptr;
+            prefetchClip = nullptr;
+            prefetchReady = false;
             state = Idle;
             retryAtTick = 0;
             if (restoreVolume) {
                 nativeVol = -1.f;
+                nativeLoopSaved = false;
             }
             Log("[Radio] stop faulted; pointers dropped");
         }
@@ -425,13 +890,72 @@ namespace Radio {
         Log("[Radio] off (%s)", why);
     }
 
+    // Build a Range request for one 60 s frame-aligned MP3 part. The server
+    // answers 206 with exactly those bytes; no whole-mix download happens.
+    static void* CreatePartRequest(const Station& s, int part, char* rangeOut, int cap) {
+        if (part < 0 || part >= s.parts) {
+            return nullptr;
+        }
+        const uint32_t start = s.bounds[part];
+        const uint32_t end = s.bounds[part + 1];
+        sprintf_s(rangeOut, size_t(cap), "bytes=%u-%u", start, end - 1);
+        // Overload trap: GetAudioClip(string, AudioType) and
+        // GetAudioClip(Uri, AudioType) are both 2-arg; verify handler class.
+        int32_t mpeg = 13;
+        bool ok = false;
+        void* req = Call(mGetAudioClip, nullptr, {Str(s.url), &mpeg}, &ok);
+        void* handler = (ok && req) ? Call(mReqGetHandler, req, {}) : nullptr;
+        const char* handlerClass = handler ? ClassName(objectClass(handler)) : "";
+        if (!ok || !req || !handler || strcmp(handlerClass, "DownloadHandlerAudioClip")) {
+            Log("[Radio] GetAudioClip failed part=%d ok=%d req=%d handler=%s", part + 1, ok, !!req,
+                handlerClass);
+            if (req && mReqDispose) {
+                Call(mReqDispose, req, {});
+            }
+            resolveFailed = true;
+            return nullptr;
+        }
+        bool headerOk = false;
+        Call(mReqSetHeader, req, {Str("Range"), Str(rangeOut)}, &headerOk);
+        if (!headerOk) {
+            Log("[Radio] SetRequestHeader(Range) failed part=%d; request aborted", part + 1);
+            if (mReqDispose) {
+                Call(mReqDispose, req, {});
+            }
+            resolveFailed = true;
+            return nullptr;
+        }
+        if (mReqSetTimeout) {
+            int32_t timeoutSec = 60;
+            Call(mReqSetTimeout, req, {&timeoutSec});
+        }
+        Call(mReqSend, req, {});
+        if (!UiRuntime::Remember(req)) {
+            Log("[Radio] request rooting unavailable; continuing unrooted");
+        }
+        return req;
+    }
+
+    static void QueuePrefetch(const Station& s, int nextPart) {
+        if (prefetchReq || prefetchReady) {
+            return;
+        }
+        char range[64];
+        void* req = CreatePartRequest(s, nextPart, range, sizeof(range));
+        if (!req) {
+            nextPrefetchAtTick = GetTickCount64() + 5000;
+            return;
+        }
+        prefetchReq = req;
+        prefetchPart = nextPart;
+    }
+
     // Pump only, main thread. pick: 0 = Off, 1..9 = station.
     static void StartStation(int pick) {
         // Any station pick keeps the native placeholder muted until the real
         // station clip is ready; only leaving stations (pick 0) restores volume.
         StopCurrent(pick == 0);
         currentPick = pick;
-        seekCorrections = 0;
         retryAtTick = 0;
         if (pick == 0) {
             RefreshSelection();
@@ -461,8 +985,6 @@ namespace Radio {
             }
         }
         if (!resolved || !MakeHost()) {
-            // Resolve/MakeHost already logged. Keep this pick and retry muted
-            // unless an essential API is permanently missing.
             if (!resolveFailed) {
                 retryAtTick = GetTickCount64() + 5000;
             }
@@ -470,83 +992,63 @@ namespace Radio {
             TitleForState();
             return;
         }
-        // Overload trap: GetAudioClip(string, AudioType) and
-        // GetAudioClip(Uri, AudioType) are both 2-arg and Method() matches
-        // name+argc only, so the first match could be the Uri overload.
-        // Call with ok-flag + handler class check; a wrong overload throws
-        // or returns a non-audio handler, and radio latches off instead of
-        // retrying. AudioType.MPEG = 13 (verified from manifest encodes).
-        int32_t mpeg = 13;
-        bool ok = false;
-        void* req = Call(mGetAudioClip, nullptr, {Str(s.url), &mpeg}, &ok);
-        void* handler = (ok && req) ? Call(mReqGetHandler, req, {}) : nullptr;
-        const char* handlerClass = handler ? ClassName(objectClass(handler)) : "";
-        if (!ok || !req || !handler || strcmp(handlerClass, "DownloadHandlerAudioClip")) {
-            Log("[Radio] GetAudioClip failed ok=%d req=%d handler=%s (audio stays muted, "
-                "not playing OST)",
-                ok, !!req, handlerClass);
-            if (req && mReqDispose) {
-                Call(mReqDispose, req, {});
-            }
-            resolveFailed = true;
+        char range[64];
+        void* req = CreatePartRequest(s, 0, range, sizeof(range));
+        if (!req) {
             RefreshSelection();
             TitleForState();
             return;
         }
-        if (mHandlerSetStream) {
-            bool yes = true;
-            Call(mHandlerSetStream, handler, {&yes}); // BEFORE SendWebRequest when available
-        }
-        if (mReqSetTimeout) {
-            int32_t timeoutSec = 120;
-            Call(mReqSetTimeout, req, {&timeoutSec});
-        }
-        Call(mReqSend, req, {});
         request = req;
-        if (!UiRuntime::Remember(request)) {
-            Log("[Radio] request rooting unavailable; continuing unrooted");
-        }
+        requestPart = 0;
+        partIndex = 0;
         state = Buffering;
         bufferStartTick = GetTickCount64();
-        double pos = PosFor(s);
-        waitForWrap = (s.durationSec - pos) < 15.0;
         RefreshSelection();
         TitleForState();
-        Log("[Radio] pick %d %s pos=%.1f dur=%.1f mode=%s url=%s%s", s.id, s.name, pos, s.durationSec,
-            mHandlerSetStream ? "stream" : "full-download", s.url,
-            waitForWrap ? " (near loop end)" : "");
+        Log("[Radio] pick %d %s chunked-from-start parts=%d first=%s url=%s", s.id, s.name, s.parts,
+            range, s.url);
     }
 
-    static void BeginPlayback(const Station& s, double pos, ULONGLONG now) {
-        void* handler = Call(mReqGetHandler, request, {});
+    static void BeginInitialPlayback(const Station& s, ULONGLONG now) {
+        void* handler = request ? Call(mReqGetHandler, request, {}) : nullptr;
         void* c = handler ? Call(mHandlerGetClip, handler, {}) : nullptr;
         if (!c) {
-            Log("[Radio] audio clip null at pos=%.1f; retrying muted", pos);
+            Log("[Radio] audio clip null for part 1/%d; retrying muted", s.parts);
             StopCurrent(false);
             retryAtTick = now + 5000;
             return;
         }
         clip = c;
         float len = Unbox<float>(Call(mClipLength, clip, {}), 0.f);
-        double seek = pos;
-        if (len > 1.f && seek >= double(len)) {
-            seek = fmod(seek, double(len)); // manifest/encode duration drift guard
+        curClipLen = double(len > 0.f ? len : 60.0);
+        float vol = 0.f;
+        if (source && Alive(source)) {
+            if (!nativeLoopSaved) {
+                if (mSrcGetLoop) {
+                    nativeLoopWasOn = Unbox<bool>(Call(mSrcGetLoop, source, {}), false);
+                    nativeLoopSaved = true;
+                }
+                bool noLoop = false;
+                if (mSrcSetLoop) {
+                    Call(mSrcSetLoop, source, {&noLoop}); // chunks loop via prefetch, not 60s clip loop
+                }
+            }
+            float base = nativeVol >= 0.f ? nativeVol : userVol;
+            vol = (std::max)(0.f, (std::min)(1.f, base * powf(10.f, s.gainDb / 20.f) * kVolumeBump));
+            Call(mSrcSetClip, source, {clip});
+            Call(mSrcSetVolume, source, {&vol});
         }
-        float base = nativeVol >= 0.f ? nativeVol : userVol;
-        float vol = (std::max)(0.f, (std::min)(1.f, base * powf(10.f, s.gainDb / 20.f)));
-        Call(mSrcSetClip, source, {clip});
-        Call(mSrcSetVolume, source, {&vol});
-        // loop flag left native (prop loop/shuffle settings own it)
         Call(mSrcPlay, source, {});
-        float t = float(seek);
-        Call(mSrcSetTime, source, {&t});
-        state = Playing;
+        partStartDsp = DspNow();
         playingSinceTick = now;
-        lastDriftTick = now;
-        sawPlaying = false;
-        restartFailures = 0;
+        paused = false;
+        state = Playing;
+        partIndex = requestPart;
+        nextPrefetchAtTick = 0;
         TitleForState();
-        Log("[Radio] playing %d %s at %.1f len=%.1f vol=%.3f", s.id, s.name, seek, len, vol);
+        Log("[Radio] playing %d %s at 0.0 part=1/%d len=%.1f vol=%.3f", s.id, s.name, s.parts, curClipLen,
+            vol);
     }
 
     static bool ResolveCardHelpers(); // defined below (card section)
@@ -870,8 +1372,11 @@ namespace Radio {
             return;
         }
         ULONGLONG now = GetTickCount64();
-        if (now - lastPumpTick < 250) {
-            return; // 250 ms throttle, same as UiFix/Ultra polls
+        // 40 ms service while a station plays so a prefetched 60 s part can be
+        // handed to PlayOneShot at the boundary with no audible gap.
+        ULONGLONG interval = state == Playing ? 40 : 250;
+        if (now - lastPumpTick < interval) {
+            return;
         }
         lastPumpTick = now;
         NativeScan(now); // probe/extend/detect; may set radioPendingPick
@@ -913,108 +1418,159 @@ namespace Radio {
             bool done = Unbox<bool>(Call(mReqIsDone, request, {}), false);
             int32_t result = Unbox<int32_t>(Call(mReqResult, request, {}), 0);
             uint64_t got = Unbox<uint64_t>(Call(mReqDownloaded, request, {}), 0);
-            if (done && result != 1) { // UnityWebRequest.Result.Success == 1
+            if (done && result != 1) {
                 char err[128] = "";
                 NameAscii(Call(mReqError, request, {}), err, sizeof(err));
-                Log("[Radio] stream failed result=%d downloaded=%llu err='%s'; retrying muted", result,
-                    (unsigned long long)got, err);
+                Log("[Radio] part 1 stream failed result=%d downloaded=%llu err='%s'; retrying muted",
+                    result, (unsigned long long)got, err);
                 StopCurrent(false);
                 retryAtTick = now + 8000;
                 return;
             }
-            double pos = PosFor(s);
-            bool nearEnd = (s.durationSec - pos) < 15.0;
-            // Streaming mode (set_streamAudio present): seek once CBR math says
-            // pos+10 s is local. Full-download mode (2026): wait until the whole
-            // MP3 is downloaded and decoded into the AudioClip.
-            bool ready = done;
-            if (!ready && mHandlerSetStream && !nearEnd &&
-                double(got) >= kByteRate * (pos + 10.0)) {
-                ready = true;
-            }
-            if (ready) {
-                Log("[Radio] buffered %llu bytes for pos=%.1f done=%d; starting", (unsigned long long)got,
-                    pos, done);
-                BeginPlayback(s, pos, now);
+            if (done) {
+                Log("[Radio] part 1 buffered %llu bytes; starting at 0.0", (unsigned long long)got);
+                BeginInitialPlayback(s, now);
                 return;
             }
-            ULONGLONG limit = mHandlerSetStream ? (waitForWrap ? 50000 : 30000) : 120000;
-            if (now - bufferStartTick > limit) {
-                Log("[Radio] buffer timeout %llums got=%llu pos=%.1f; retrying muted",
-                    (unsigned long long)(now - bufferStartTick), (unsigned long long)got, pos);
+            if (now - bufferStartTick > 45000) {
+                Log("[Radio] part 1 buffer timeout %llums got=%llu; retrying muted",
+                    (unsigned long long)(now - bufferStartTick), (unsigned long long)got);
                 StopCurrent(false);
                 retryAtTick = now + 8000;
             }
             return;
         }
 
-        // Playing.
-        bool playing = Unbox<bool>(Call(mSrcIsPlaying, source, {}), false);
-        if (playing) {
-            sawPlaying = true;
-        }
-        if (now - lastTitleTick >= 1000) {
-            lastTitleTick = now;
-            TitleForState(); // writes only on change
-        }
-        if (!playing && sawPlaying && now - playingSinceTick > 2000 &&
-            !(clip && mSrcGetClip && Call(mSrcGetClip, source, {}) == clip &&
-              Unbox<float>(Call(mSrcGetTime, source, {}), 0.f) > 0.f &&
-              Unbox<float>(Call(mSrcGetTime, source, {}), 0.f) < float(s.durationSec) - 5.f)) {
-            // (guard above: native pause keeps our clip + mid time; not an end)
-            // Loop end (or stream died). Reuse the clip when the download
-            // finished -- no new request, no extra host quota.
-            bool done = request && Unbox<bool>(Call(mReqIsDone, request, {}), false);
-            int32_t result = request ? Unbox<int32_t>(Call(mReqResult, request, {}), 0) : 0;
-            double pos = PosFor(s);
-            if (done && result == 1 && clip && Alive(clip)) {
-                Call(mSrcPlay, source, {});
-                float t = float(pos);
-                Call(mSrcSetTime, source, {&t});
-                playingSinceTick = now;
-                sawPlaying = false;
-                Log("[Radio] loop restart %d %s at %.1f (clip reused)", s.id, s.name, pos);
-            } else if (++restartFailures <= 3) {
-                int pick = currentPick;
-                Log("[Radio] playback ended early (done=%d result=%d); restart %d/3", done, result,
-                    restartFailures);
-                StartStation(pick);
-            } else {
-                Log("[Radio] playback ended and restarts exhausted; off");
-                GoOff("restarts exhausted");
+        // Playing: manage one prefetched next part and a dsp-time boundary.
+        double dspNow = DspNow();
+        if (retireReq && dspNow >= retireAtDsp) {
+            if (mReqDispose) {
+                Call(mReqDispose, retireReq, {});
             }
-            return;
+            retireReq = nullptr;
         }
-        // Drift: seek-correct only past 2 s and only into buffered audio;
-        // smaller drift is left alone (seek clicks are worse). Bounded.
-        if (playing && now - lastDriftTick >= 5000) {
-            lastDriftTick = now;
-            double expected = PosFor(s);
-            double actual = double(Unbox<float>(Call(mSrcGetTime, source, {}), 0.f));
-            double diff = expected - actual;
-            if (diff > s.durationSec / 2) {
-                diff -= s.durationSec;
-            } else if (diff < -s.durationSec / 2) {
-                diff += s.durationSec;
-            }
-            if (fabs(diff) > 2.0 && seekCorrections < 20) {
-                bool done = request && Unbox<bool>(Call(mReqIsDone, request, {}), false);
-                uint64_t got = request ? Unbox<uint64_t>(Call(mReqDownloaded, request, {}), 0) : 0;
-                if (done || double(got) >= kByteRate * (expected + 10.0)) {
-                    float t = float(expected);
-                    Call(mSrcSetTime, source, {&t});
-                    ++seekCorrections;
-                    Log("[Radio] drift %.1fs corrected to %.1f (%d/20)", diff, expected, seekCorrections);
+        if (prefetchReq) {
+            bool done = Unbox<bool>(Call(mReqIsDone, prefetchReq, {}), false);
+            int32_t result = Unbox<int32_t>(Call(mReqResult, prefetchReq, {}), 0);
+            if (done) {
+                if (result != 1) {
+                    char err[128] = "";
+                    NameAscii(Call(mReqError, prefetchReq, {}), err, sizeof(err));
+                    Log("[Radio] part %d prefetch failed result=%d err='%s'; will retry",
+                        prefetchPart + 1, result, err);
+                    if (mReqDispose) {
+                        Call(mReqDispose, prefetchReq, {});
+                    }
+                    prefetchReq = nullptr;
+                    prefetchPart = -1;
+                    nextPrefetchAtTick = now + 5000;
+                } else {
+                    void* handler = Call(mReqGetHandler, prefetchReq, {});
+                    void* c = handler ? Call(mHandlerGetClip, handler, {}) : nullptr;
+                    if (!c) {
+                        Log("[Radio] part %d prefetched clip null; will retry", prefetchPart + 1);
+                        if (mReqDispose) {
+                            Call(mReqDispose, prefetchReq, {});
+                        }
+                        prefetchReq = nullptr;
+                        prefetchPart = -1;
+                        nextPrefetchAtTick = now + 5000;
+                    } else {
+                        float len = Unbox<float>(Call(mClipLength, c, {}), 0.f);
+                        prefetchClip = c;
+                        prefetchClipLen = double(len > 0.f ? len : 60.0);
+                        prefetchReady = true;
+                        Log("[Radio] prefetched part %d/%d len=%.1f", prefetchPart + 1, s.parts,
+                            prefetchClipLen);
+                    }
                 }
             }
         }
+        double effectiveNow = dspNow;
+        double remaining = (partStartDsp + curClipLen) - dspNow;
+        bool playing = Unbox<bool>(Call(mSrcIsPlaying, source, {}), true);
+        if (paused) {
+            if (playing && now - playingSinceTick > 300) {
+                partStartDsp += dspNow - pauseAtDsp;
+                paused = false;
+                playingSinceTick = now;
+                Log("[Radio] playback resumed");
+            } else {
+                effectiveNow = pauseAtDsp;
+                remaining = (partStartDsp + curClipLen) - effectiveNow;
+            }
+        } else if (!playing && now - playingSinceTick > 600 && remaining > 0.75) {
+            paused = true;
+            pauseAtDsp = dspNow;
+            Log("[Radio] native pause detected (%.1fs left in part)", remaining);
+        }
+
+        // Start prefetching the next 60 s part while the current one plays.
+        if (!prefetchReq && !prefetchReady && now >= nextPrefetchAtTick) {
+            int next = partIndex + 1;
+            if (next >= s.parts) {
+                next = 0; // full mix loops from the top once the last part ends
+            }
+            QueuePrefetch(s, next);
+        }
+        if (paused) {
+            return;
+        }
+
+        if (prefetchReady && remaining <= 0.045) {
+            double oldLen = curClipLen;
+            double oldStart = partStartDsp;
+            int newPart = prefetchPart;
+            float one = 1.0f;
+            bool ok = false;
+            Call(mSrcPlayOneShot, source, {prefetchClip, &one}, &ok);
+            if (!ok) {
+                Log("[Radio] PlayOneShot failed; falling back to clip swap");
+                Call(mSrcSetClip, source, {prefetchClip});
+                Call(mSrcPlay, source, {});
+            }
+            if (retireReq && mReqDispose) {
+                Call(mReqDispose, retireReq, {});
+            }
+            retireReq = request;
+            retireAtDsp = DspNow() + 2.0;
+            request = prefetchReq;
+            prefetchReq = nullptr;
+            clip = prefetchClip;
+            prefetchClip = nullptr;
+            prefetchReady = false;
+            prefetchPart = -1;
+            curClipLen = prefetchClipLen > 0.0 ? prefetchClipLen : 60.0;
+            if (remaining < -0.25) {
+                partStartDsp = DspNow();
+                Log("[Radio] part boundary gap %.2fs; resynced to now", -remaining);
+            } else {
+                partStartDsp = oldStart + oldLen;
+            }
+            partIndex = newPart;
+            playingSinceTick = now;
+            nextPrefetchAtTick = 0;
+            TitleForState();
+            Log("[Radio] part %d/%d %s started (len=%.1f)", partIndex + 1, s.parts, s.name,
+                curClipLen);
+        }
     }
+
     static void OnPumpFault() {
         // Drop raw pointers so a stale object cannot fault every tick;
         // next Settings open rebuilds/adopts the card, next pick re-resolves
         // the host. Audio resolution stays latched as-is.
         request = nullptr;
+        prefetchReq = nullptr;
+        retireReq = nullptr;
         clip = nullptr;
+        prefetchClip = nullptr;
+        prefetchReady = false;
+        prefetchPart = -1;
+        requestPart = -1;
+        partIndex = 0;
+        paused = false;
+        nativeLoopSaved = false;
         host = nullptr;
         source = nullptr;
         card = nullptr;
@@ -1028,6 +1584,7 @@ namespace Radio {
         nativeStationSeen = 0;
         nativeVol = -1.f;
         retryAtTick = 0;
+        nextPrefetchAtTick = 0;
         Log("[Radio] pump fault; radio off, cached pointers dropped");
     }
     static void Pump() {
