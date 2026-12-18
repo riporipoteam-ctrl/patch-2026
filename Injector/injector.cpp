@@ -138,8 +138,24 @@ int wmain(int argc, wchar_t** argv) {
     if (!mutex) {
         return 3;
     }
-    const DWORD lockResult = WaitForSingleObject(mutex, INFINITE);
+    DWORD lockResult = WAIT_TIMEOUT;
+    const ULONGLONG mutexDeadline = GetTickCount64() + 8000;
+    while (GetTickCount64() < mutexDeadline) {
+        lockResult = WaitForSingleObject(mutex, 250);
+        if (lockResult == WAIT_OBJECT_0 || lockResult == WAIT_ABANDONED) {
+            break;
+        }
+    }
     if (lockResult != WAIT_OBJECT_0 && lockResult != WAIT_ABANDONED) {
+        // Another injector is already watching this install (a leftover from an
+        // earlier aborted launch). Leave the attach to it and exit cleanly so a
+        // new launch never blocks behind it forever.
+        HANDLE existing = OpenEventW(SYNCHRONIZE, FALSE, ReadyName(root).c_str());
+        if (existing) {
+            CloseHandle(existing);
+            CloseHandle(mutex);
+            return 0;
+        }
         CloseHandle(mutex);
         return 3;
     }
@@ -147,7 +163,7 @@ int wmain(int argc, wchar_t** argv) {
     // injector is about to watch for the client, not that the DLL's asynchronous
     // initialization has completed. Start the game after this handshake so the
     // early Referee arena seam can be reached before its first dereference.
-    HANDLE ready = CreateEventW(nullptr, TRUE, TRUE, ReadyName(root).c_str());
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, ReadyName(root).c_str());
     if (!ready) {
         ReleaseMutex(mutex);
         CloseHandle(mutex);
@@ -161,7 +177,11 @@ int wmain(int argc, wchar_t** argv) {
     // coexist. A different configured path can leave this loop waiting forever.
     // Already-loaded current/legacy patches are skipped to prevent double hooks.
     const std::wstring expected = root + L"\\RecRoom.exe";
+    const ULONGLONG watchDeadline = GetTickCount64() + 120000;
     while (!process.hProcess) {
+        if (GetTickCount64() >= watchDeadline) {
+            break;
+        }
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         PROCESSENTRY32W entry{};
         entry.dwSize = sizeof(entry);
@@ -193,8 +213,15 @@ int wmain(int argc, wchar_t** argv) {
             CloseHandle(snap);
         }
         if (!process.hProcess) {
-            Sleep(1);
+            Sleep(25);
         }
+    }
+    if (!process.hProcess) {
+        puts("[-] RecRoom.exe did not start within 120 seconds; injector exiting.");
+        CloseHandle(ready);
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
+        return 1;
     }
     printf("[+] Found unpatched game, PID %lu\n", process.dwProcessId);
     puts("[*] Preparing the client for patch loading...");
