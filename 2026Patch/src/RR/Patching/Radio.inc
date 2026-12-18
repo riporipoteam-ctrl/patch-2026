@@ -32,7 +32,16 @@
 // Consequence: with FLUXREC_DISABLE_ULTRA=1 there is no pump/card route,
 // so radio cannot run in v1 even if enabled; Start() logs that dependency.
 //
-// Playback is an additive 2D AudioSource streaming the full station mix
+// NATIVE PROP (2026-12-18, owner correction): stations live in the
+// native Radio prop track list (Dorm/RecCenter/MakerPen Toys), NOT
+// Settings. Probe+extension below: resolve RecRoom.Radio/SFXTrack by
+// name, log methods/fields/instances, and ONLY if array is exactly 41
+// with native first/last names, swap in a 50-entry array (41 native +
+// 9 cloned SFXTracks named FLUX FM..NORTH POLE FM). Native menu then
+// shows 42/50..50/50 via GetNowPlayingString; pump detects station
+// from that string/label and streams into the prop's own AudioSource.
+// Settings card code below is retained dormant (not chained).
+// Playback streams into the native prop AudioSource (spatial) the full station mix
 // (UnityWebRequestMultimedia.GetAudioClip, AudioType.MPEG,
 // DownloadHandlerAudioClip.streamAudio=true set BEFORE SendWebRequest).
 // The native 1-41 radio/OST is untouched and keeps playing underneath:
@@ -126,6 +135,18 @@ namespace Radio {
     static bool cardHelpersResolved = false;
     static bool cardHelpersFailed = false; // latch, same reason
     static char lastTitle[96] = "";
+    // ---- native Radio prop state -------------------------------------------
+    static void *cRadio = nullptr, *cRadioScreen = nullptr, *cSfxTrack = nullptr;
+    static void* tRadio = nullptr;
+    static int32_t fTracks = -1, fAudioSource = -1, fTrackText = -1;
+    static int32_t fFriendly = -1, fClip = -1, fGuid = -1;
+    static void* mNowPlaying = nullptr;
+    static bool nativeResolved = false, nativeFailed = false, probeLogged = false;
+    static ULONGLONG lastNativeScan = 0;
+    static void* activeRadio = nullptr;   // instance currently on a station
+    static float nativeVol = -1.f;        // prop volume before duck/override
+    static void* placeholderClip[9] = {}; // cloned native clips in SFXTracks 42-50
+    static int nativeStationSeen = 0;     // last detected 42..50, 0 = native/off
 
     // ---- resolved audio APIs (lazy, first pick only) ------------------------
     static bool audioResolved = false;
@@ -134,7 +155,7 @@ namespace Radio {
         *mReqError, *mReqDispose, *mReqSetTimeout;
     static void *mSrcSetClip, *mSrcPlay, *mSrcStop, *mSrcSetVolume, *mSrcSetLoop, *mSrcSetTime,
         *mSrcGetTime, *mSrcIsPlaying, *mSrcSetSpatialBlend, *mSrcSetPlayOnAwake;
-    static void *mClipLength, *mDontDestroyOnLoad;
+    static void *mClipLength, *mDontDestroyOnLoad, *mSrcGetVolume, *mSrcGetClip;
     static void* tAudioSource = nullptr;
 
     static double SystemUtcNow() {
@@ -250,6 +271,8 @@ namespace Radio {
         mSrcSetSpatialBlend = Method(cSource, "set_spatialBlend", 1);
         mSrcSetPlayOnAwake = Method(cSource, "set_playOnAwake", 1);
         mClipLength = Method(cClip, "get_length", 0);
+        mSrcGetVolume = Method(cSource, "get_volume", 0);
+        mSrcGetClip = Method(cSource, "get_clip", 0);
         mDontDestroyOnLoad = Method(cObject, "DontDestroyOnLoad", 1);
         if (cSource && !tAudioSource) {
             tAudioSource = typeObject(classType(cSource));
@@ -285,6 +308,8 @@ namespace Radio {
             {"AudioSource.set_spatialBlend", mSrcSetSpatialBlend},
             {"AudioSource.set_playOnAwake", mSrcSetPlayOnAwake},
             {"AudioClip.get_length", mClipLength},
+            {"AudioSource.get_volume", mSrcGetVolume},
+            {"AudioSource.get_clip", mSrcGetClip},
             {"Object.DontDestroyOnLoad", mDontDestroyOnLoad},
             {"AudioSource type", tAudioSource},
         };
@@ -317,73 +342,25 @@ namespace Radio {
     // an in-flight UnityWebRequest from native code is unproven and is a
     // named duo-proof risk; il2cpp_gchandle slots are unverified, so no
     // guessed slot is used here.
+    // Native prop owns the AudioSource (spatial, native volume/pause).
+    // No cloned host/card needed. source/activeRadio set by NativeScan
+    // detection before StartStation is called.
     static bool MakeHost() {
-        if (host && source && Alive(host) && Alive(source)) {
-            return true;
-        }
-        host = nullptr;
-        source = nullptr;
-        void* tmpl = nullptr;
-        for (void* opt : options) {
-            if (opt && Alive(opt)) {
-                tmpl = opt;
-                break;
-            }
-        }
-        if (!tmpl) {
-            Log("[Radio] no live option object to clone as audio host; staying off");
-            return false;
-        }
-        void* clone = Clone(tmpl);
-        if (!clone) {
-            Log("[Radio] host clone failed; staying off");
-            return false;
-        }
-        StripGameBehaviours(clone);
-        SetName(clone, "FluxRadioHost");
-        void* cloneT = Call(mGoTransform, clone, {});
-        bool keepWorld = false, on = true, off = false;
-        if (cloneT) {
-            Call(mSetParent, cloneT, {nullptr, &keepWorld}); // detach from Settings page
-            int32_t count = Unbox<int32_t>(Call(mChildCount, cloneT, {}), 0);
-            for (int32_t i = 0; i < count && i < 64; ++i) { // bounded
-                void* child = Call(mGetChild, cloneT, {&i});
-                void* childGo = child ? GameObjectOf(child) : nullptr;
-                if (childGo) {
-                    Call(mSetActive, childGo, {&off}); // hide cloned label/indicator
-                }
-            }
-        }
-        Call(mSetActive, clone, {&on});
-        Call(mDontDestroyOnLoad, nullptr, {clone});
-        void* src = Call(mAddComponent, clone, {tAudioSource});
-        if (!src) {
-            Log("[Radio] AddComponent(AudioSource) failed; staying off");
-            Call(mDestroy, nullptr, {clone});
-            return false;
-        }
-        float zero = 0.f;
-        Call(mSrcSetSpatialBlend, src, {&zero}); // 2D
-        Call(mSrcSetPlayOnAwake, src, {&off});
-        Call(mSrcSetLoop, src, {&off}); // loop handled by the state machine
-        host = clone;
-        source = src;
-        // Root host+source in UiRuntime's GCHandle table (released on
-        // scene reset/fault, after radioClearCard; DontDestroyOnLoad
-        // keeps the native object alive across scenes regardless).
-        if (!UiRuntime::Remember(host) || !UiRuntime::Remember(source)) {
-            Log("[Radio] host/source rooting unavailable; continuing unrooted");
-        }
-        Log("[Radio] audio host ready (DontDestroyOnLoad clone + AudioSource)");
-        return true;
+        return source && Alive(source) && activeRadio && Alive(activeRadio);
     }
 
     // ---- stop / start ------------------------------------------------------------
     static void StopCurrentUnsafe() {
-        if (source && Alive(source)) {
+        if (source && Alive(source) && clip && mSrcGetClip &&
+            Call(mSrcGetClip, source, {}) == clip) {
             Call(mSrcStop, source, {});
             Call(mSrcSetClip, source, {nullptr}); // release the streaming clip
         }
+        if (source && Alive(source) && nativeVol >= 0.f && mSrcSetVolume) {
+            float v = nativeVol;
+            Call(mSrcSetVolume, source, {&v}); // undo buffering duck/override
+        }
+        nativeVol = -1.f;
         if (request) {
             // Dispose only on stop/switch/failure, never while playing:
             // whether disposing kills a live streaming clip is unproven in
@@ -464,6 +441,13 @@ namespace Radio {
             TitleForState();
             return;
         }
+        // Duck the placeholder native clip while buffering; capture the
+        // prop's own volume first so Stop/Begin can restore/scale it.
+        if (nativeVol < 0.f && mSrcGetVolume) {
+            nativeVol = Unbox<float>(Call(mSrcGetVolume, source, {}), 0.5f);
+        }
+        float zeroVol = 0.f;
+        Call(mSrcSetVolume, source, {&zeroVol});
         bool yes = true;
         Call(mHandlerSetStream, handler, {&yes}); // BEFORE SendWebRequest
         if (mReqSetTimeout) {
@@ -499,11 +483,11 @@ namespace Radio {
         if (len > 1.f && seek >= double(len)) {
             seek = fmod(seek, double(len)); // manifest/encode duration drift guard
         }
-        float vol = StationVolume(s);
-        bool off = false;
+        float base = nativeVol >= 0.f ? nativeVol : userVol;
+        float vol = (std::max)(0.f, (std::min)(1.f, base * powf(10.f, s.gainDb / 20.f)));
         Call(mSrcSetClip, source, {clip});
         Call(mSrcSetVolume, source, {&vol});
-        Call(mSrcSetLoop, source, {&off});
+        // loop flag left native (prop loop/shuffle settings own it)
         float t = float(seek);
         Call(mSrcSetTime, source, {&t});
         Call(mSrcPlay, source, {});
@@ -516,6 +500,232 @@ namespace Radio {
         Log("[Radio] playing %d %s at %.1f len=%.1f vol=%.3f", s.id, s.name, seek, len, vol);
     }
 
+    static bool ResolveCardHelpers(); // defined below (card section)
+    // ---- native Radio prop: probe + array extension + detection -------------
+    // Fail-closed: mutation only if RecRoom.Radio resolves, tracks field
+    // exists, array length is exactly 41 and first/last friendly names are
+    // the native Sport Funk / Homestead Varmint. Anything else = log only.
+    static void WriteField(void* obj, int32_t off, void* val) {
+        void** f = &At<void*>(obj, off);
+        *f = val;
+        if (writeBarrier) {
+            writeBarrier(f, val);
+        }
+    }
+    static void TrackNameAscii(void* track, char* buf, int cap) {
+        buf[0] = 0;
+        if (track && fFriendly >= 0) {
+            NameAscii(At<void*>(track, fFriendly), buf, cap);
+        }
+    }
+    static void LogClassMethods(const char* label, void* klass) {
+        if (!klass) {
+            Log("[Radio] probe %s class=null", label);
+            return;
+        }
+        Log("[Radio] probe %s class=%s ns=%s", label, ClassName(klass), ClassNs(klass));
+        void* it = nullptr;
+        int n = 0;
+        while (void* m = classMethods(klass, &it)) {
+            if (++n <= 120) {
+                Log("[Radio] probe %s method %s/%u", label, methodName(m), methodParamCount(m));
+            }
+        }
+        Log("[Radio] probe %s methods total=%d", label, n);
+    }
+    static bool ResolveNative() {
+        if (nativeResolved) {
+            return true;
+        }
+        if (!ResolveCardHelpers()) { // mClone/mFindObjects/mGetName/fText/fCachedPtr
+            return false;
+        }
+        void* app = Image("Assembly-CSharp");
+        if (!app) {
+            return false; // retry next scan; game assembly may load late
+        }
+        cRadio = classFromName(app, "RecRoom", "Radio");
+        if (!cRadio) cRadio = classFromName(app, "", "Radio");
+        cRadioScreen = classFromName(app, "RecRoom", "RadioScreen");
+        if (!cRadioScreen) cRadioScreen = classFromName(app, "", "RadioScreen");
+        cSfxTrack = classFromName(app, "RecRoom", "SFXTrack");
+        if (!cSfxTrack) cSfxTrack = classFromName(app, "", "SFXTrack");
+        if (!probeLogged) {
+            probeLogged = true;
+            LogClassMethods("Radio", cRadio);
+            LogClassMethods("RadioScreen", cRadioScreen);
+            LogClassMethods("SFXTrack", cSfxTrack);
+        }
+        if (!cRadio || !cSfxTrack) {
+            if (!nativeFailed) {
+                nativeFailed = true;
+                Log("[Radio] probe FAILED radio=%d sfx=%d screen=%d; native extension off, "
+                    "log above names what exists",
+                    !!cRadio, !!cSfxTrack, !!cRadioScreen);
+            }
+            return false;
+        }
+        fTracks = FieldOffset(cRadio, "tracks");
+        fAudioSource = FieldOffset(cRadio, "audioSource");
+        fTrackText = FieldOffset(cRadio, "trackTextMesh");
+        fFriendly = FieldOffset(cSfxTrack, "friendlyName");
+        fClip = FieldOffset(cSfxTrack, "clip");
+        fGuid = FieldOffset(cSfxTrack, "guid");
+        mNowPlaying = Method(cRadio, "GetNowPlayingString", 0);
+        tRadio = TypeOf(cRadio);
+        Log("[Radio] probe fields tracks=%d audioSource=%d trackText=%d friendly=%d clip=%d "
+            "guid=%d nowPlaying=%d find=%d clone=%d arrayNew=%d",
+            fTracks, fAudioSource, fTrackText, fFriendly, fClip, fGuid, !!mNowPlaying,
+            !!mFindObjects, !!mClone, !!byteArrayNew);
+        if (fTracks < 0 || fAudioSource < 0 || fFriendly < 0 || fClip < 0 || !tRadio ||
+            !mFindObjects || !mClone || !byteArrayNew) {
+            nativeFailed = true;
+            Log("[Radio] probe FAILED field/method missing; native extension off (log-only)");
+            return false;
+        }
+        nativeResolved = true;
+        return true;
+    }
+    static bool ExtendRadio(void* inst, void* arr) {
+        // Clone 9 distinct native SFXTracks (distinct cloned GUIDs; room-save
+        // persistence by GUID may restore the native twin - known v1 limit),
+        // rename to stations, placeholder clip = that track's native clip
+        // (ducked to 0 while the station buffers, then replaced by stream).
+        void* next = byteArrayNew(objectClass(arr), 50);
+        if (!next || ArrayLen(next) != 50) {
+            Log("[Radio] native array alloc failed len=%zu", ArrayLen(next));
+            return false;
+        }
+        for (size_t i = 0; i < 41; ++i) {
+            void** slot = &At<void*>(next, 0x20 + int32_t(i * 8));
+            *slot = ArrayAt(arr, i);
+            if (writeBarrier) writeBarrier(slot, *slot);
+        }
+        for (int i = 0; i < kStationCount; ++i) {
+            void* src = ArrayAt(arr, size_t(i));
+            void* clone = src ? Clone(src) : nullptr;
+            if (!clone) {
+                Log("[Radio] native SFXTrack clone %d failed; extension aborted", i);
+                return false; // old array untouched
+            }
+            WriteField(clone, fFriendly, Str(kStations[i].name));
+            // clip field keeps cloned native clip as placeholder.
+            placeholderClip[i] = At<void*>(clone, fClip);
+            SetName(clone, kStations[i].name);
+            void** slot = &At<void*>(next, 0x20 + int32_t((41 + i) * 8));
+            *slot = clone;
+            if (writeBarrier) writeBarrier(slot, clone);
+            UiRuntime::Remember(clone);
+        }
+        UiRuntime::Remember(next);
+        UiRuntime::Remember(inst);
+        WriteField(inst, fTracks, next);
+        char first[64], last[64];
+        TrackNameAscii(ArrayAt(next, 41), first, sizeof(first));
+        TrackNameAscii(ArrayAt(next, 49), last, sizeof(last));
+        Log("[Radio] native EXTENDED tracks 41->50 first42='%s' last50='%s' inst=%p", first, last,
+            inst);
+        return true;
+    }
+    static int ParseNowPlaying(void* inst, char* buf, int cap) {
+        buf[0] = 0;
+        void* str = nullptr;
+        if (mNowPlaying) {
+            bool ok = false;
+            str = Call(mNowPlaying, inst, {}, &ok);
+            if (!ok) str = nullptr;
+        }
+        if (!str && fTrackText >= 0 && fText >= 0) {
+            void* label = At<void*>(inst, fTrackText);
+            if (label && Alive(label)) {
+                str = At<void*>(label, fText);
+            }
+        }
+        if (!str) {
+            return 0;
+        }
+        NameAscii(str, buf, cap);
+        int n = 0;
+        const char* p = buf;
+        while (*p >= '0' && *p <= '9') {
+            n = n * 10 + (*p++ - '0');
+        }
+        return (*p == '/' && n >= 1 && n <= 50) ? n : 0;
+    }
+    static void NativeScanUnsafe(ULONGLONG now) {
+        if (!enabled || now - lastNativeScan < 1000) {
+            return;
+        }
+        lastNativeScan = now;
+        if (!ResolveNative()) {
+            return;
+        }
+        bool inactive = true;
+        void* arr = Call(mFindObjects, nullptr, {tRadio, &inactive});
+        size_t count = (std::min)(ArrayLen(arr), size_t(16));
+        static size_t lastCount = size_t(-1);
+        if (count != lastCount) {
+            lastCount = count;
+            Log("[Radio] native scan instances=%zu", count);
+        }
+        for (size_t i = 0; i < count; ++i) {
+            void* inst = ArrayAt(arr, i);
+            if (!inst || !Alive(inst)) {
+                continue;
+            }
+            void* tracks = At<void*>(inst, fTracks);
+            size_t len = ArrayLen(tracks);
+            if (len == 41) {
+                char n0[64], n40[64];
+                TrackNameAscii(ArrayAt(tracks, 0), n0, sizeof(n0));
+                TrackNameAscii(ArrayAt(tracks, 40), n40, sizeof(n40));
+                Log("[Radio] probe instance %zu tracks=41 first='%s' last='%s' guidOff=%d", i, n0,
+                    n40, fGuid);
+                if (!strcmp(n0, "Sport Funk") && !strcmp(n40, "Homestead Varmint")) {
+                    ExtendRadio(inst, tracks);
+                } else {
+                    Log("[Radio] probe gate mismatch; NOT extending this instance");
+                }
+                continue;
+            }
+            if (len != 50) {
+                static size_t lastLen = 0;
+                if (len != lastLen) {
+                    lastLen = len;
+                    Log("[Radio] probe instance %zu tracks len=%zu (not 41/50); untouched", i, len);
+                }
+                continue;
+            }
+            char buf[96];
+            int track = ParseNowPlaying(inst, buf, sizeof(buf));
+            if (track >= 42) {
+                if (inst != activeRadio || track != nativeStationSeen) {
+                    void* src = At<void*>(inst, fAudioSource);
+                    Log("[Radio] native station detected track=%d '%s' inst=%p src=%p", track, buf,
+                        inst, src);
+                    if (src && Alive(src)) {
+                        activeRadio = inst;
+                        source = src;
+                        nativeStationSeen = track;
+                        radioPendingPick = track - 41; // 1..9, Pump starts it
+                    }
+                }
+            } else if (inst == activeRadio && currentPick > 0) {
+                Log("[Radio] native back to track=%d '%s'; station off", track, buf);
+                nativeStationSeen = 0;
+                radioPendingPick = 0;
+            }
+        }
+    }
+    static void NativeScan(ULONGLONG now) {
+        __try {
+            NativeScanUnsafe(now);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log("[Radio] native scan fault; extension/detection paused this tick");
+            lastNativeScan = now + 5000; // back off, do not fault-loop
+        }
+    }
+
     // ---- pump ----------------------------------------------------------------------
     static void PumpUnsafe() {
         if (!enabled) {
@@ -526,6 +736,7 @@ namespace Radio {
             return; // 250 ms throttle, same as UiFix/Ultra polls
         }
         lastPumpTick = now;
+        NativeScan(now); // probe/extend/detect; may set radioPendingPick
 
         if (radioPendingPick >= 0) {
             int pick = radioPendingPick;
@@ -537,11 +748,12 @@ namespace Radio {
             return;
         }
         const Station& s = kStations[currentPick - 1];
-        if (!source || !Alive(source) || !host || !Alive(host)) {
-            Log("[Radio] host/source died; off");
-            host = nullptr;
+        if (!source || !Alive(source) || !activeRadio || !Alive(activeRadio)) {
+            Log("[Radio] native radio/source died; off");
             source = nullptr;
-            GoOff("host died");
+            activeRadio = nullptr;
+            nativeStationSeen = 0;
+            GoOff("native radio died");
             return;
         }
 
@@ -592,7 +804,11 @@ namespace Radio {
             lastTitleTick = now;
             TitleForState(); // writes only on change
         }
-        if (!playing && sawPlaying && now - playingSinceTick > 2000) {
+        if (!playing && sawPlaying && now - playingSinceTick > 2000 &&
+            !(clip && mSrcGetClip && Call(mSrcGetClip, source, {}) == clip &&
+              Unbox<float>(Call(mSrcGetTime, source, {}), 0.f) > 0.f &&
+              Unbox<float>(Call(mSrcGetTime, source, {}), 0.f) < float(s.durationSec) - 5.f)) {
+            // (guard above: native pause keeps our clip + mid time; not an end)
             // Loop end (or stream died). Reuse the clip when the download
             // finished -- no new request, no extra host quota.
             bool done = request && Unbox<bool>(Call(mReqIsDone, request, {}), false);
@@ -658,6 +874,9 @@ namespace Radio {
         lastTitle[0] = 0;
         state = Idle;
         currentPick = 0;
+        activeRadio = nullptr;
+        nativeStationSeen = 0;
+        nativeVol = -1.f;
         Log("[Radio] pump fault; radio off, cached pointers dropped");
     }
     static void Pump() {
@@ -998,19 +1217,16 @@ namespace Radio {
             bool byFile = ReadRadioFile();
             // Default ON for owner test: no radio.txt/env needed.
             // FLUXREC_DISABLE_RADIO=1 above remains the hard kill switch.
-            if (!InstallClickHook()) {
-                return; // fail closed: no dead card, chains stay null
-            }
             enabled = true;
             radioEnabled = true;
             radioPump = &Pump;
-            radioBuildCard = &BuildCard;
+            radioBuildCard = nullptr; // native prop only; no Settings card
             radioClearCard = &ClearCard;
-            Log("[Radio] enabled by %s (vol=%.2f); card+pump chained through Ultra, "
-                "audio resolves on first pick",
+            Log("[Radio] enabled by %s (vol=%.2f); NATIVE Radio prop tracks 42-50, "
+                "probe+extension in pump, audio resolves on first station",
                 byEnv ? "FLUXREC_ENABLE_RADIO" : (byFile ? "radio.txt" : "default"), userVol);
             if (EnvIsOne("FLUXREC_DISABLE_ULTRA")) {
-                Log("[Radio] WARNING FLUXREC_DISABLE_ULTRA=1: no pump/card/click route, "
+                Log("[Radio] WARNING FLUXREC_DISABLE_ULTRA=1: no pump route, "
                     "radio cannot run");
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
