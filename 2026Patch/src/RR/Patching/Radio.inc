@@ -75,38 +75,47 @@ namespace Radio {
     static constexpr double kEpochUtc = 1767225600.0; // 2026-01-01T00:00:00Z
     static constexpr int kStationCount = 9;
     static const Station kStations[kStationCount] = {
-        {42, "FLUX FM", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
-                        "radio-update50/42-flux-fm.mp3",
+        {42, "FLUX FM",
+         "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+         "radio-update50/42-flux-fm.mp3",
          1986.966, 0.8f},
-        {43, "NEON FM", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
-                        "radio-update50/43-neon-fm.mp3",
+        {43, "NEON FM",
+         "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+         "radio-update50/43-neon-fm.mp3",
          2003.421, 1.0f},
-        {44, "F-ROCK", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
-                       "radio-update50/44-f-rock.mp3",
+        {44, "F-ROCK",
+         "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+         "radio-update50/44-f-rock.mp3",
          2003.009, 0.8f},
-        {45, "LOBBY CLASSICS", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
-                               "radio-update50/45-lobby-classics.mp3",
+        {45, "LOBBY CLASSICS",
+         "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+         "radio-update50/45-lobby-classics.mp3",
          1987.127, 0.8f},
-        {46, "VELVET FM", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
-                          "radio-update50/46-velvet-fm.mp3",
+        {46, "VELVET FM",
+         "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+         "radio-update50/46-velvet-fm.mp3",
          1808.478, 0.9f},
-        {47, "STROBE FM", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
-                          "radio-update50/47-strobe-fm.mp3",
+        {47, "STROBE FM",
+         "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+         "radio-update50/47-strobe-fm.mp3",
          1632.691, 0.9f},
-        {48, "PERREO FM", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
-                          "radio-update50/48-perreo-fm.mp3",
+        {48, "PERREO FM",
+         "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+         "radio-update50/48-perreo-fm.mp3",
          1795.143, 0.9f},
-        {49, "RIMO CTRL FM", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
-                             "radio-update50/49-rimo-ctrl-fm.mp3",
+        {49, "RIMO CTRL FM",
+         "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+         "radio-update50/49-rimo-ctrl-fm.mp3",
          1811.021, 0.8f},
-        {50, "NORTH POLE FM", "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
-                              "radio-update50/50-north-pole-fm.mp3",
+        {50, "NORTH POLE FM",
+         "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
+         "radio-update50/50-north-pole-fm.mp3",
          2632.640, 0.8f},
     };
     // Card option labels: index 0 = Off, 1..9 = stations 42..50.
     static const char* const kOptionNames[kStationCount + 1] = {
-        "Off",        "FLUX FM",   "NEON FM",  "F-ROCK",      "LOBBY CLASSICS",
-        "VELVET FM",  "STROBE FM", "PERREO FM", "RIMO CTRL FM", "NORTH POLE FM"};
+        "Off",       "FLUX FM",   "NEON FM",   "F-ROCK",       "LOBBY CLASSICS",
+        "VELVET FM", "STROBE FM", "PERREO FM", "RIMO CTRL FM", "NORTH POLE FM"};
 
     // ---- state -------------------------------------------------------------
     static bool enabled = false;
@@ -114,11 +123,11 @@ namespace Radio {
     static int currentPick = 0;  // 0 = Off, 1..9 = station index+1
     enum State { Idle, Buffering, Playing };
     static State state = Idle;
-    static void* host = nullptr;    // DontDestroyOnLoad clone holding the source
-    static void* source = nullptr;  // AudioSource component on host
-    static void* request = nullptr; // UnityWebRequest (held for whole playback)
-    static void* clip = nullptr;    // streaming AudioClip (rooted via source.clip)
-    static void* card = nullptr;    // cloned "Flux Radio" card GameObject
+    static void* host = nullptr;       // DontDestroyOnLoad clone holding the source
+    static void* source = nullptr;     // AudioSource component on host
+    static void* request = nullptr;    // UnityWebRequest (held for whole playback)
+    static void* clip = nullptr;       // streaming AudioClip (rooted via source.clip)
+    static void* card = nullptr;       // cloned "Flux Radio" card GameObject
     static std::vector<void*> options; // FluxOptR0..9 GameObjects
     static std::vector<void*> optionLabels;
     static void* titleLabel = nullptr;
@@ -128,9 +137,9 @@ namespace Radio {
     static ULONGLONG lastTitleTick = 0;
     static ULONGLONG lastDriftTick = 0;
     static bool sawPlaying = false;
-    static bool waitForWrap = false; // picked <15 s before loop end
-    static int seekCorrections = 0;  // bounded per station session
-    static int restartFailures = 0;  // bounded consecutive loop restarts
+    static bool waitForWrap = false;   // picked <15 s before loop end
+    static int seekCorrections = 0;    // bounded per station session
+    static int restartFailures = 0;    // bounded consecutive loop restarts
     static bool resolveFailed = false; // latch: never retry-loop resolution
     static bool cardHelpersResolved = false;
     static bool cardHelpersFailed = false; // latch, same reason
@@ -151,10 +160,10 @@ namespace Radio {
     // ---- resolved audio APIs (lazy, first pick only) ------------------------
     static bool audioResolved = false;
     static void *mGetAudioClip, *mHandlerSetStream, *mHandlerGetClip;
-    static void *mReqGetHandler, *mReqSend, *mReqIsDone, *mReqResult, *mReqDownloaded,
-        *mReqError, *mReqDispose, *mReqSetTimeout;
-    static void *mSrcSetClip, *mSrcPlay, *mSrcStop, *mSrcSetVolume, *mSrcSetLoop, *mSrcSetTime,
-        *mSrcGetTime, *mSrcIsPlaying, *mSrcSetSpatialBlend, *mSrcSetPlayOnAwake;
+    static void *mReqGetHandler, *mReqSend, *mReqIsDone, *mReqResult, *mReqDownloaded, *mReqError,
+        *mReqDispose, *mReqSetTimeout;
+    static void *mSrcSetClip, *mSrcPlay, *mSrcStop, *mSrcSetVolume, *mSrcSetLoop, *mSrcSetTime, *mSrcGetTime,
+        *mSrcIsPlaying, *mSrcSetSpatialBlend, *mSrcSetPlayOnAwake;
     static void *mClipLength, *mDontDestroyOnLoad, *mSrcGetVolume, *mSrcGetClip;
     static void* tAudioSource = nullptr;
 
@@ -238,12 +247,12 @@ namespace Radio {
         void* reqImg = Image("UnityEngine.UnityWebRequestModule");
         void* audioImg = Image("UnityEngine.AudioModule");
         void* coreImg = Image("UnityEngine.CoreModule");
-        void* cMultimedia = audioReqImg ? classFromName(audioReqImg, "UnityEngine.Networking",
-                                                        "UnityWebRequestMultimedia")
-                                        : nullptr;
-        void* cHandler = audioReqImg ? classFromName(audioReqImg, "UnityEngine.Networking",
-                                                     "DownloadHandlerAudioClip")
-                                     : nullptr;
+        void* cMultimedia =
+            audioReqImg ? classFromName(audioReqImg, "UnityEngine.Networking", "UnityWebRequestMultimedia")
+                        : nullptr;
+        void* cHandler =
+            audioReqImg ? classFromName(audioReqImg, "UnityEngine.Networking", "DownloadHandlerAudioClip")
+                        : nullptr;
         void* cRequest =
             reqImg ? classFromName(reqImg, "UnityEngine.Networking", "UnityWebRequest") : nullptr;
         void* cSource = audioImg ? classFromName(audioImg, "UnityEngine", "AudioSource") : nullptr;
@@ -351,8 +360,7 @@ namespace Radio {
 
     // ---- stop / start ------------------------------------------------------------
     static void StopCurrentUnsafe() {
-        if (source && Alive(source) && clip && mSrcGetClip &&
-            Call(mSrcGetClip, source, {}) == clip) {
+        if (source && Alive(source) && clip && mSrcGetClip && Call(mSrcGetClip, source, {}) == clip) {
             Call(mSrcStop, source, {});
             Call(mSrcSetClip, source, {nullptr}); // release the streaming clip
         }
@@ -465,8 +473,8 @@ namespace Radio {
         waitForWrap = (s.durationSec - pos) < 15.0;
         RefreshSelection();
         TitleForState();
-        Log("[Radio] pick %d %s pos=%.1f dur=%.1f url=%s%s", s.id, s.name, pos, s.durationSec,
-            s.url, waitForWrap ? " (near loop end, waiting for wrap)" : "");
+        Log("[Radio] pick %d %s pos=%.1f dur=%.1f url=%s%s", s.id, s.name, pos, s.durationSec, s.url,
+            waitForWrap ? " (near loop end, waiting for wrap)" : "");
     }
 
     static void BeginPlayback(const Station& s, double pos, ULONGLONG now) {
@@ -533,23 +541,78 @@ namespace Radio {
         }
         Log("[Radio] probe %s methods total=%d", label, n);
     }
+    static bool ResolveNativeHelpers() {
+        // Minimal helper set for the NATIVE radio path ONLY. Deliberately
+        // does NOT call ResolveCardHelpers(): that resolver is all-or-nothing
+        // for the Settings card (uGUI/TMP fields+methods) and latched
+        // cardHelpersFailed on any single miss, which killed native
+        // extension before it could scan (v1.1.51/v1.1.52 stayed 41/41).
+        if (mFindObjects && mClone && mGetName && mSetName && fCachedPtr >= 0) {
+            return true;
+        }
+        void* core = Image("UnityEngine.CoreModule");
+        if (!core) {
+            return false; // retry next scan; Unity core image not up yet
+        }
+        if (!cObject) {
+            cObject = classFromName(core, "UnityEngine", "Object");
+        }
+        if (!cObject) {
+            return false;
+        }
+        if (fCachedPtr < 0) {
+            fCachedPtr = FieldOffset(cObject, "m_CachedPtr");
+        }
+        if (!mFindObjects) {
+            mFindObjects = Method(cObject, "FindObjectsOfType", 2);
+        }
+        if (!mClone) {
+            mClone = Method(cObject, "Internal_CloneSingle", 1);
+        }
+        if (!mGetName) {
+            mGetName = Method(cObject, "get_name", 0);
+        }
+        if (!mSetName) {
+            mSetName = Method(cObject, "set_name", 1);
+        }
+        bool ok = mFindObjects && mClone && mGetName && mSetName && fCachedPtr >= 0;
+        static bool warned = false;
+        if (!ok && !warned) {
+            warned = true;
+            Log("[Radio] native helper probe: find=%d clone=%d getName=%d setName=%d cachedPtr=%d (retrying "
+                "each scan)",
+                !!mFindObjects, !!mClone, !!mGetName, !!mSetName, fCachedPtr);
+        }
+        return ok;
+    }
     static bool ResolveNative() {
         if (nativeResolved) {
             return true;
         }
-        if (!ResolveCardHelpers()) { // mClone/mFindObjects/mGetName/fText/fCachedPtr
-            return false;
+        if (!ResolveNativeHelpers()) {
+            return false; // native-only helpers; the card helper gate must not block radio
         }
         void* app = Image("Assembly-CSharp");
         if (!app) {
+            static bool appWarned = false;
+            if (!appWarned) {
+                appWarned = true;
+                Log("[Radio] native probe: Assembly-CSharp image not ready; will keep retrying");
+            }
             return false; // retry next scan; game assembly may load late
         }
         cRadio = classFromName(app, "RecRoom", "Radio");
-        if (!cRadio) cRadio = classFromName(app, "", "Radio");
+        if (!cRadio) {
+            cRadio = classFromName(app, "", "Radio");
+        }
         cRadioScreen = classFromName(app, "RecRoom", "RadioScreen");
-        if (!cRadioScreen) cRadioScreen = classFromName(app, "", "RadioScreen");
+        if (!cRadioScreen) {
+            cRadioScreen = classFromName(app, "", "RadioScreen");
+        }
         cSfxTrack = classFromName(app, "RecRoom", "SFXTrack");
-        if (!cSfxTrack) cSfxTrack = classFromName(app, "", "SFXTrack");
+        if (!cSfxTrack) {
+            cSfxTrack = classFromName(app, "", "SFXTrack");
+        }
         if (!probeLogged) {
             probeLogged = true;
             LogClassMethods("Radio", cRadio);
@@ -575,15 +638,16 @@ namespace Radio {
         tRadio = TypeOf(cRadio);
         Log("[Radio] probe fields tracks=%d audioSource=%d trackText=%d friendly=%d clip=%d "
             "guid=%d nowPlaying=%d find=%d clone=%d arrayNew=%d",
-            fTracks, fAudioSource, fTrackText, fFriendly, fClip, fGuid, !!mNowPlaying,
-            !!mFindObjects, !!mClone, !!byteArrayNew);
-        if (fTracks < 0 || fAudioSource < 0 || fFriendly < 0 || fClip < 0 || !tRadio ||
-            !mFindObjects || !mClone || !byteArrayNew) {
+            fTracks, fAudioSource, fTrackText, fFriendly, fClip, fGuid, !!mNowPlaying, !!mFindObjects,
+            !!mClone, !!byteArrayNew);
+        if (fTracks < 0 || fAudioSource < 0 || fFriendly < 0 || fClip < 0 || !tRadio || !mFindObjects ||
+            !mClone || !byteArrayNew) {
             nativeFailed = true;
             Log("[Radio] probe FAILED field/method missing; native extension off (log-only)");
             return false;
         }
         nativeResolved = true;
+        Log("[Radio] native helpers resolved; scanning Radio props");
         return true;
     }
     static bool ExtendRadio(void* inst, void* arr) {
@@ -599,7 +663,9 @@ namespace Radio {
         for (size_t i = 0; i < 41; ++i) {
             void** slot = &At<void*>(next, 0x20 + int32_t(i * 8));
             *slot = ArrayAt(arr, i);
-            if (writeBarrier) writeBarrier(slot, *slot);
+            if (writeBarrier) {
+                writeBarrier(slot, *slot);
+            }
         }
         for (int i = 0; i < kStationCount; ++i) {
             void* src = ArrayAt(arr, size_t(i));
@@ -614,7 +680,9 @@ namespace Radio {
             SetName(clone, kStations[i].name);
             void** slot = &At<void*>(next, 0x20 + int32_t((41 + i) * 8));
             *slot = clone;
-            if (writeBarrier) writeBarrier(slot, clone);
+            if (writeBarrier) {
+                writeBarrier(slot, clone);
+            }
             UiRuntime::Remember(clone);
         }
         UiRuntime::Remember(next);
@@ -623,8 +691,7 @@ namespace Radio {
         char first[64], last[64];
         TrackNameAscii(ArrayAt(next, 41), first, sizeof(first));
         TrackNameAscii(ArrayAt(next, 49), last, sizeof(last));
-        Log("[Radio] native EXTENDED tracks 41->50 first42='%s' last50='%s' inst=%p", first, last,
-            inst);
+        Log("[Radio] native EXTENDED tracks 41->50 first42='%s' last50='%s' inst=%p", first, last, inst);
         return true;
     }
     static int ParseNowPlaying(void* inst, char* buf, int cap) {
@@ -633,7 +700,9 @@ namespace Radio {
         if (mNowPlaying) {
             bool ok = false;
             str = Call(mNowPlaying, inst, {}, &ok);
-            if (!ok) str = nullptr;
+            if (!ok) {
+                str = nullptr;
+            }
         }
         if (!str && fTrackText >= 0 && fText >= 0) {
             void* label = At<void*>(inst, fTrackText);
@@ -679,8 +748,8 @@ namespace Radio {
                 char n0[64], n40[64];
                 TrackNameAscii(ArrayAt(tracks, 0), n0, sizeof(n0));
                 TrackNameAscii(ArrayAt(tracks, 40), n40, sizeof(n40));
-                Log("[Radio] probe instance %zu tracks=41 first='%s' last='%s' guidOff=%d", i, n0,
-                    n40, fGuid);
+                Log("[Radio] probe instance %zu tracks=41 first='%s' last='%s' guidOff=%d", i, n0, n40,
+                    fGuid);
                 if (!strcmp(n0, "Sport Funk") || !strcmp(n40, "Homestead Varmint")) {
                     ExtendRadio(inst, tracks);
                 } else {
@@ -701,8 +770,8 @@ namespace Radio {
             if (track >= 42) {
                 if (inst != activeRadio || track != nativeStationSeen) {
                     void* src = At<void*>(inst, fAudioSource);
-                    Log("[Radio] native station detected track=%d '%s' inst=%p src=%p", track, buf,
-                        inst, src);
+                    Log("[Radio] native station detected track=%d '%s' inst=%p src=%p", track, buf, inst,
+                        src);
                     if (src && Alive(src)) {
                         activeRadio = inst;
                         source = src;
@@ -780,8 +849,8 @@ namespace Radio {
             // pos+10 s is local (or the download finished). Near loop end,
             // wait for the wrap instead of seeking into the last seconds.
             if (!nearEnd && (done || double(got) >= kByteRate * (pos + 10.0))) {
-                Log("[Radio] buffered %llu bytes for pos=%.1f done=%d; starting",
-                    (unsigned long long)got, pos, done);
+                Log("[Radio] buffered %llu bytes for pos=%.1f done=%d; starting", (unsigned long long)got,
+                    pos, done);
                 BeginPlayback(s, pos, now);
                 return;
             }
@@ -812,8 +881,7 @@ namespace Radio {
             // Loop end (or stream died). Reuse the clip when the download
             // finished -- no new request, no extra host quota.
             bool done = request && Unbox<bool>(Call(mReqIsDone, request, {}), false);
-            int32_t result =
-                request ? Unbox<int32_t>(Call(mReqResult, request, {}), 0) : 0;
+            int32_t result = request ? Unbox<int32_t>(Call(mReqResult, request, {}), 0) : 0;
             double pos = PosFor(s);
             if (done && result == 1 && clip && Alive(clip)) {
                 float t = float(pos);
@@ -824,8 +892,8 @@ namespace Radio {
                 Log("[Radio] loop restart %d %s at %.1f (clip reused)", s.id, s.name, pos);
             } else if (++restartFailures <= 3) {
                 int pick = currentPick;
-                Log("[Radio] playback ended early (done=%d result=%d); restart %d/3", done,
-                    result, restartFailures);
+                Log("[Radio] playback ended early (done=%d result=%d); restart %d/3", done, result,
+                    restartFailures);
                 StartStation(pick);
             } else {
                 Log("[Radio] playback ended and restarts exhausted; off");
@@ -847,14 +915,12 @@ namespace Radio {
             }
             if (fabs(diff) > 2.0 && seekCorrections < 20) {
                 bool done = request && Unbox<bool>(Call(mReqIsDone, request, {}), false);
-                uint64_t got =
-                    request ? Unbox<uint64_t>(Call(mReqDownloaded, request, {}), 0) : 0;
+                uint64_t got = request ? Unbox<uint64_t>(Call(mReqDownloaded, request, {}), 0) : 0;
                 if (done || double(got) >= kByteRate * (expected + 10.0)) {
                     float t = float(expected);
                     Call(mSrcSetTime, source, {&t});
                     ++seekCorrections;
-                    Log("[Radio] drift %.1fs corrected to %.1f (%d/20)", diff, expected,
-                        seekCorrections);
+                    Log("[Radio] drift %.1fs corrected to %.1f (%d/20)", diff, expected, seekCorrections);
                 }
             }
         }
@@ -909,53 +975,129 @@ namespace Radio {
             cardHelpersFailed = true;
             return false;
         }
-        if (!cObject) cObject = classFromName(core, "UnityEngine", "Object");
-        if (!cComponent) cComponent = classFromName(core, "UnityEngine", "Component");
-        if (!cGameObject) cGameObject = classFromName(core, "UnityEngine", "GameObject");
-        if (!cTransform) cTransform = classFromName(core, "UnityEngine", "Transform");
-        if (!cRectTransform) cRectTransform = classFromName(core, "UnityEngine", "RectTransform");
-        if (!cGraphic) cGraphic = classFromName(ui, "UnityEngine.UI", "Graphic");
-        if (!cButton) cButton = classFromName(ui, "UnityEngine.UI", "Button");
-        if (!cSelectable) cSelectable = classFromName(ui, "UnityEngine.UI", "Selectable");
-        if (!cTmpText) cTmpText = classFromName(tmp, "TMPro", "TMP_Text");
-        if (fCachedPtr < 0) fCachedPtr = FieldOffset(cObject, "m_CachedPtr");
-        if (fColor < 0) fColor = FieldOffset(cGraphic, "m_Color");
-        if (fText < 0) fText = FieldOffset(cTmpText, "m_text");
-        if (!mGetGameObject) mGetGameObject = Method(cComponent, "get_gameObject", 0);
-        if (!mGetTransform) mGetTransform = Method(cComponent, "get_transform", 0);
-        if (!mGetParent) mGetParent = Method(cTransform, "get_parent", 0);
-        if (!mSetParent) mSetParent = Method(cTransform, "SetParent", 2);
-        if (!mGetSibling) mGetSibling = Method(cTransform, "GetSiblingIndex", 0);
-        if (!mSetSibling) mSetSibling = Method(cTransform, "SetSiblingIndex", 1);
-        if (!mChildCount) mChildCount = Method(cTransform, "get_childCount", 0);
-        if (!mGetChild) mGetChild = Method(cTransform, "GetChild", 1);
-        if (!mGoTransform) mGoTransform = Method(cGameObject, "get_transform", 0);
-        if (!mSetActive) mSetActive = Method(cGameObject, "SetActive", 1);
-        if (!mSetName) mSetName = Method(cObject, "set_name", 1);
-        if (!mGetName) mGetName = Method(cObject, "get_name", 0);
-        if (!mClone) mClone = Method(cObject, "Internal_CloneSingle", 1);
+        if (!cObject) {
+            cObject = classFromName(core, "UnityEngine", "Object");
+        }
+        if (!cComponent) {
+            cComponent = classFromName(core, "UnityEngine", "Component");
+        }
+        if (!cGameObject) {
+            cGameObject = classFromName(core, "UnityEngine", "GameObject");
+        }
+        if (!cTransform) {
+            cTransform = classFromName(core, "UnityEngine", "Transform");
+        }
+        if (!cRectTransform) {
+            cRectTransform = classFromName(core, "UnityEngine", "RectTransform");
+        }
+        if (!cGraphic) {
+            cGraphic = classFromName(ui, "UnityEngine.UI", "Graphic");
+        }
+        if (!cButton) {
+            cButton = classFromName(ui, "UnityEngine.UI", "Button");
+        }
+        if (!cSelectable) {
+            cSelectable = classFromName(ui, "UnityEngine.UI", "Selectable");
+        }
+        if (!cTmpText) {
+            cTmpText = classFromName(tmp, "TMPro", "TMP_Text");
+        }
+        if (fCachedPtr < 0) {
+            fCachedPtr = FieldOffset(cObject, "m_CachedPtr");
+        }
+        if (fColor < 0) {
+            fColor = FieldOffset(cGraphic, "m_Color");
+        }
+        if (fText < 0) {
+            fText = FieldOffset(cTmpText, "m_text");
+        }
+        if (!mGetGameObject) {
+            mGetGameObject = Method(cComponent, "get_gameObject", 0);
+        }
+        if (!mGetTransform) {
+            mGetTransform = Method(cComponent, "get_transform", 0);
+        }
+        if (!mGetParent) {
+            mGetParent = Method(cTransform, "get_parent", 0);
+        }
+        if (!mSetParent) {
+            mSetParent = Method(cTransform, "SetParent", 2);
+        }
+        if (!mGetSibling) {
+            mGetSibling = Method(cTransform, "GetSiblingIndex", 0);
+        }
+        if (!mSetSibling) {
+            mSetSibling = Method(cTransform, "SetSiblingIndex", 1);
+        }
+        if (!mChildCount) {
+            mChildCount = Method(cTransform, "get_childCount", 0);
+        }
+        if (!mGetChild) {
+            mGetChild = Method(cTransform, "GetChild", 1);
+        }
+        if (!mGoTransform) {
+            mGoTransform = Method(cGameObject, "get_transform", 0);
+        }
+        if (!mSetActive) {
+            mSetActive = Method(cGameObject, "SetActive", 1);
+        }
+        if (!mSetName) {
+            mSetName = Method(cObject, "set_name", 1);
+        }
+        if (!mGetName) {
+            mGetName = Method(cObject, "get_name", 0);
+        }
+        if (!mClone) {
+            mClone = Method(cObject, "Internal_CloneSingle", 1);
+        }
         // Themes::Start (which used to resolve this) is OFF on current
         // main; without it ResolveNative's gate always failed and the
         // native radio stayed 41/41 (v1.1.51 owner test).
-        if (!mFindObjects) mFindObjects = Method(cObject, "FindObjectsOfType", 2);
-        if (!mDestroy) mDestroy = Method(cObject, "Destroy", 1);
-        if (!mDestroyImmediate) mDestroyImmediate = Method(cObject, "DestroyImmediate", 1);
-        if (!mGetComponents) mGetComponents = Method(cGameObject, "GetComponentsInternal", 6);
-        if (!mAddComponent) mAddComponent = Method(cGameObject, "AddComponent", 1);
-        if (!mTmpSetText) mTmpSetText = Method(cTmpText, "set_text", 1);
-        if (!mSetColor) mSetColor = Method(cGraphic, "set_color", 1);
-        if (!mSetTransition) mSetTransition = Method(cSelectable, "set_transition", 1);
-        if (!mGetRect) mGetRect = Method(cRectTransform, "get_rect", 0);
-        if (!tGraphic) tGraphic = TypeOf(cGraphic);
-        if (!tComponent) tComponent = TypeOf(cComponent);
-        if (!tTmpText) tTmpText = TypeOf(cTmpText);
-        if (!tButton) tButton = TypeOf(cButton);
-        bool ok = cObject && cComponent && cGameObject && cTransform && cGraphic && cButton &&
-                  cTmpText && fCachedPtr >= 0 && fText >= 0 && mGetGameObject && mGetTransform &&
-                  mGetParent && mSetParent && mGetSibling && mSetSibling && mChildCount &&
-                  mGetChild && mGoTransform && mSetActive && mSetName && mGetName && mClone &&
-                  mDestroy && mDestroyImmediate && mFindObjects && mGetComponents && mAddComponent &&
-                  mTmpSetText && mSetTransition && tGraphic && tComponent && tTmpText && tButton;
+        if (!mFindObjects) {
+            mFindObjects = Method(cObject, "FindObjectsOfType", 2);
+        }
+        if (!mDestroy) {
+            mDestroy = Method(cObject, "Destroy", 1);
+        }
+        if (!mDestroyImmediate) {
+            mDestroyImmediate = Method(cObject, "DestroyImmediate", 1);
+        }
+        if (!mGetComponents) {
+            mGetComponents = Method(cGameObject, "GetComponentsInternal", 6);
+        }
+        if (!mAddComponent) {
+            mAddComponent = Method(cGameObject, "AddComponent", 1);
+        }
+        if (!mTmpSetText) {
+            mTmpSetText = Method(cTmpText, "set_text", 1);
+        }
+        if (!mSetColor) {
+            mSetColor = Method(cGraphic, "set_color", 1);
+        }
+        if (!mSetTransition) {
+            mSetTransition = Method(cSelectable, "set_transition", 1);
+        }
+        if (!mGetRect) {
+            mGetRect = Method(cRectTransform, "get_rect", 0);
+        }
+        if (!tGraphic) {
+            tGraphic = TypeOf(cGraphic);
+        }
+        if (!tComponent) {
+            tComponent = TypeOf(cComponent);
+        }
+        if (!tTmpText) {
+            tTmpText = TypeOf(cTmpText);
+        }
+        if (!tButton) {
+            tButton = TypeOf(cButton);
+        }
+        bool ok = cObject && cComponent && cGameObject && cTransform && cGraphic && cButton && cTmpText &&
+                  fCachedPtr >= 0 && fText >= 0 && mGetGameObject && mGetTransform && mGetParent &&
+                  mSetParent && mGetSibling && mSetSibling && mChildCount && mGetChild && mGoTransform &&
+                  mSetActive && mSetName && mGetName && mClone && mDestroy && mDestroyImmediate &&
+                  mFindObjects && mGetComponents && mAddComponent && mTmpSetText && mSetTransition &&
+                  tGraphic && tComponent && tTmpText && tButton;
         if (!ok) {
             Log("[Radio] card helper resolution incomplete; no radio card this session");
             cardHelpersFailed = true;
@@ -1066,9 +1208,8 @@ namespace Radio {
         // 10 options, 2 per row = 5 rows. Layout risk is screenshot-proof
         // territory (design section 3): if the grid breaks the page, the
         // fallback is a single cycling option, not blind layout iteration.
-        card = CloneOptionCard(srcCard, container, index, "FluxRadioCard", "Flux Radio",
-                               kOptionNames, kStationCount + 1, 2, 'R', options, optionLabels,
-                               &titleLabel);
+        card = CloneOptionCard(srcCard, container, index, "FluxRadioCard", "Flux Radio", kOptionNames,
+                               kStationCount + 1, 2, 'R', options, optionLabels, &titleLabel);
         lastTitle[0] = 0;
         if (!card || options.size() != size_t(kStationCount + 1)) {
             Log("[Radio] card build incomplete (card=%d options=%zu/10)", !!card, options.size());
@@ -1147,8 +1288,7 @@ namespace Radio {
         while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
             ++p;
         }
-        return p[0] == '1' && (p[1] == 0 || p[1] == ' ' || p[1] == '\t' || p[1] == '\r' ||
-                               p[1] == '\n');
+        return p[0] == '1' && (p[1] == 0 || p[1] == ' ' || p[1] == '\t' || p[1] == '\r' || p[1] == '\n');
     }
     // ---- click route (enabled-only Button.Press hook) --------------------------------
     // Current main has no active Button.Press hook (Themes::Start is OFF,
@@ -1163,8 +1303,7 @@ namespace Radio {
                 void* name = go ? Call(mGetName, go, {}) : nullptr;
                 if (StrStarts(name, L"FluxOptR")) {
                     int32_t len = At<int32_t>(name, 0x10);
-                    const wchar_t* chars =
-                        reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14);
+                    const wchar_t* chars = reinterpret_cast<const wchar_t*>((uintptr_t)name + 0x14);
                     if (len == 9 && chars[8] >= L'0' && chars[8] <= L'9') {
                         radioPendingPick = int(chars[8] - L'0');
                     }
@@ -1177,8 +1316,7 @@ namespace Radio {
     }
     static bool InstallClickHook() {
         if (!apiReady || codeSlot != 11) {
-            Log("[Radio] click hook unavailable apiReady=%d codeSlot=%d; radio disabled",
-                apiReady, codeSlot);
+            Log("[Radio] click hook unavailable apiReady=%d codeSlot=%d; radio disabled", apiReady, codeSlot);
             return false;
         }
         if (!cButton) {
@@ -1187,19 +1325,25 @@ namespace Radio {
         }
         if (!mGetGameObject || !mGetName) {
             void* core = Image("UnityEngine.CoreModule");
-            if (!cObject && core) cObject = classFromName(core, "UnityEngine", "Object");
-            if (!cComponent && core) cComponent = classFromName(core, "UnityEngine", "Component");
-            if (!mGetGameObject) mGetGameObject = Method(cComponent, "get_gameObject", 0);
-            if (!mGetName) mGetName = Method(cObject, "get_name", 0);
+            if (!cObject && core) {
+                cObject = classFromName(core, "UnityEngine", "Object");
+            }
+            if (!cComponent && core) {
+                cComponent = classFromName(core, "UnityEngine", "Component");
+            }
+            if (!mGetGameObject) {
+                mGetGameObject = Method(cComponent, "get_gameObject", 0);
+            }
+            if (!mGetName) {
+                mGetName = Method(cObject, "get_name", 0);
+            }
         }
         if (!cButton || !mGetGameObject || !mGetName) {
             Log("[Radio] click hook resolution incomplete; radio disabled");
             return false;
         }
-        bool ok = HookMethod(Method(cButton, "Press", 0),
-                             reinterpret_cast<void*>(ButtonPress),
-                             reinterpret_cast<void**>(&buttonPressOriginal),
-                             "Radio Button.Press");
+        bool ok = HookMethod(Method(cButton, "Press", 0), reinterpret_cast<void*>(ButtonPress),
+                             reinterpret_cast<void**>(&buttonPressOriginal), "Radio Button.Press");
         Log("[Radio] click hook %s", ok ? "installed" : "failed; radio disabled");
         return ok;
     }
