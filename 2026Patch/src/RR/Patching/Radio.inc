@@ -133,6 +133,7 @@ namespace Radio {
     static void* titleLabel = nullptr;
     static ULONGLONG lastPumpTick = 0;
     static ULONGLONG bufferStartTick = 0;
+    static ULONGLONG retryAtTick = 0;   // muted retry time after a stream failure
     static ULONGLONG playingSinceTick = 0;
     static ULONGLONG lastTitleTick = 0;
     static ULONGLONG lastDriftTick = 0;
@@ -259,8 +260,15 @@ namespace Radio {
         void* cClip = audioImg ? classFromName(audioImg, "UnityEngine", "AudioClip") : nullptr;
 
         mGetAudioClip = Method(cMultimedia, "GetAudioClip", 2);
+        // 2026 AudioModule: DownloadHandlerAudioClip no longer exposes set_streamAudio
+        // (stripped); AudioSource also drives clips through resource (AudioClip :
+        // AudioResource). Both are optional: stream when set_streamAudio exists,
+        // otherwise download the full station MP3 first and play it as a normal clip.
         mHandlerSetStream = Method(cHandler, "set_streamAudio", 1);
         mHandlerGetClip = Method(cHandler, "get_audioClip", 0);
+        if (!mHandlerGetClip) {
+            mHandlerGetClip = Method(cHandler, "GetContent", 0);
+        }
         mReqGetHandler = Method(cRequest, "get_downloadHandler", 0);
         mReqSend = Method(cRequest, "SendWebRequest", 0);
         mReqIsDone = Method(cRequest, "get_isDone", 0);
@@ -269,7 +277,10 @@ namespace Radio {
         mReqError = Method(cRequest, "get_error", 0);
         mReqDispose = Method(cRequest, "Dispose", 0);
         mReqSetTimeout = Method(cRequest, "set_timeout", 1); // optional
-        mSrcSetClip = Method(cSource, "set_clip", 1);
+        mSrcSetClip = Method(cSource, "set_resource", 1);
+        if (!mSrcSetClip) {
+            mSrcSetClip = Method(cSource, "set_clip", 1);
+        }
         mSrcPlay = Method(cSource, "Play", 0);
         mSrcStop = Method(cSource, "Stop", 0);
         mSrcSetVolume = Method(cSource, "set_volume", 1);
@@ -281,7 +292,10 @@ namespace Radio {
         mSrcSetPlayOnAwake = Method(cSource, "set_playOnAwake", 1);
         mClipLength = Method(cClip, "get_length", 0);
         mSrcGetVolume = Method(cSource, "get_volume", 0);
-        mSrcGetClip = Method(cSource, "get_clip", 0);
+        mSrcGetClip = Method(cSource, "get_resource", 0);
+        if (!mSrcGetClip) {
+            mSrcGetClip = Method(cSource, "get_clip", 0);
+        }
         mDontDestroyOnLoad = Method(cObject, "DontDestroyOnLoad", 1);
         if (cSource && !tAudioSource) {
             tAudioSource = typeObject(classType(cSource));
@@ -297,7 +311,6 @@ namespace Radio {
         };
         const Need needs[] = {
             {"UnityWebRequestMultimedia.GetAudioClip", mGetAudioClip},
-            {"DownloadHandlerAudioClip.set_streamAudio", mHandlerSetStream},
             {"DownloadHandlerAudioClip.get_audioClip", mHandlerGetClip},
             {"UnityWebRequest.get_downloadHandler", mReqGetHandler},
             {"UnityWebRequest.SendWebRequest", mReqSend},
@@ -337,8 +350,10 @@ namespace Radio {
             return false;
         }
         audioResolved = true;
-        Log("[Radio] audio APIs resolved (timeout setter %s)",
-            mReqSetTimeout ? "present" : "absent, optional");
+        Log("[Radio] audio APIs resolved (timeout setter %s, streamAudio %s -> %s)",
+            mReqSetTimeout ? "present" : "absent, optional",
+            mHandlerSetStream ? "present" : "absent",
+            mHandlerSetStream ? "streaming" : "full-download");
         return true;
     }
 
@@ -359,41 +374,51 @@ namespace Radio {
     }
 
     // ---- stop / start ------------------------------------------------------------
-    static void StopCurrentUnsafe() {
+    static void StopCurrentUnsafe(bool restoreVolume) {
         if (source && Alive(source) && clip && mSrcGetClip && Call(mSrcGetClip, source, {}) == clip) {
-            Call(mSrcStop, source, {});
-            Call(mSrcSetClip, source, {nullptr}); // release the streaming clip
+            if (mSrcStop) {
+                Call(mSrcStop, source, {});
+            }
+            if (mSrcSetClip) {
+                Call(mSrcSetClip, source, {nullptr}); // release the audio clip
+            }
         }
-        if (source && Alive(source) && nativeVol >= 0.f && mSrcSetVolume) {
-            float v = nativeVol;
-            Call(mSrcSetVolume, source, {&v}); // undo buffering duck/override
+        if (restoreVolume) {
+            if (source && Alive(source) && nativeVol >= 0.f && mSrcSetVolume) {
+                float v = nativeVol;
+                Call(mSrcSetVolume, source, {&v}); // undo buffering duck/override
+            }
+            nativeVol = -1.f;
         }
-        nativeVol = -1.f;
-        if (request) {
+        if (request && mReqDispose) {
             // Dispose only on stop/switch/failure, never while playing:
-            // whether disposing kills a live streaming clip is unproven in
-            // this client, so the request (and its downloaded bytes) is
-            // held for the whole playback. One request at a time, bounded.
+            // whether disposing kills a live clip is unproven in this client,
+            // so the request is held for the whole playback. One at a time.
             Call(mReqDispose, request, {});
-            request = nullptr;
         }
+        request = nullptr;
         clip = nullptr;
         state = Idle;
         sawPlaying = false;
         waitForWrap = false;
+        retryAtTick = 0;
     }
-    static void StopCurrent() {
+    static void StopCurrent(bool restoreVolume = true) {
         __try {
-            StopCurrentUnsafe();
+            StopCurrentUnsafe(restoreVolume);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             request = nullptr;
             clip = nullptr;
             state = Idle;
+            retryAtTick = 0;
+            if (restoreVolume) {
+                nativeVol = -1.f;
+            }
             Log("[Radio] stop faulted; pointers dropped");
         }
     }
     static void GoOff(const char* why) {
-        StopCurrent();
+        StopCurrent(true);
         currentPick = 0;
         RefreshSelection();
         TitleForState();
@@ -402,9 +427,12 @@ namespace Radio {
 
     // Pump only, main thread. pick: 0 = Off, 1..9 = station.
     static void StartStation(int pick) {
-        StopCurrent();
+        // Any station pick keeps the native placeholder muted until the real
+        // station clip is ready; only leaving stations (pick 0) restores volume.
+        StopCurrent(pick == 0);
         currentPick = pick;
         seekCorrections = 0;
+        retryAtTick = 0;
         if (pick == 0) {
             RefreshSelection();
             TitleForState();
@@ -419,47 +447,58 @@ namespace Radio {
             return;
         }
         const Station& s = kStations[pick - 1];
-        if (!ResolveAudio() || !MakeHost()) {
-            currentPick = 0;
+        bool resolved = ResolveAudio();
+        // Capture the prop's own volume once and mute the placeholder native
+        // clip BEFORE any network/AudioClip work, so failures stay silent
+        // instead of playing native OST tracks.
+        if (source && Alive(source)) {
+            if (nativeVol < 0.f && mSrcGetVolume) {
+                nativeVol = Unbox<float>(Call(mSrcGetVolume, source, {}), 0.5f);
+            }
+            if (mSrcSetVolume) {
+                float zeroVol = 0.f;
+                Call(mSrcSetVolume, source, {&zeroVol});
+            }
+        }
+        if (!resolved || !MakeHost()) {
+            // Resolve/MakeHost already logged. Keep this pick and retry muted
+            // unless an essential API is permanently missing.
+            if (!resolveFailed) {
+                retryAtTick = GetTickCount64() + 5000;
+            }
             RefreshSelection();
             TitleForState();
-            return; // ResolveAudio/MakeHost already logged; OST untouched
+            return;
         }
         // Overload trap: GetAudioClip(string, AudioType) and
         // GetAudioClip(Uri, AudioType) are both 2-arg and Method() matches
         // name+argc only, so the first match could be the Uri overload.
         // Call with ok-flag + handler class check; a wrong overload throws
         // or returns a non-audio handler, and radio latches off instead of
-        // retrying. AudioType.MPEG = 13 (verify from clip length in duo).
+        // retrying. AudioType.MPEG = 13 (verified from manifest encodes).
         int32_t mpeg = 13;
         bool ok = false;
         void* req = Call(mGetAudioClip, nullptr, {Str(s.url), &mpeg}, &ok);
         void* handler = (ok && req) ? Call(mReqGetHandler, req, {}) : nullptr;
         const char* handlerClass = handler ? ClassName(objectClass(handler)) : "";
         if (!ok || !req || !handler || strcmp(handlerClass, "DownloadHandlerAudioClip")) {
-            Log("[Radio] GetAudioClip failed ok=%d req=%d handler=%s; possible Uri-overload "
-                "or stripped module, radio latched off",
+            Log("[Radio] GetAudioClip failed ok=%d req=%d handler=%s (audio stays muted, "
+                "not playing OST)",
                 ok, !!req, handlerClass);
-            if (req) {
+            if (req && mReqDispose) {
                 Call(mReqDispose, req, {});
             }
             resolveFailed = true;
-            currentPick = 0;
             RefreshSelection();
             TitleForState();
             return;
         }
-        // Duck the placeholder native clip while buffering; capture the
-        // prop's own volume first so Stop/Begin can restore/scale it.
-        if (nativeVol < 0.f && mSrcGetVolume) {
-            nativeVol = Unbox<float>(Call(mSrcGetVolume, source, {}), 0.5f);
+        if (mHandlerSetStream) {
+            bool yes = true;
+            Call(mHandlerSetStream, handler, {&yes}); // BEFORE SendWebRequest when available
         }
-        float zeroVol = 0.f;
-        Call(mSrcSetVolume, source, {&zeroVol});
-        bool yes = true;
-        Call(mHandlerSetStream, handler, {&yes}); // BEFORE SendWebRequest
         if (mReqSetTimeout) {
-            int32_t timeoutSec = 45;
+            int32_t timeoutSec = 120;
             Call(mReqSetTimeout, req, {&timeoutSec});
         }
         Call(mReqSend, req, {});
@@ -473,16 +512,18 @@ namespace Radio {
         waitForWrap = (s.durationSec - pos) < 15.0;
         RefreshSelection();
         TitleForState();
-        Log("[Radio] pick %d %s pos=%.1f dur=%.1f url=%s%s", s.id, s.name, pos, s.durationSec, s.url,
-            waitForWrap ? " (near loop end, waiting for wrap)" : "");
+        Log("[Radio] pick %d %s pos=%.1f dur=%.1f mode=%s url=%s%s", s.id, s.name, pos, s.durationSec,
+            mHandlerSetStream ? "stream" : "full-download", s.url,
+            waitForWrap ? " (near loop end)" : "");
     }
 
     static void BeginPlayback(const Station& s, double pos, ULONGLONG now) {
         void* handler = Call(mReqGetHandler, request, {});
         void* c = handler ? Call(mHandlerGetClip, handler, {}) : nullptr;
         if (!c) {
-            Log("[Radio] streaming clip null at pos=%.1f; off", pos);
-            GoOff("clip null");
+            Log("[Radio] audio clip null at pos=%.1f; retrying muted", pos);
+            StopCurrent(false);
+            retryAtTick = now + 5000;
             return;
         }
         clip = c;
@@ -496,9 +537,9 @@ namespace Radio {
         Call(mSrcSetClip, source, {clip});
         Call(mSrcSetVolume, source, {&vol});
         // loop flag left native (prop loop/shuffle settings own it)
+        Call(mSrcPlay, source, {});
         float t = float(seek);
         Call(mSrcSetTime, source, {&t});
-        Call(mSrcPlay, source, {});
         state = Playing;
         playingSinceTick = now;
         lastDriftTick = now;
@@ -841,6 +882,14 @@ namespace Radio {
             StartStation(pick);
             return; // one transition per pump tick
         }
+        if (state == Idle && currentPick >= 1 && currentPick <= kStationCount && retryAtTick &&
+            now >= retryAtTick && !resolveFailed) {
+            int pick = currentPick;
+            retryAtTick = 0;
+            Log("[Radio] retry station %d (muted)", pick);
+            StartStation(pick);
+            return;
+        }
         if (state == Idle || currentPick < 1 || currentPick > kStationCount) {
             return;
         }
@@ -856,7 +905,9 @@ namespace Radio {
 
         if (state == Buffering) {
             if (!request) {
-                GoOff("request lost while buffering");
+                Log("[Radio] request lost while buffering; retrying muted");
+                StopCurrent(false);
+                retryAtTick = now + 8000;
                 return;
             }
             bool done = Unbox<bool>(Call(mReqIsDone, request, {}), false);
@@ -865,29 +916,34 @@ namespace Radio {
             if (done && result != 1) { // UnityWebRequest.Result.Success == 1
                 char err[128] = "";
                 NameAscii(Call(mReqError, request, {}), err, sizeof(err));
-                Log("[Radio] stream failed result=%d downloaded=%llu err='%s'; off", result,
+                Log("[Radio] stream failed result=%d downloaded=%llu err='%s'; retrying muted", result,
                     (unsigned long long)got, err);
-                GoOff("stream failed");
+                StopCurrent(false);
+                retryAtTick = now + 8000;
                 return;
             }
             double pos = PosFor(s);
             bool nearEnd = (s.durationSec - pos) < 15.0;
-            // Wait-for-buffer: streaming clips cannot necessarily seek past
-            // the downloaded region, so only seek once CBR math says
-            // pos+10 s is local (or the download finished). Near loop end,
-            // wait for the wrap instead of seeking into the last seconds.
-            if (!nearEnd && (done || double(got) >= kByteRate * (pos + 10.0))) {
+            // Streaming mode (set_streamAudio present): seek once CBR math says
+            // pos+10 s is local. Full-download mode (2026): wait until the whole
+            // MP3 is downloaded and decoded into the AudioClip.
+            bool ready = done;
+            if (!ready && mHandlerSetStream && !nearEnd &&
+                double(got) >= kByteRate * (pos + 10.0)) {
+                ready = true;
+            }
+            if (ready) {
                 Log("[Radio] buffered %llu bytes for pos=%.1f done=%d; starting", (unsigned long long)got,
                     pos, done);
                 BeginPlayback(s, pos, now);
                 return;
             }
-            ULONGLONG limit = waitForWrap ? 50000 : 30000;
+            ULONGLONG limit = mHandlerSetStream ? (waitForWrap ? 50000 : 30000) : 120000;
             if (now - bufferStartTick > limit) {
-                Log("[Radio] buffer timeout %llums got=%llu pos=%.1f; staying off (OST "
-                    "continues)",
+                Log("[Radio] buffer timeout %llums got=%llu pos=%.1f; retrying muted",
                     (unsigned long long)(now - bufferStartTick), (unsigned long long)got, pos);
-                GoOff("buffer timeout");
+                StopCurrent(false);
+                retryAtTick = now + 8000;
             }
             return;
         }
@@ -912,9 +968,9 @@ namespace Radio {
             int32_t result = request ? Unbox<int32_t>(Call(mReqResult, request, {}), 0) : 0;
             double pos = PosFor(s);
             if (done && result == 1 && clip && Alive(clip)) {
+                Call(mSrcPlay, source, {});
                 float t = float(pos);
                 Call(mSrcSetTime, source, {&t});
-                Call(mSrcPlay, source, {});
                 playingSinceTick = now;
                 sawPlaying = false;
                 Log("[Radio] loop restart %d %s at %.1f (clip reused)", s.id, s.name, pos);
@@ -971,6 +1027,7 @@ namespace Radio {
         activeRadio = nullptr;
         nativeStationSeen = 0;
         nativeVol = -1.f;
+        retryAtTick = 0;
         Log("[Radio] pump fault; radio off, cached pointers dropped");
     }
     static void Pump() {
