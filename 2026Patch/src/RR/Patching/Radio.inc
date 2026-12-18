@@ -619,36 +619,57 @@ namespace Radio {
             LogClassMethods("RadioScreen", cRadioScreen);
             LogClassMethods("SFXTrack", cSfxTrack);
         }
-        if (!cRadio || !cSfxTrack) {
+        if (!cRadio) {
             if (!nativeFailed) {
                 nativeFailed = true;
-                Log("[Radio] probe FAILED radio=%d sfx=%d screen=%d; native extension off, "
-                    "log above names what exists",
-                    !!cRadio, !!cSfxTrack, !!cRadioScreen);
+                Log("[Radio] probe FAILED radio=0 sfx=%d screen=%d; native extension off", !!cSfxTrack,
+                    !!cRadioScreen);
             }
             return false;
         }
         fTracks = FieldOffset(cRadio, "tracks");
         fAudioSource = FieldOffset(cRadio, "audioSource");
         fTrackText = FieldOffset(cRadio, "trackTextMesh");
-        fFriendly = FieldOffset(cSfxTrack, "friendlyName");
-        fClip = FieldOffset(cSfxTrack, "clip");
-        fGuid = FieldOffset(cSfxTrack, "guid");
+        if (cSfxTrack) {
+            fFriendly = FieldOffset(cSfxTrack, "friendlyName");
+            fClip = FieldOffset(cSfxTrack, "clip");
+            fGuid = FieldOffset(cSfxTrack, "guid");
+        }
         mNowPlaying = Method(cRadio, "GetNowPlayingString", 0);
         tRadio = TypeOf(cRadio);
-        Log("[Radio] probe fields tracks=%d audioSource=%d trackText=%d friendly=%d clip=%d "
-            "guid=%d nowPlaying=%d find=%d clone=%d arrayNew=%d",
-            fTracks, fAudioSource, fTrackText, fFriendly, fClip, fGuid, !!mNowPlaying, !!mFindObjects,
-            !!mClone, !!byteArrayNew);
-        if (fTracks < 0 || fAudioSource < 0 || fFriendly < 0 || fClip < 0 || !tRadio || !mFindObjects ||
-            !mClone || !byteArrayNew) {
+        Log("[Radio] probe fields tracks=%d audioSource=%d trackText=%d sfxClass=%d "
+            "friendly=%d clip=%d guid=%d nowPlaying=%d find=%d clone=%d arrayNew=%d",
+            fTracks, fAudioSource, fTrackText, !!cSfxTrack, fFriendly, fClip, fGuid, !!mNowPlaying,
+            !!mFindObjects, !!mClone, !!byteArrayNew);
+        if (fTracks < 0 || fAudioSource < 0 || !tRadio || !mFindObjects || !mClone || !byteArrayNew) {
             nativeFailed = true;
             Log("[Radio] probe FAILED field/method missing; native extension off (log-only)");
             return false;
         }
         nativeResolved = true;
-        Log("[Radio] native helpers resolved; scanning Radio props");
+        Log("[Radio] native helpers resolved; scanning Radio props (sfx class %s)",
+            cSfxTrack ? "named" : "deferred to instance");
         return true;
+    }
+    // 2026: the element track class is not named RecRoom.SFXTrack (probe: class=null).
+    // Derive it from a live tracks[] element and resolve its fields by name.
+    static bool EnsureTrackFields(void* track) {
+        if (fFriendly >= 0 && fClip >= 0) {
+            return true;
+        }
+        void* tc = track ? objectClass(track) : nullptr;
+        if (!tc) {
+            return false;
+        }
+        if (!cSfxTrack) {
+            cSfxTrack = tc;
+            fFriendly = FieldOffset(tc, "friendlyName");
+            fClip = FieldOffset(tc, "clip");
+            fGuid = FieldOffset(tc, "guid");
+            Log("[Radio] track class from instance: %s ns=%s friendly=%d clip=%d guid=%d", ClassName(tc),
+                ClassNs(tc), fFriendly, fClip, fGuid);
+        }
+        return fFriendly >= 0 && fClip >= 0;
     }
     static bool ExtendRadio(void* inst, void* arr) {
         // Clone 9 distinct native SFXTracks (distinct cloned GUIDs; room-save
@@ -745,6 +766,13 @@ namespace Radio {
             void* tracks = At<void*>(inst, fTracks);
             size_t len = ArrayLen(tracks);
             if (len == 41) {
+                void* track0 = ArrayAt(tracks, 0);
+                if (!EnsureTrackFields(track0)) {
+                    Log("[Radio] probe instance %zu tracks=41 trackFields=missing (class=%s friendly=%d "
+                        "clip=%d)",
+                        i, track0 ? ClassName(objectClass(track0)) : "null", fFriendly, fClip);
+                    continue;
+                }
                 char n0[64], n40[64];
                 TrackNameAscii(ArrayAt(tracks, 0), n0, sizeof(n0));
                 TrackNameAscii(ArrayAt(tracks, 40), n40, sizeof(n40));
