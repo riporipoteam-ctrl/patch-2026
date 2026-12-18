@@ -681,7 +681,7 @@ namespace Radio {
                 TrackNameAscii(ArrayAt(tracks, 40), n40, sizeof(n40));
                 Log("[Radio] probe instance %zu tracks=41 first='%s' last='%s' guidOff=%d", i, n0,
                     n40, fGuid);
-                if (!strcmp(n0, "Sport Funk") && !strcmp(n40, "Homestead Varmint")) {
+                if (!strcmp(n0, "Sport Funk") || !strcmp(n40, "Homestead Varmint")) {
                     ExtendRadio(inst, tracks);
                 } else {
                     Log("[Radio] probe gate mismatch; NOT extending this instance");
@@ -934,6 +934,10 @@ namespace Radio {
         if (!mSetName) mSetName = Method(cObject, "set_name", 1);
         if (!mGetName) mGetName = Method(cObject, "get_name", 0);
         if (!mClone) mClone = Method(cObject, "Internal_CloneSingle", 1);
+        // Themes::Start (which used to resolve this) is OFF on current
+        // main; without it ResolveNative's gate always failed and the
+        // native radio stayed 41/41 (v1.1.51 owner test).
+        if (!mFindObjects) mFindObjects = Method(cObject, "FindObjectsOfType", 2);
         if (!mDestroy) mDestroy = Method(cObject, "Destroy", 1);
         if (!mDestroyImmediate) mDestroyImmediate = Method(cObject, "DestroyImmediate", 1);
         if (!mGetComponents) mGetComponents = Method(cGameObject, "GetComponentsInternal", 6);
@@ -950,7 +954,7 @@ namespace Radio {
                   cTmpText && fCachedPtr >= 0 && fText >= 0 && mGetGameObject && mGetTransform &&
                   mGetParent && mSetParent && mGetSibling && mSetSibling && mChildCount &&
                   mGetChild && mGoTransform && mSetActive && mSetName && mGetName && mClone &&
-                  mDestroy && mDestroyImmediate && mGetComponents && mAddComponent &&
+                  mDestroy && mDestroyImmediate && mFindObjects && mGetComponents && mAddComponent &&
                   mTmpSetText && mSetTransition && tGraphic && tComponent && tTmpText && tButton;
         if (!ok) {
             Log("[Radio] card helper resolution incomplete; no radio card this session");
