@@ -543,6 +543,8 @@ namespace Radio {
     static double curClipLen = 0.0;
     static bool paused = false;
     static double pauseAtDsp = 0.0;
+    static ULONGLONG pausedAtTick = 0;
+    static ULONGLONG prefetchStartTick = 0;
     static bool nativeLoopSaved = false;
     static bool nativeLoopWasOn = false;
     static constexpr float kVolumeBump = 1.025f; // +2.5% owner-requested tiny bump
@@ -924,6 +926,8 @@ namespace Radio {
         curClipLen = 0.0;
         paused = false;
         pauseAtDsp = 0.0;
+        pausedAtTick = 0;
+        prefetchStartTick = 0;
         partStartDsp = 0.0;
         retireAtDsp = 0.0;
         nextPrefetchAtTick = 0;
@@ -1022,6 +1026,7 @@ namespace Radio {
         }
         prefetchReq = req;
         prefetchPart = nextPart;
+        prefetchStartTick = GetTickCount64();
     }
 
     // Pump only, main thread. pick: 0 = Off, 1..9 = station.
@@ -1541,7 +1546,7 @@ namespace Radio {
             if (!request) {
                 Log("[Radio] request lost while buffering; retrying muted");
                 StopCurrent(false);
-                retryAtTick = now + 8000;
+                retryAtTick = now + 2000;
                 return;
             }
             bool done = Unbox<bool>(Call(mReqIsDone, request, {}), false);
@@ -1553,7 +1558,7 @@ namespace Radio {
                 Log("[Radio] part 1 stream failed result=%d downloaded=%llu err='%s'; retrying muted",
                     result, (unsigned long long)got, err);
                 StopCurrent(false);
-                retryAtTick = now + 8000;
+                retryAtTick = now + 2000;
                 return;
             }
             if (done) {
@@ -1565,7 +1570,7 @@ namespace Radio {
                 Log("[Radio] part 1 buffer timeout %llums got=%llu; retrying muted",
                     (unsigned long long)(now - bufferStartTick), (unsigned long long)got);
                 StopCurrent(false);
-                retryAtTick = now + 8000;
+                retryAtTick = now + 2000;
             }
             return;
         }
@@ -1577,6 +1582,12 @@ namespace Radio {
             if (mSrcGetClip && ownedSourceClip) {
                 void* gotClip = Call(mSrcGetClip, source, {});
                 if (gotClip && gotClip != ownedSourceClip) {
+                    if (pendingNativeTrack >= 42 && pendingNativeTrack - 41 != currentPick) {
+                        // User is moving to another station: stay silent and let the
+                        // settled pick start it instead of briefly rewinding this one.
+                        MuteSourceNow();
+                        return;
+                    }
                     Log("[Radio] native overwrote stream clip; restarting station %d muted", s.id);
                     MuteSourceNow();
                     StartStation(currentPick);
@@ -1603,7 +1614,17 @@ namespace Radio {
         if (prefetchReq) {
             bool done = Unbox<bool>(Call(mReqIsDone, prefetchReq, {}), false);
             int32_t result = Unbox<int32_t>(Call(mReqResult, prefetchReq, {}), 0);
-            if (done) {
+            if (!done && prefetchStartTick && now - prefetchStartTick > 20000) {
+                // v1.1.57: a stalled prefetch never freezes the next boundary.
+                Log("[Radio] prefetch part %d timed out after 20s; retrying", prefetchPart + 1);
+                if (mReqDispose) {
+                    Call(mReqDispose, prefetchReq, {});
+                }
+                prefetchReq = nullptr;
+                prefetchPart = -1;
+                prefetchStartTick = 0;
+                nextPrefetchAtTick = now + 1500;
+            } else if (done) {
                 if (result != 1) {
                     char err[128] = "";
                     NameAscii(Call(mReqError, prefetchReq, {}), err, sizeof(err));
@@ -1614,7 +1635,7 @@ namespace Radio {
                     }
                     prefetchReq = nullptr;
                     prefetchPart = -1;
-                    nextPrefetchAtTick = now + 5000;
+                    nextPrefetchAtTick = now + 1500;
                 } else {
                     void* handler = Call(mReqGetHandler, prefetchReq, {});
                     void* c = handler ? Call(mHandlerGetClip, handler, {}) : nullptr;
@@ -1625,7 +1646,7 @@ namespace Radio {
                         }
                         prefetchReq = nullptr;
                         prefetchPart = -1;
-                        nextPrefetchAtTick = now + 5000;
+                        nextPrefetchAtTick = now + 1500;
                     } else {
                         float len = Unbox<float>(Call(mClipLength, c, {}), 0.f);
                         prefetchClip = c;
@@ -1644,15 +1665,27 @@ namespace Radio {
             if (playing && now - playingSinceTick > 300) {
                 partStartDsp += dspNow - pauseAtDsp;
                 paused = false;
+                pausedAtTick = 0;
                 playingSinceTick = now;
                 Log("[Radio] playback resumed");
+            } else if (pausedAtTick && now - pausedAtTick > 4000) {
+                // v1.1.57 watchdog: never stay stuck silent after a pause/hiccup.
+                partStartDsp += dspNow - pauseAtDsp;
+                paused = false;
+                pausedAtTick = 0;
+                playingSinceTick = now;
+                if (source && Alive(source) && mSrcPlay) {
+                    Call(mSrcPlay, source, {});
+                }
+                Log("[Radio] pause watchdog resumed playback");
             } else {
                 effectiveNow = pauseAtDsp;
                 remaining = (partStartDsp + curClipLen) - effectiveNow;
             }
-        } else if (!playing && now - playingSinceTick > 600 && remaining > 0.75) {
+        } else if (!playing && now - playingSinceTick > 800 && remaining > 0.75) {
             paused = true;
             pauseAtDsp = dspNow;
+            pausedAtTick = now;
             Log("[Radio] native pause detected (%.1fs left in part)", remaining);
         }
 
