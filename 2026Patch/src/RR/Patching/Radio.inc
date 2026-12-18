@@ -1725,16 +1725,15 @@ namespace Radio {
             double oldLen = curClipLen;
             double oldStart = partStartDsp;
             int newPart = prefetchPart;
-            float one = 1.0f;
-            bool ok = false;
-            if (mSrcPlayOneShot && source && Alive(source)) {
-                Call(mSrcPlayOneShot, source, {prefetchClip, &one}, &ok);
-            }
-            if (!ok) {
-                Log("[Radio] PlayOneShot failed; falling back to clip swap");
+            // v1.1.62: always swap the AudioSource's own clip at the boundary so
+            // source.clip/isPlaying stay truthful for the pause watchdog and the
+            // next prefetch (PlayOneShot left the old 60 s clip attached).
+            if (source && Alive(source) && mSrcSetClip) {
                 Call(mSrcSetClip, source, {prefetchClip});
                 ownedSourceClip = prefetchClip;
-                Call(mSrcPlay, source, {});
+                if (mSrcPlay) {
+                    Call(mSrcPlay, source, {});
+                }
             }
             if (retireReq && mReqDispose) {
                 Call(mReqDispose, retireReq, {});
