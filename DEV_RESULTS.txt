@@ -1,1 +1,0 @@
-patched Roomie URI redirect to cover wss scheme
