@@ -1468,6 +1468,14 @@ namespace Radio {
                     activeRadio = inst;
                     source = src;
                 }
+                // Capture the prop's own volume BEFORE the first mute below;
+                // StartStation can then use it as the stream base level.
+                if (nativeVol < 0.f && mSrcGetVolume && Alive(src)) {
+                    float captured = Unbox<float>(Call(mSrcGetVolume, src, {}), -1.f);
+                    if (captured > 0.001f && captured <= 1.f) {
+                        nativeVol = captured;
+                    }
+                }
                 if (state != Playing || currentPick != track - 41) {
                     MuteSourceNow();
                 }
