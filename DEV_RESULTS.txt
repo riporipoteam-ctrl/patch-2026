@@ -1,1 +1,104 @@
-patched Roomie URI redirect to cover wss scheme
+== 2026Patch/src/RR/Patching/UltraGraphics.inc 1112
+1109:         }
+1110: 
+1111:         static void Clear() {
+1112:             if (radioClearCard) {
+1113:                 radioClearCard(); // drop card pointers before roots release; playback untouched
+1114:             }
+1115:             if (UiRuntime::faulted) {
+== 2026Patch/src/RR/Patching/UltraGraphics.inc 1113
+1110: 
+1111:         static void Clear() {
+1112:             if (radioClearCard) {
+1113:                 radioClearCard(); // drop card pointers before roots release; playback untouched
+1114:             }
+1115:             if (UiRuntime::faulted) {
+1116:                 RestorePipeline();
+== 2026Patch/src/RR/Patching/UltraGraphics.inc 1156
+1153:                     // The title may enable before Low/High or their parents
+1154:                     // are built. Retry a bounded five seconds of focused work.
+1155:                     bool done = !Alive(label) || ++buildTries > 20 || BuildOption(label);
+1156:                     if (radioBuildCard && Alive(label)) {
+1157:                         radioBuildCard(label); // null unless radio enabled (default OFF)
+1158:                     }
+1159:                     if (done && pendingLabel == label) {
+== 2026Patch/src/RR/Patching/UltraGraphics.inc 1157
+1154:                     // are built. Retry a bounded five seconds of focused work.
+1155:                     bool done = !Alive(label) || ++buildTries > 20 || BuildOption(label);
+1156:                     if (radioBuildCard && Alive(label)) {
+1157:                         radioBuildCard(label); // null unless radio enabled (default OFF)
+1158:                     }
+1159:                     if (done && pendingLabel == label) {
+1160:                         pendingLabel = nullptr;
+== 2026Patch/src/RR/Patching/UltraGraphics.inc 1168
+1165:                     SyncSelection();
+1166:                 }
+1167:                 Tick();
+1168:                 if (radioPump) {
+1169:                     radioPump(); // Radio (default OFF = null); own SEH + 250 ms throttle inside
+1170:                 }
+1171:             } __except (EXCEPTION_EXECUTE_HANDLER) {
+== 2026Patch/src/RR/Patching/UltraGraphics.inc 1169
+1166:                 }
+1167:                 Tick();
+1168:                 if (radioPump) {
+1169:                     radioPump(); // Radio (default OFF = null); own SEH + 250 ms throttle inside
+1170:                 }
+1171:             } __except (EXCEPTION_EXECUTE_HANDLER) {
+1172:                 UiRuntime::Fault();
+== 2026Patch/src/RR/Patching/Themes.inc 66
+63:     static std::vector<void*> options;   // option GameObjects
+64:     static void* mFindAll = nullptr;
+65:     static int pendingPick = -1;
+66:     // Radio (Update 50) chain: Ultra's Pump calls radioBuildCard with the
+67:     // Graphics Quality label and radioPump after Tick; Ultra::Clear calls
+68:     // radioClearCard before UiRuntime releases roots. All stay inert
+69:     // (false/-1/null) unless Radio::Start enables radio (default OFF), so
+== 2026Patch/src/RR/Patching/Themes.inc 67
+64:     static void* mFindAll = nullptr;
+65:     static int pendingPick = -1;
+66:     // Radio (Update 50) chain: Ultra's Pump calls radioBuildCard with the
+67:     // Graphics Quality label and radioPump after Tick; Ultra::Clear calls
+68:     // radioClearCard before UiRuntime releases roots. All stay inert
+69:     // (false/-1/null) unless Radio::Start enables radio (default OFF), so
+70:     // the disabled path adds no resolution, card, hook, or pump work.
+== 2026Patch/src/RR/Patching/Themes.inc 68
+65:     static int pendingPick = -1;
+66:     // Radio (Update 50) chain: Ultra's Pump calls radioBuildCard with the
+67:     // Graphics Quality label and radioPump after Tick; Ultra::Clear calls
+68:     // radioClearCard before UiRuntime releases roots. All stay inert
+69:     // (false/-1/null) unless Radio::Start enables radio (default OFF), so
+70:     // the disabled path adds no resolution, card, hook, or pump work.
+71:     static bool radioEnabled = false;
+== 2026Patch/src/RR/Patching/Themes.inc 71
+68:     // radioClearCard before UiRuntime releases roots. All stay inert
+69:     // (false/-1/null) unless Radio::Start enables radio (default OFF), so
+70:     // the disabled path adds no resolution, card, hook, or pump work.
+71:     static bool radioEnabled = false;
+72:     static int radioPendingPick = -1; // 0 = Off, 1..9 = stations 42..50
+73:     static void (*radioPump)() = nullptr;
+74:     static void (*radioBuildCard)(void*) = nullptr;
+== 2026Patch/src/RR/Patching/Themes.inc 73
+70:     // the disabled path adds no resolution, card, hook, or pump work.
+71:     static bool radioEnabled = false;
+72:     static int radioPendingPick = -1; // 0 = Off, 1..9 = stations 42..50
+73:     static void (*radioPump)() = nullptr;
+74:     static void (*radioBuildCard)(void*) = nullptr;
+75:     static void (*radioClearCard)() = nullptr;
+76:     static std::map<void*, std::pair<Color, Color>> tracked; // graphic -> (original, applied)
+== 2026Patch/src/RR/Patching/Themes.inc 74
+71:     static bool radioEnabled = false;
+72:     static int radioPendingPick = -1; // 0 = Off, 1..9 = stations 42..50
+73:     static void (*radioPump)() = nullptr;
+74:     static void (*radioBuildCard)(void*) = nullptr;
+75:     static void (*radioClearCard)() = nullptr;
+76:     static std::map<void*, std::pair<Color, Color>> tracked; // graphic -> (original, applied)
+77:     static bool inSetColor = false;
+== 2026Patch/src/RR/Patching/Themes.inc 75
+72:     static int radioPendingPick = -1; // 0 = Off, 1..9 = stations 42..50
+73:     static void (*radioPump)() = nullptr;
+74:     static void (*radioBuildCard)(void*) = nullptr;
+75:     static void (*radioClearCard)() = nullptr;
+76:     static std::map<void*, std::pair<Color, Color>> tracked; // graphic -> (original, applied)
+77:     static bool inSetColor = false;
+78: 
