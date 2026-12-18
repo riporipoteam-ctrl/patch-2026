@@ -843,6 +843,12 @@ namespace Radio {
     }
     // v1.1.57: keep the game/audio running while minimized or unfocused.
     static void KeepBackgroundAudio() {
+        static ULONGLONG lastBgTick = 0;
+        ULONGLONG nowBg = GetTickCount64();
+        if (lastBgTick && nowBg - lastBgTick < 1000) {
+            return;
+        }
+        lastBgTick = nowBg;
         if (mAppSetRunInBackground) {
             bool on = true;
             Call(mAppSetRunInBackground, nullptr, {&on});
@@ -858,19 +864,11 @@ namespace Radio {
         }
     }
     static void SetNativeRadioEnabled(bool on) {
-        if (!activeRadio || !Alive(activeRadio)) {
-            return;
-        }
-        if (!mSetEnabled) {
-            if (!nativeRadioDisabled) {
-                Log("[Radio] native Radio set_enabled unavailable; relying on overwrite guard");
-            }
-            nativeRadioDisabled = false;
-            return;
-        }
-        bool v = on;
-        Call(mSetEnabled, activeRadio, {&v});
-        nativeRadioDisabled = !on;
+        // v1.1.58: do NOT disable the native Radio component - v1.1.57 showed
+        // that leaves the prop completely silent. Auto-advance is handled by
+        // debounced detection + mute + volume guard instead.
+        (void)on;
+        nativeRadioDisabled = false;
     }
     static void MuteSourceNow() {
         if (source && Alive(source) && mSrcSetVolume) {
@@ -1447,7 +1445,9 @@ namespace Radio {
                     activeRadio = inst;
                     source = src;
                 }
-                MuteSourceNow();
+                if (state != Playing || currentPick != track - 41) {
+                    MuteSourceNow();
+                }
                 if (track != pendingNativeTrack) {
                     pendingNativeTrack = track;
                     pendingNativeSince = now;
@@ -1579,21 +1579,6 @@ namespace Radio {
         // v1.1.57 guard: if the native radio took the AudioSource back
         // (placeholder clip or volume reset), reassert our stream immediately.
         if (source && Alive(source)) {
-            if (mSrcGetClip && ownedSourceClip) {
-                void* gotClip = Call(mSrcGetClip, source, {});
-                if (gotClip && gotClip != ownedSourceClip) {
-                    if (pendingNativeTrack >= 42 && pendingNativeTrack - 41 != currentPick) {
-                        // User is moving to another station: stay silent and let the
-                        // settled pick start it instead of briefly rewinding this one.
-                        MuteSourceNow();
-                        return;
-                    }
-                    Log("[Radio] native overwrote stream clip; restarting station %d muted", s.id);
-                    MuteSourceNow();
-                    StartStation(currentPick);
-                    return;
-                }
-            }
             if (mSrcGetVolume) {
                 float base = nativeVol >= 0.f ? nativeVol : userVol;
                 float expect = (std::max)(
