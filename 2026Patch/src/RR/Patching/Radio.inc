@@ -774,6 +774,10 @@ namespace Radio {
             const char* name;
             void* method;
         };
+        // v1.1.61: only the handful of members the playback path cannot run
+        // without are mandatory. Everything else is optional (guarded at each
+        // call site), so one stripped convenience method can no longer latch
+        // radio off for the whole session.
         const Need needs[] = {
             {"UnityWebRequestMultimedia.GetAudioClip", mGetAudioClip},
             {"DownloadHandlerAudioClip.get_audioClip", mHandlerGetClip},
@@ -781,27 +785,16 @@ namespace Radio {
             {"UnityWebRequest.SendWebRequest", mReqSend},
             {"UnityWebRequest.get_isDone", mReqIsDone},
             {"UnityWebRequest.get_result", mReqResult},
-            {"UnityWebRequest.get_downloadedBytes", mReqDownloaded},
-            {"UnityWebRequest.get_error", mReqError},
-            {"UnityWebRequest.Dispose", mReqDispose},
-            {"UnityWebRequest.SetRequestHeader", mReqSetHeader},
             {"AudioSource.set_clip", mSrcSetClip},
             {"AudioSource.Play", mSrcPlay},
-            {"AudioSource.PlayOneShot", mSrcPlayOneShot},
-            {"AudioSource.Stop", mSrcStop},
             {"AudioSource.set_volume", mSrcSetVolume},
-            {"AudioSource.set_loop", mSrcSetLoop},
-            {"AudioSource.set_time", mSrcSetTime},
-            {"AudioSource.get_time", mSrcGetTime},
-            {"AudioSource.get_isPlaying", mSrcIsPlaying},
-            {"AudioSource.set_spatialBlend", mSrcSetSpatialBlend},
-            {"AudioSource.set_playOnAwake", mSrcSetPlayOnAwake},
-            {"AudioClip.get_length", mClipLength},
-            {"AudioSource.get_volume", mSrcGetVolume},
-            {"AudioSource.get_clip", mSrcGetClip},
-            {"Object.DontDestroyOnLoad", mDontDestroyOnLoad},
-            {"AudioSource type", tAudioSource},
         };
+        Log("[Radio] optional members: setHeader=%d dispose=%d downloaded=%d error=%d "
+            "stop=%d playOneShot=%d isPlaying=%d clipLength=%d getVolume=%d getClip=%d "
+            "setLoop=%d getLoop=%d timeout=%d",
+            !!mReqSetHeader, !!mReqDispose, !!mReqDownloaded, !!mReqError, !!mSrcStop,
+            !!mSrcPlayOneShot, !!mSrcIsPlaying, !!mClipLength, !!mSrcGetVolume, !!mSrcGetClip,
+            !!mSrcSetLoop, !!mSrcGetLoop, !!mReqSetTimeout);
         int missing = 0;
         for (const Need& need : needs) {
             if (!need.method) {
@@ -991,15 +984,15 @@ namespace Radio {
             resolveFailed = true;
             return nullptr;
         }
-        bool headerOk = false;
-        Call(mReqSetHeader, req, {Str("Range"), Str(rangeOut)}, &headerOk);
-        if (!headerOk) {
-            Log("[Radio] SetRequestHeader(Range) failed part=%d; request aborted", part + 1);
-            if (mReqDispose) {
-                Call(mReqDispose, req, {});
+        if (mReqSetHeader) {
+            bool headerOk = false;
+            Call(mReqSetHeader, req, {Str("Range"), Str(rangeOut)}, &headerOk);
+            if (!headerOk) {
+                Log("[Radio] SetRequestHeader(Range) failed part=%d; sending full request",
+                    part + 1);
             }
-            resolveFailed = true;
-            return nullptr;
+        } else {
+            Log("[Radio] SetRequestHeader missing; range header skipped part=%d", part + 1);
         }
         if (mReqSetTimeout) {
             int32_t timeoutSec = 60;
@@ -1033,6 +1026,7 @@ namespace Radio {
         // Any station pick keeps the native placeholder muted until the real
         // station clip is ready; only leaving stations (pick 0) restores volume.
         StopCurrent(pick == 0);
+        Log("[Radio] StartStation pick=%d", pick);
         currentPick = pick;
         retryAtTick = 0;
         if (pick == 0) {
@@ -1112,7 +1106,7 @@ namespace Radio {
             return;
         }
         clip = c;
-        float len = Unbox<float>(Call(mClipLength, clip, {}), 0.f);
+        float len = mClipLength ? Unbox<float>(Call(mClipLength, clip, {}), 0.f) : 0.f;
         curClipLen = double(len > 0.f ? len : 60.0);
         float vol = 0.f;
         if (source && Alive(source)) {
@@ -1131,8 +1125,10 @@ namespace Radio {
             Call(mSrcSetClip, source, {clip});
             ownedSourceClip = clip;
             Call(mSrcSetVolume, source, {&vol});
+            if (mSrcPlay) {
+                Call(mSrcPlay, source, {});
+            }
         }
-        Call(mSrcPlay, source, {});
         partStartDsp = DspNow();
         playingSinceTick = now;
         paused = false;
@@ -1551,10 +1547,12 @@ namespace Radio {
             }
             bool done = Unbox<bool>(Call(mReqIsDone, request, {}), false);
             int32_t result = Unbox<int32_t>(Call(mReqResult, request, {}), 0);
-            uint64_t got = Unbox<uint64_t>(Call(mReqDownloaded, request, {}), 0);
+            uint64_t got = mReqDownloaded ? Unbox<uint64_t>(Call(mReqDownloaded, request, {}), 0) : 0;
             if (done && result != 1) {
                 char err[128] = "";
-                NameAscii(Call(mReqError, request, {}), err, sizeof(err));
+                if (mReqError) {
+                    NameAscii(Call(mReqError, request, {}), err, sizeof(err));
+                }
                 Log("[Radio] part 1 stream failed result=%d downloaded=%llu err='%s'; retrying muted",
                     result, (unsigned long long)got, err);
                 StopCurrent(false);
@@ -1566,7 +1564,7 @@ namespace Radio {
                 BeginInitialPlayback(s, now);
                 return;
             }
-            if (now - bufferStartTick > 45000) {
+            if (now - bufferStartTick > 120000) {
                 Log("[Radio] part 1 buffer timeout %llums got=%llu; retrying muted",
                     (unsigned long long)(now - bufferStartTick), (unsigned long long)got);
                 StopCurrent(false);
@@ -1599,7 +1597,7 @@ namespace Radio {
         if (prefetchReq) {
             bool done = Unbox<bool>(Call(mReqIsDone, prefetchReq, {}), false);
             int32_t result = Unbox<int32_t>(Call(mReqResult, prefetchReq, {}), 0);
-            if (!done && prefetchStartTick && now - prefetchStartTick > 20000) {
+            if (!done && prefetchStartTick && now - prefetchStartTick > 60000) {
                 // v1.1.57: a stalled prefetch never freezes the next boundary.
                 Log("[Radio] prefetch part %d timed out after 20s; retrying", prefetchPart + 1);
                 if (mReqDispose) {
@@ -1612,7 +1610,9 @@ namespace Radio {
             } else if (done) {
                 if (result != 1) {
                     char err[128] = "";
-                    NameAscii(Call(mReqError, prefetchReq, {}), err, sizeof(err));
+                    if (mReqError) {
+                        NameAscii(Call(mReqError, prefetchReq, {}), err, sizeof(err));
+                    }
                     Log("[Radio] part %d prefetch failed result=%d err='%s'; will retry",
                         prefetchPart + 1, result, err);
                     if (mReqDispose) {
@@ -1633,7 +1633,7 @@ namespace Radio {
                         prefetchPart = -1;
                         nextPrefetchAtTick = now + 1500;
                     } else {
-                        float len = Unbox<float>(Call(mClipLength, c, {}), 0.f);
+                        float len = mClipLength ? Unbox<float>(Call(mClipLength, c, {}), 0.f) : 0.f;
                         prefetchClip = c;
                         prefetchClipLen = double(len > 0.f ? len : 60.0);
                         prefetchReady = true;
@@ -1645,7 +1645,7 @@ namespace Radio {
         }
         double effectiveNow = dspNow;
         double remaining = (partStartDsp + curClipLen) - dspNow;
-        bool playing = Unbox<bool>(Call(mSrcIsPlaying, source, {}), true);
+        bool playing = mSrcIsPlaying ? Unbox<bool>(Call(mSrcIsPlaying, source, {}), true) : true;
         if (paused) {
             if (playing && now - playingSinceTick > 300) {
                 partStartDsp += dspNow - pauseAtDsp;
@@ -1692,7 +1692,9 @@ namespace Radio {
             int newPart = prefetchPart;
             float one = 1.0f;
             bool ok = false;
-            Call(mSrcPlayOneShot, source, {prefetchClip, &one}, &ok);
+            if (mSrcPlayOneShot && source && Alive(source)) {
+                Call(mSrcPlayOneShot, source, {prefetchClip, &one}, &ok);
+            }
             if (!ok) {
                 Log("[Radio] PlayOneShot failed; falling back to clip swap");
                 Call(mSrcSetClip, source, {prefetchClip});
