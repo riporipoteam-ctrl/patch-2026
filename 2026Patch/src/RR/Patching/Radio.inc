@@ -580,6 +580,19 @@ namespace Radio {
     static float nativeVol = -1.f;        // prop volume before duck/override
     static void* placeholderClip[9] = {}; // cloned native clips in SFXTracks 42-50
     static int nativeStationSeen = 0;     // last detected 42..50, 0 = native/off
+    // v1.1.57: debounce/epoch selection, native-overwrite guard, background audio.
+    static int pendingNativeTrack = 0;      // candidate 42..50 seen, not yet applied
+    static ULONGLONG pendingNativeSince = 0;
+    static int appliedNativeTrack = 0;      // station track last applied
+    static int stationEpoch = 0;            // +1 on every StartStation
+    static void* ownedSourceClip = nullptr; // clip we last assigned to source
+    static bool nativeRadioDisabled = false;
+    static void* mSetEnabled = nullptr;
+    static void* mGetEnabled = nullptr;
+    static void* mAppSetRunInBackground = nullptr;
+    static void* mListenerSetPause = nullptr;
+    static void* mListenerGetPause = nullptr;
+    static bool bgAudioLogged = false;
 
     // ---- resolved audio APIs (lazy, first pick only) ------------------------
     static bool audioResolved = false;
@@ -740,6 +753,21 @@ namespace Radio {
             mDontDestroyOnLoad = Method(cObject, "DontDestroyOnLoad", 1);
         }
 
+        // v1.1.57 optional extras: keep audio alive while unfocused, and be able
+        // to pause the native Radio component so its auto-advance cannot hijack
+        // our 60 s parts. All optional; missing members just log.
+        if (coreImg) {
+            void* cBehaviour = classFromName(coreImg, "UnityEngine", "Behaviour");
+            mSetEnabled = Method(cBehaviour, "set_enabled", 1);
+            mGetEnabled = Method(cBehaviour, "get_enabled", 0);
+            void* cApp = classFromName(coreImg, "UnityEngine", "Application");
+            mAppSetRunInBackground = Method(cApp, "set_runInBackground", 1);
+        }
+        if (audioImg) {
+            void* cListener = classFromName(audioImg, "UnityEngine", "AudioListener");
+            mListenerSetPause = Method(cListener, "set_pause", 1);
+            mListenerGetPause = Method(cListener, "get_pause", 0);
+        }
         struct Need {
             const char* name;
             void* method;
@@ -790,6 +818,9 @@ namespace Radio {
         Log("[Radio] audio APIs resolved (timeout setter %s, range header %s, dspTime %s, playOneShot %s -> chunked 60s ranges)",
             mReqSetTimeout ? "present" : "absent, optional", mReqSetHeader ? "present" : "absent",
             mSettingsDspTime ? "present" : "absent, tick fallback", mSrcPlayOneShot ? "present" : "absent");
+        Log("[Radio] extras resolved (set_enabled %s, runInBackground %s, listenerPause %s)",
+            mSetEnabled ? "yes" : "no", mAppSetRunInBackground ? "yes" : "no",
+            mListenerSetPause ? "yes" : "no");
         return true;
     }
 
@@ -807,6 +838,43 @@ namespace Radio {
     // detection before StartStation is called.
     static bool MakeHost() {
         return source && Alive(source) && activeRadio && Alive(activeRadio);
+    }
+    // v1.1.57: keep the game/audio running while minimized or unfocused.
+    static void KeepBackgroundAudio() {
+        if (mAppSetRunInBackground) {
+            bool on = true;
+            Call(mAppSetRunInBackground, nullptr, {&on});
+        }
+        if (mListenerSetPause) {
+            bool noPause = false;
+            Call(mListenerSetPause, nullptr, {&noPause});
+        }
+        if (!bgAudioLogged) {
+            bgAudioLogged = true;
+            Log("[Radio] background audio enabled (runInBackground=%s listenerPause=%s)",
+                mAppSetRunInBackground ? "yes" : "no", mListenerSetPause ? "yes" : "no");
+        }
+    }
+    static void SetNativeRadioEnabled(bool on) {
+        if (!activeRadio || !Alive(activeRadio)) {
+            return;
+        }
+        if (!mSetEnabled) {
+            if (!nativeRadioDisabled) {
+                Log("[Radio] native Radio set_enabled unavailable; relying on overwrite guard");
+            }
+            nativeRadioDisabled = false;
+            return;
+        }
+        bool v = on;
+        Call(mSetEnabled, activeRadio, {&v});
+        nativeRadioDisabled = !on;
+    }
+    static void MuteSourceNow() {
+        if (source && Alive(source) && mSrcSetVolume) {
+            float zero = 0.f;
+            Call(mSrcSetVolume, source, {&zero});
+        }
     }
 
     // ---- stop / start ------------------------------------------------------------
@@ -846,6 +914,7 @@ namespace Radio {
         prefetchReq = nullptr;
         retireReq = nullptr;
         clip = nullptr;
+        ownedSourceClip = nullptr;
         prefetchClip = nullptr;
         prefetchReady = false;
         prefetchPart = -1;
@@ -884,6 +953,11 @@ namespace Radio {
     }
     static void GoOff(const char* why) {
         StopCurrent(true);
+        SetNativeRadioEnabled(true);
+        pendingNativeTrack = 0;
+        pendingNativeSince = 0;
+        appliedNativeTrack = 0;
+        nativeStationSeen = 0;
         currentPick = 0;
         RefreshSelection();
         TitleForState();
@@ -952,12 +1026,18 @@ namespace Radio {
 
     // Pump only, main thread. pick: 0 = Off, 1..9 = station.
     static void StartStation(int pick) {
+        ++stationEpoch;
         // Any station pick keeps the native placeholder muted until the real
         // station clip is ready; only leaving stations (pick 0) restores volume.
         StopCurrent(pick == 0);
         currentPick = pick;
         retryAtTick = 0;
         if (pick == 0) {
+            SetNativeRadioEnabled(true);
+            pendingNativeTrack = 0;
+            pendingNativeSince = 0;
+            appliedNativeTrack = 0;
+            nativeStationSeen = 0;
             RefreshSelection();
             TitleForState();
             Log("[Radio] pick Off");
@@ -971,7 +1051,16 @@ namespace Radio {
             return;
         }
         const Station& s = kStations[pick - 1];
+        appliedNativeTrack = s.id;
         bool resolved = ResolveAudio();
+        // v1.1.57: keep playing unfocused, mute native placeholder NOW, and
+        // stop the native Radio component so its end-of-track auto-advance
+        // cannot walk the station list or play an OST clip under our stream.
+        KeepBackgroundAudio();
+        MuteSourceNow();
+        if (activeRadio && Alive(activeRadio)) {
+            SetNativeRadioEnabled(false);
+        }
         // Capture the prop's own volume once and mute the placeholder native
         // clip BEFORE any network/AudioClip work, so failures stay silent
         // instead of playing native OST tracks.
@@ -1037,6 +1126,7 @@ namespace Radio {
             float base = nativeVol >= 0.f ? nativeVol : userVol;
             vol = (std::max)(0.f, (std::min)(1.f, base * powf(10.f, s.gainDb / 20.f) * kVolumeBump));
             Call(mSrcSetClip, source, {clip});
+            ownedSourceClip = clip;
             Call(mSrcSetVolume, source, {&vol});
         }
         Call(mSrcPlay, source, {});
@@ -1286,7 +1376,9 @@ namespace Radio {
         return (*p == '/' && n >= 1 && n <= 50) ? n : 0;
     }
     static void NativeScanUnsafe(ULONGLONG now) {
-        if (!enabled || now - lastNativeScan < 1000) {
+        ULONGLONG scanEvery =
+            (currentPick > 0 || pendingNativeTrack >= 42 || radioPendingPick >= 0) ? 120 : 500;
+        if (!enabled || now - lastNativeScan < scanEvery) {
             return;
         }
         lastNativeScan = now;
@@ -1339,21 +1431,39 @@ namespace Radio {
             char buf[96];
             int track = ParseNowPlaying(inst, buf, sizeof(buf));
             if (track >= 42) {
-                if (inst != activeRadio || track != nativeStationSeen) {
-                    void* src = At<void*>(inst, fAudioSource);
-                    Log("[Radio] native station detected track=%d '%s' inst=%p src=%p", track, buf, inst,
-                        src);
-                    if (src && Alive(src)) {
-                        activeRadio = inst;
-                        source = src;
-                        nativeStationSeen = track;
+                void* src = At<void*>(inst, fAudioSource);
+                if (!src || !Alive(src)) {
+                    continue;
+                }
+                // v1.1.57: adopt the source and mute the native placeholder
+                // immediately, even while the track is still settling, so fast
+                // Next/Prev runs never leak a native Rec Room OST clip.
+                if (inst != activeRadio || src != source) {
+                    activeRadio = inst;
+                    source = src;
+                }
+                MuteSourceNow();
+                if (track != pendingNativeTrack) {
+                    pendingNativeTrack = track;
+                    pendingNativeSince = now;
+                    Log("[Radio] native track candidate %d '%s'; waiting settle", track, buf);
+                } else if (track != appliedNativeTrack && now - pendingNativeSince >= 450) {
+                    nativeStationSeen = track;
+                    if (radioPendingPick != track - 41) {
                         radioPendingPick = track - 41; // 1..9, Pump starts it
+                        Log("[Radio] native station settled track=%d '%s' inst=%p src=%p", track, buf, inst,
+                            src);
                     }
                 }
-            } else if (inst == activeRadio && currentPick > 0) {
-                Log("[Radio] native back to track=%d '%s'; station off", track, buf);
-                nativeStationSeen = 0;
-                radioPendingPick = 0;
+            } else if (inst == activeRadio) {
+                pendingNativeTrack = 0;
+                pendingNativeSince = 0;
+                if (currentPick > 0 || nativeStationSeen >= 42) {
+                    Log("[Radio] native back to track=%d '%s'; station off", track, buf);
+                    nativeStationSeen = 0;
+                    appliedNativeTrack = 0;
+                    radioPendingPick = 0;
+                }
             }
         }
     }
@@ -1374,12 +1484,19 @@ namespace Radio {
         ULONGLONG now = GetTickCount64();
         // 40 ms service while a station plays so a prefetched 60 s part can be
         // handed to PlayOneShot at the boundary with no audible gap.
-        ULONGLONG interval = state == Playing ? 40 : 250;
+        ULONGLONG interval =
+            state == Playing ? 40
+                             : ((currentPick > 0 || pendingNativeTrack >= 42 || radioPendingPick >= 0)
+                                    ? 100
+                                    : 250);
         if (now - lastPumpTick < interval) {
             return;
         }
         lastPumpTick = now;
         NativeScan(now); // probe/extend/detect; may set radioPendingPick
+        if (pendingNativeTrack >= 42 && (state != Playing || currentPick != pendingNativeTrack - 41)) {
+            MuteSourceNow();
+        }
 
         if (radioPendingPick >= 0) {
             int pick = radioPendingPick;
@@ -1399,6 +1516,7 @@ namespace Radio {
             return;
         }
         const Station& s = kStations[currentPick - 1];
+        KeepBackgroundAudio();
         if (!source || !Alive(source) || !activeRadio || !Alive(activeRadio)) {
             Log("[Radio] native radio/source died; off");
             source = nullptr;
@@ -1409,6 +1527,17 @@ namespace Radio {
         }
 
         if (state == Buffering) {
+            MuteSourceNow();
+            if (mSrcIsPlaying) {
+                bool audible = Unbox<bool>(Call(mSrcIsPlaying, source, {}), false);
+                if (audible) {
+                    if (mSrcStop) {
+                        Call(mSrcStop, source, {});
+                    }
+                    MuteSourceNow();
+                    Log("[Radio] stopped native placeholder while buffering");
+                }
+            }
             if (!request) {
                 Log("[Radio] request lost while buffering; retrying muted");
                 StopCurrent(false);
@@ -1442,6 +1571,28 @@ namespace Radio {
         }
 
         // Playing: manage one prefetched next part and a dsp-time boundary.
+        // v1.1.57 guard: if the native radio took the AudioSource back
+        // (placeholder clip or volume reset), reassert our stream immediately.
+        if (source && Alive(source)) {
+            if (mSrcGetClip && ownedSourceClip) {
+                void* gotClip = Call(mSrcGetClip, source, {});
+                if (gotClip && gotClip != ownedSourceClip) {
+                    Log("[Radio] native overwrote stream clip; restarting station %d muted", s.id);
+                    MuteSourceNow();
+                    StartStation(currentPick);
+                    return;
+                }
+            }
+            if (mSrcGetVolume) {
+                float base = nativeVol >= 0.f ? nativeVol : userVol;
+                float expect = (std::max)(
+                    0.f, (std::min)(1.f, base * powf(10.f, s.gainDb / 20.f) * kVolumeBump));
+                float have = Unbox<float>(Call(mSrcGetVolume, source, {}), expect);
+                if (fabsf(have - expect) > 0.02f) {
+                    Call(mSrcSetVolume, source, {&expect});
+                }
+            }
+        }
         double dspNow = DspNow();
         if (retireReq && dspNow >= retireAtDsp) {
             if (mReqDispose) {
@@ -1527,6 +1678,7 @@ namespace Radio {
             if (!ok) {
                 Log("[Radio] PlayOneShot failed; falling back to clip swap");
                 Call(mSrcSetClip, source, {prefetchClip});
+                ownedSourceClip = prefetchClip;
                 Call(mSrcPlay, source, {});
             }
             if (retireReq && mReqDispose) {
@@ -1560,6 +1712,11 @@ namespace Radio {
         // Drop raw pointers so a stale object cannot fault every tick;
         // next Settings open rebuilds/adopts the card, next pick re-resolves
         // the host. Audio resolution stays latched as-is.
+        SetNativeRadioEnabled(true);
+        pendingNativeTrack = 0;
+        pendingNativeSince = 0;
+        appliedNativeTrack = 0;
+        ownedSourceClip = nullptr;
         request = nullptr;
         prefetchReq = nullptr;
         retireReq = nullptr;
