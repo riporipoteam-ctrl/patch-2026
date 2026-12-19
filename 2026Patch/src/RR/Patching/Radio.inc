@@ -545,6 +545,10 @@ namespace Radio {
     static double pauseAtDsp = 0.0;
     static ULONGLONG pausedAtTick = 0;
     static ULONGLONG prefetchStartTick = 0;
+    static uint64_t prefetchLastBytes = 0; // v1.1.70: slow-link prefetch progress
+    static ULONGLONG prefetchProgressTick = 0;
+    static uint64_t requestLastBytes = 0; // v1.1.70: slow-link buffer progress
+    static ULONGLONG requestProgressTick = 0;
     static bool nativeLoopSaved = false;
     static bool nativeLoopWasOn = false;
     static constexpr float kVolumeBump = 1.025f; // +2.5% owner-requested tiny bump
@@ -1079,6 +1083,10 @@ namespace Radio {
         pauseAtDsp = 0.0;
         pausedAtTick = 0;
         prefetchStartTick = 0;
+        prefetchLastBytes = 0;
+        prefetchProgressTick = 0;
+        requestLastBytes = 0;
+        requestProgressTick = 0;
         partStartDsp = 0.0;
         retireAtDsp = 0.0;
         nextPrefetchAtTick = 0;
@@ -1182,6 +1190,8 @@ namespace Radio {
         prefetchReq = req;
         prefetchPart = nextPart;
         prefetchStartTick = GetTickCount64();
+        prefetchLastBytes = 0;
+        prefetchProgressTick = prefetchStartTick;
     }
 
     // v1.1.69: switch the state machine to buffering a specific 60 s part
@@ -1202,6 +1212,8 @@ namespace Radio {
         prefetchReq = nullptr;
         prefetchPart = -1;
         prefetchStartTick = 0;
+        prefetchLastBytes = 0;
+        prefetchProgressTick = 0;
         prefetchReady = false;
         prefetchClip = nullptr;
         retireReq = nullptr;
@@ -1211,6 +1223,8 @@ namespace Radio {
         pausedAtTick = 0;
         state = Buffering;
         bufferStartTick = GetTickCount64();
+        requestLastBytes = 0;
+        requestProgressTick = bufferStartTick;
         Log("[Radio] buffering part %d/%d (%s) range=%s", part + 1, s.parts, s.name, range);
         return true;
     }
@@ -1294,6 +1308,8 @@ namespace Radio {
         partIndex = 0;
         state = Buffering;
         bufferStartTick = GetTickCount64();
+        requestLastBytes = 0;
+        requestProgressTick = bufferStartTick;
         RefreshSelection();
         TitleForState();
         Log("[Radio] pick %d %s chunked-from-start parts=%d first=%s url=%s", s.id, s.name, s.parts,
@@ -1593,7 +1609,7 @@ namespace Radio {
             return;
         }
         const bool busy = (currentPick > 0 || pendingNativeTrack > 0 || radioPendingPick >= 0);
-        ULONGLONG scanEvery = busy ? 120 : (bgTick ? 2000 : 500);
+        ULONGLONG scanEvery = busy ? 120 : (bgTick ? 3000 : 1200);
         if (now - lastNativeScan < scanEvery) {
             return;
         }
@@ -1705,7 +1721,9 @@ namespace Radio {
         // room (other props, Maker-Pen-spawned radios, a room after a scene
         // change) - v1.1.67 returned after the first adopted prop, so other
         // radios kept the native list with no stations.
-        ULONGLONG sceneEvery = busy ? 950 : (bgTick ? 3000 : 600);
+        // v1.1.70: full-scene FindObjects was running every ~0.5-1 s (even in
+        // rooms with no radio), hitching loading and room transitions.
+        ULONGLONG sceneEvery = busy ? 4000 : (bgTick ? 8000 : 2500);
         if (!activeAlive || now - lastFullSceneScan >= sceneEvery) {
             lastFullSceneScan = now;
             bool inactive = true;
@@ -1838,6 +1856,10 @@ namespace Radio {
             bool done = Unbox<bool>(Call(mReqIsDone, request, {}), false);
             int32_t result = Unbox<int32_t>(Call(mReqResult, request, {}), 0);
             uint64_t got = mReqDownloaded ? Unbox<uint64_t>(Call(mReqDownloaded, request, {}), 0) : 0;
+            if (got > requestLastBytes) {
+                requestLastBytes = got;
+                requestProgressTick = now;
+            }
             if (done && result != 1) {
                 char err[128] = "";
                 if (mReqError) {
@@ -1854,8 +1876,10 @@ namespace Radio {
                 BeginInitialPlayback(s, now);
                 return;
             }
-            if (now - bufferStartTick > 40000) {
-                Log("[Radio] part %d buffer timeout %llums got=%llu; retrying muted", requestPart + 1,
+            // v1.1.70: only time out a buffer download when bytes stop arriving
+            // (25 s without progress), not because a slow link takes >40 s.
+            if (now - requestProgressTick > 25000 || now - bufferStartTick > 240000) {
+                Log("[Radio] part %d buffer stalled %llums got=%llu; retrying muted", requestPart + 1,
                     (unsigned long long)(now - bufferStartTick), (unsigned long long)got);
                 StopCurrent(false);
                 retryAtTick = now + 2000;
@@ -1909,9 +1933,21 @@ namespace Radio {
         if (prefetchReq) {
             bool done = Unbox<bool>(Call(mReqIsDone, prefetchReq, {}), false);
             int32_t result = Unbox<int32_t>(Call(mReqResult, prefetchReq, {}), 0);
-            if (!done && prefetchStartTick && now - prefetchStartTick > 20000) {
-                // v1.1.57: a stalled prefetch never freezes the next boundary.
-                Log("[Radio] prefetch part %d timed out after 20s; retrying", prefetchPart + 1);
+            if (!done) {
+                uint64_t pgot =
+                    mReqDownloaded ? Unbox<uint64_t>(Call(mReqDownloaded, prefetchReq, {}), 0) : 0;
+                if (pgot > prefetchLastBytes) {
+                    prefetchLastBytes = pgot;
+                    prefetchProgressTick = now;
+                }
+            }
+            // v1.1.70: keep a slow-but-moving download alive; only a stalled
+            // connection (25 s with no new bytes) or a 4-minute ceiling retries.
+            if (!done && prefetchStartTick &&
+                (now - prefetchProgressTick > 25000 || now - prefetchStartTick > 240000)) {
+                Log("[Radio] prefetch part %d stalled %llums bytes=%llu; retrying", prefetchPart + 1,
+                    (unsigned long long)(now - prefetchStartTick),
+                    (unsigned long long)prefetchLastBytes);
                 if (mReqDispose) {
                     Call(mReqDispose, prefetchReq, {});
                 }
@@ -1990,35 +2026,38 @@ namespace Radio {
             Log("[Radio] native pause detected (%.1fs left in part)", remaining);
         }
 
+        // v1.1.70: if the next part is already downloading and still making
+        // progress, wait for it instead of throwing the download away.
+        int nextPart = partIndex + 1;
+        if (nextPart >= s.parts) {
+            nextPart = 0;
+        }
+        bool nextInFlight = prefetchReq && prefetchPart == nextPart && prefetchStartTick &&
+                            now - prefetchProgressTick <= 25000;
         // v1.1.69 hard self-heal: if the source stays silent (no pause state),
         // or a pause survives two watchdogs, restart from the next part instead
         // of leaving the radio dead until the game restarts.
-        if (!paused && !playing && !prefetchReady && now - lastSoundTick > 6000) {
-            int next = partIndex + 1;
-            if (next >= s.parts) next = 0;
+        if (!paused && !playing && !prefetchReady && !nextInFlight && now - lastSoundTick > 6000) {
             Log("[Radio] silent %.1fs; restarting stream at part %d",
-                double(now - lastSoundTick) / 1000.0, next + 1);
-            if (BeginPartRequest(s, next)) {
+                double(now - lastSoundTick) / 1000.0, nextPart + 1);
+            if (BeginPartRequest(s, nextPart)) {
                 return;
             }
-        } else if (paused && !prefetchReady && pausedAtTick && now - pausedAtTick > 9000) {
-            int next = partIndex + 1;
-            if (next >= s.parts) next = 0;
-            Log("[Radio] pause stuck >9s; restarting stream at part %d", next + 1);
-            if (BeginPartRequest(s, next)) {
+        } else if (paused && !prefetchReady && !nextInFlight && pausedAtTick &&
+                   now - pausedAtTick > 9000) {
+            Log("[Radio] pause stuck >9s; restarting stream at part %d", nextPart + 1);
+            if (BeginPartRequest(s, nextPart)) {
                 return;
             }
         }
 
         // v1.1.69 underrun recovery: the clip ended before the next part was
         // ready (slow network/laptop). Request the next part fresh immediately
-        // instead of waiting on a stalled prefetch.
-        if (!prefetchReady && remaining < -0.75) {
-            int next = partIndex + 1;
-            if (next >= s.parts) next = 0;
+        // unless a healthy download for that part is already in flight (v1.1.70).
+        if (!prefetchReady && !nextInFlight && remaining < -0.75) {
             Log("[Radio] part %d underrun %.2fs; requesting part %d", partIndex + 1, -remaining,
-                next + 1);
-            if (BeginPartRequest(s, next)) {
+                nextPart + 1);
+            if (BeginPartRequest(s, nextPart)) {
                 return;
             }
         }
@@ -2031,10 +2070,8 @@ namespace Radio {
             }
             QueuePrefetch(s, next);
         }
-        if (paused) {
-            return;
-        }
-
+        // v1.1.70: swap a ready next part even while the source is paused or
+        // stopped, so playback resumes the moment the prefetch lands.
         if (prefetchReady && remaining <= 0.045) {
             double oldLen = curClipLen;
             double oldStart = partStartDsp;
@@ -2068,6 +2105,8 @@ namespace Radio {
                 partStartDsp = oldStart + oldLen;
             }
             partIndex = newPart;
+            paused = false;
+            pausedAtTick = 0;
             playingSinceTick = now;
             lastSoundTick = now;
             nextPrefetchAtTick = 0;

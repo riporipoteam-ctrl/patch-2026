@@ -1931,23 +1931,22 @@ namespace TextFix {
         bool active = Alive(progressionRoot) && IsActive(progressionRoot, mActiveInHierarchy);
         if (active && !progressionWasActive) {
             progressionRequests = 0;
+            progressionRequestTick = 0;
             progressionUnconfirmedLogged = false;
         }
         progressionWasActive = active;
         if (!active) {
             return;
         }
-        if (progressionPending && progressionRequests >= 5 && now - progressionRequestTick >= 5000 &&
-            !progressionUnconfirmedLogged) {
-            progressionUnconfirmedLogged = true;
-            Log("[UiFix] Daily destination UNCONFIRMED after five WatchUI requests; "
-                "ProgressionEvents still active; no page success claimed");
-        }
+        // v1.1.70: the old five-request cap left the Limited Time page up for
+        // good (closing the watch or visiting another page used up the budget
+        // and the redirect stopped working). Redirect whenever the page is
+        // active, rate-limited to one request per 1.5 s.
         // ShowChallengesPage routes by RRUI page ID and did not leave this
         // page in #126. Use the actual watch entry point a Daily tap uses. It
         // selects the native legacy/RRUI flow and performs its watch setup.
         // Resolve the live Local each time; never retain a previous scene's watch.
-        if (mWatchLocal && mWatchDaily && progressionRequests < 5 && now - progressionRequestTick >= 1500) {
+        if (mWatchLocal && mWatchDaily && now - progressionRequestTick >= 1500) {
             progressionRequestTick = now;
             void* watch = Call(mWatchLocal, nullptr, {});
             if (!watch || !Alive(watch)) {
@@ -2065,13 +2064,9 @@ namespace TextFix {
                 if (++p.tries > 20 || !Alive(p.label)) {
                     continue;
                 }
-                if (p.kind == 1 && !HasTabContext(p.label, "weekly") && !HasTabContext(p.label, "daily")) {
-                    if (p.tries == 1 || p.tries == 20) {
-                        LookupMiss(p.label, "limited tab context missing");
-                    }
-                    retry.push_back(p);
-                    continue;
-                }
+                // v1.1.70: the literal "limited time" label is specific enough.
+                // Requiring the Daily/Weekly peers to be discovered first left
+                // the tab visible whenever that context lookup missed.
                 void* comp = nullptr;
                 bool isToggle = false;
                 void* target = ClickableAncestor(p.label, &comp, &isToggle);
