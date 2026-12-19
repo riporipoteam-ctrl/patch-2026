@@ -589,6 +589,8 @@ namespace Radio {
     static void* pendingNativeInst = nullptr;
     static int radioPendingTrack = 0;       // raw track number matching radioPendingPick
     static ULONGLONG lastFullSceneScan = 0;
+    static ULONGLONG lastSoundTick = 0;     // last tick the AudioSource was actually playing
+    static ULONGLONG lastClipCheckTick = 0; // throttle for clip-ownership reassert
     static bool bgTick = false;             // Pump is running from the Win32 background timer
     static int stationEpoch = 0;            // +1 on every StartStation
     static void* ownedSourceClip = nullptr; // clip we last assigned to source
@@ -1182,6 +1184,37 @@ namespace Radio {
         prefetchStartTick = GetTickCount64();
     }
 
+    // v1.1.69: switch the state machine to buffering a specific 60 s part
+    // (used to recover from an underrun or stuck AudioSource without leaving
+    // the radio silent forever). Disposes any in-flight part requests.
+    static bool BeginPartRequest(const Station& s, int part) {
+        if (part < 0 || part >= s.parts) return false;
+        char range[64];
+        void* req = CreatePartRequest(s, part, range, sizeof(range));
+        if (!req) return false;
+        if (request && mReqDispose) {
+            Call(mReqDispose, request, {});
+        }
+        if (prefetchReq && mReqDispose) {
+            Call(mReqDispose, prefetchReq, {});
+        }
+        request = req;
+        prefetchReq = nullptr;
+        prefetchPart = -1;
+        prefetchStartTick = 0;
+        prefetchReady = false;
+        prefetchClip = nullptr;
+        retireReq = nullptr;
+        requestPart = part;
+        partIndex = part;
+        paused = false;
+        pausedAtTick = 0;
+        state = Buffering;
+        bufferStartTick = GetTickCount64();
+        Log("[Radio] buffering part %d/%d (%s) range=%s", part + 1, s.parts, s.name, range);
+        return true;
+    }
+
     // Pump only, main thread. pick: 0 = Off, 1..9 = station.
     static void StartStation(int pick) {
         ++stationEpoch;
@@ -1302,6 +1335,7 @@ namespace Radio {
         }
         partStartDsp = DspNow();
         playingSinceTick = now;
+        lastSoundTick = now;
         paused = false;
         state = Playing;
         partIndex = requestPart;
@@ -1768,11 +1802,18 @@ namespace Radio {
         const Station& s = kStations[currentPick - 1];
         KeepBackgroundAudio();
         if (!source || !Alive(source) || !activeRadio || !Alive(activeRadio)) {
-            Log("[Radio] native radio/source died; off");
+            // v1.1.69: the prop can be destroyed/reloaded during room loads. Drop
+            // stale pointers and keep the pick: NativeScan re-adopts a returning
+            // radio prop showing the station (or the retry path restarts it).
+            if (state == Playing || state == Buffering) {
+                Log("[Radio] native radio/source died; waiting for a radio prop");
+            }
+            StopCurrent(false);
             source = nullptr;
             activeRadio = nullptr;
+            pendingNativeInst = nullptr;
             nativeStationSeen = 0;
-            GoOff("native radio died");
+            retryAtTick = now + 2000;
             return;
         }
 
@@ -1813,8 +1854,8 @@ namespace Radio {
                 BeginInitialPlayback(s, now);
                 return;
             }
-            if (now - bufferStartTick > 120000) {
-                Log("[Radio] part 1 buffer timeout %llums got=%llu; retrying muted",
+            if (now - bufferStartTick > 40000) {
+                Log("[Radio] part %d buffer timeout %llums got=%llu; retrying muted", requestPart + 1,
                     (unsigned long long)(now - bufferStartTick), (unsigned long long)got);
                 StopCurrent(false);
                 retryAtTick = now + 2000;
@@ -1825,14 +1866,36 @@ namespace Radio {
         // Playing: manage one prefetched next part and a dsp-time boundary.
         // v1.1.57 guard: if the native radio took the AudioSource back
         // (placeholder clip or volume reset), reassert our stream immediately.
+        float expectVol = 0.f;
         if (source && Alive(source)) {
+            float base = nativeVol >= 0.f ? nativeVol : userVol;
+            expectVol = (std::max)(
+                0.f, (std::min)(1.f, base * powf(10.f, s.gainDb / 20.f) * kVolumeBump));
             if (mSrcGetVolume) {
-                float base = nativeVol >= 0.f ? nativeVol : userVol;
-                float expect = (std::max)(
-                    0.f, (std::min)(1.f, base * powf(10.f, s.gainDb / 20.f) * kVolumeBump));
-                float have = Unbox<float>(Call(mSrcGetVolume, source, {}), expect);
-                if (fabsf(have - expect) > 0.02f) {
-                    Call(mSrcSetVolume, source, {&expect});
+                float have = Unbox<float>(Call(mSrcGetVolume, source, {}), expectVol);
+                if (fabsf(have - expectVol) > 0.02f) {
+                    Call(mSrcSetVolume, source, {&expectVol});
+                }
+            }
+            // v1.1.69: the native Radio component can take the AudioSource back
+            // (restore its placeholder clip, or re-enable itself) and leave the
+            // source silent/native forever. Verify every second that the clip is
+            // still our stream part; if not, put it back and resume.
+            if (mSrcGetClip && ownedSourceClip && now - lastClipCheckTick >= 1000) {
+                lastClipCheckTick = now;
+                void* curClip = Call(mSrcGetClip, source, {});
+                if (curClip != ownedSourceClip) {
+                    Log("[Radio] source clip was replaced by native radio; restoring stream part %d",
+                        partIndex + 1);
+                    Call(mSrcSetClip, source, {ownedSourceClip});
+                    Call(mSrcSetVolume, source, {&expectVol});
+                    if (mSrcPlay) {
+                        Call(mSrcPlay, source, {});
+                    }
+                    paused = false;
+                    pausedAtTick = 0;
+                    playingSinceTick = now;
+                    lastSoundTick = now;
                 }
             }
         }
@@ -1846,7 +1909,7 @@ namespace Radio {
         if (prefetchReq) {
             bool done = Unbox<bool>(Call(mReqIsDone, prefetchReq, {}), false);
             int32_t result = Unbox<int32_t>(Call(mReqResult, prefetchReq, {}), 0);
-            if (!done && prefetchStartTick && now - prefetchStartTick > 60000) {
+            if (!done && prefetchStartTick && now - prefetchStartTick > 20000) {
                 // v1.1.57: a stalled prefetch never freezes the next boundary.
                 Log("[Radio] prefetch part %d timed out after 20s; retrying", prefetchPart + 1);
                 if (mReqDispose) {
@@ -1895,12 +1958,16 @@ namespace Radio {
         double effectiveNow = dspNow;
         double remaining = (partStartDsp + curClipLen) - dspNow;
         bool playing = mSrcIsPlaying ? Unbox<bool>(Call(mSrcIsPlaying, source, {}), true) : true;
+        if (playing) {
+            lastSoundTick = now;
+        }
         if (paused) {
             if (playing && now - playingSinceTick > 300) {
                 partStartDsp += dspNow - pauseAtDsp;
                 paused = false;
                 pausedAtTick = 0;
                 playingSinceTick = now;
+                lastSoundTick = now;
                 Log("[Radio] playback resumed");
             } else if (pausedAtTick && now - pausedAtTick > 4000) {
                 // v1.1.57 watchdog: never stay stuck silent after a pause/hiccup.
@@ -1921,6 +1988,39 @@ namespace Radio {
             pauseAtDsp = dspNow;
             pausedAtTick = now;
             Log("[Radio] native pause detected (%.1fs left in part)", remaining);
+        }
+
+        // v1.1.69 hard self-heal: if the source stays silent (no pause state),
+        // or a pause survives two watchdogs, restart from the next part instead
+        // of leaving the radio dead until the game restarts.
+        if (!paused && !playing && !prefetchReady && now - lastSoundTick > 6000) {
+            int next = partIndex + 1;
+            if (next >= s.parts) next = 0;
+            Log("[Radio] silent %.1fs; restarting stream at part %d",
+                double(now - lastSoundTick) / 1000.0, next + 1);
+            if (BeginPartRequest(s, next)) {
+                return;
+            }
+        } else if (paused && !prefetchReady && pausedAtTick && now - pausedAtTick > 9000) {
+            int next = partIndex + 1;
+            if (next >= s.parts) next = 0;
+            Log("[Radio] pause stuck >9s; restarting stream at part %d", next + 1);
+            if (BeginPartRequest(s, next)) {
+                return;
+            }
+        }
+
+        // v1.1.69 underrun recovery: the clip ended before the next part was
+        // ready (slow network/laptop). Request the next part fresh immediately
+        // instead of waiting on a stalled prefetch.
+        if (!prefetchReady && remaining < -0.75) {
+            int next = partIndex + 1;
+            if (next >= s.parts) next = 0;
+            Log("[Radio] part %d underrun %.2fs; requesting part %d", partIndex + 1, -remaining,
+                next + 1);
+            if (BeginPartRequest(s, next)) {
+                return;
+            }
         }
 
         // Start prefetching the next 60 s part while the current one plays.
@@ -1969,6 +2069,7 @@ namespace Radio {
             }
             partIndex = newPart;
             playingSinceTick = now;
+            lastSoundTick = now;
             nextPrefetchAtTick = 0;
             TitleForState();
             Log("[Radio] part %d/%d %s started (len=%.1f)", partIndex + 1, s.parts, s.name,
