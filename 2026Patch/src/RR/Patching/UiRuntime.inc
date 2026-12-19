@@ -112,6 +112,9 @@ namespace UiRuntime {
     static void (*sceneUnloadedOriginal)(int32_t, void*) = nullptr;
     static void SceneUnloaded(int32_t scene, void* method) {
         __try {
+            if (radioSceneReset) {
+                radioSceneReset(); // v1.1.68: drop Radio prop pointers before roots release
+            }
             Reset();
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             faulted = true;
@@ -121,7 +124,20 @@ namespace UiRuntime {
     static void (*updateOriginal)(void*, void*) = nullptr;
     static void Update(void* instance, void* method) {
         updateOriginal(instance, method);
-        if (!Ready() || pumping) {
+        if (pumping) {
+            return;
+        }
+        // v1.1.68: the Radio pump must not depend on window focus or on the
+        // optional graphics/UI path being healthy: low-end machines that fault
+        // Ultra, VR/alt-tabbed windows and background clients still need the
+        // radio stations and playback. Radio::Pump has its own SEH + throttle.
+        if (radioPump) {
+            __try {
+                radioPump();
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+        if (!Ready()) {
             return;
         }
         pumping = true;

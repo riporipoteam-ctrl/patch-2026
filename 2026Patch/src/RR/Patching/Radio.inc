@@ -583,9 +583,13 @@ namespace Radio {
     static void* placeholderClip[9] = {}; // cloned native clips in SFXTracks 42-50
     static int nativeStationSeen = 0;     // last detected 42..50, 0 = native/off
     // v1.1.57: debounce/epoch selection, native-overwrite guard, background audio.
-    static int pendingNativeTrack = 0;      // candidate 42..50 seen, not yet applied
+    static int pendingNativeTrack = 0;      // raw now-playing track number seen, not yet applied
     static ULONGLONG pendingNativeSince = 0;
-    static int appliedNativeTrack = 0;      // station track last applied
+    static int appliedNativeTrack = 0;      // raw now-playing track number of the applied station
+    static void* pendingNativeInst = nullptr;
+    static int radioPendingTrack = 0;       // raw track number matching radioPendingPick
+    static ULONGLONG lastFullSceneScan = 0;
+    static bool bgTick = false;             // Pump is running from the Win32 background timer
     static int stationEpoch = 0;            // +1 on every StartStation
     static void* ownedSourceClip = nullptr; // clip we last assigned to source
     static bool nativeRadioDisabled = false;
@@ -603,31 +607,52 @@ namespace Radio {
     static WNDPROC bgOldWndProc = nullptr;
     static UINT_PTR bgTimerId = 0;
     static bool inPump = false;
-    static bool timerPeriodSet = false;
+    static bool timerPeriodRaised = false;
     // v1.1.67: players on new accounts can see a shorter native OST list (8 tracks
     // in Orientation, 41 in the Dorm). Extend whatever native list a Radio prop
     // carries instead of gating on exactly 41; remember the base per instance.
     struct RadioExtInfo { void* inst; int base; };
     static std::vector<RadioExtInfo> radioExt;
-    static int BaseForRadio(void* inst) {
+    static void TrackNameAscii(void* track, char* buf, int cap);
+    static int FindRadioBase(void* inst) {
         if (inst) {
             for (const auto& e : radioExt) {
                 if (e.inst == inst) return e.base;
             }
         }
-        return 41;
+        return -1;
     }
-    static bool IsRadioExtended(void* inst) {
-        if (inst) {
-            for (const auto& e : radioExt) {
-                if (e.inst == inst) return true;
+    static int BaseForRadio(void* inst) {
+        int base = FindRadioBase(inst);
+        return base > 0 ? base : 41;
+    }
+    static void ForgetRadioExt(void* inst) {
+        for (size_t i = 0; i < radioExt.size();) {
+            if (radioExt[i].inst == inst) {
+                radioExt[i] = radioExt.back();
+                radioExt.pop_back();
+            } else {
+                ++i;
             }
         }
-        return false;
     }
-    static bool IsStationTrack(int track) {
+    // v1.1.68: verify against the live tracks array instead of trusting the
+    // pointer map. A destroyed room's Radio can share an address with the next
+    // room's prop; the length + first station name check catches that and makes
+    // the extension re-apply (every room/radio prop, not only the first one).
+    static bool IsRadioExtended(void* inst) {
+        int base = FindRadioBase(inst);
+        if (base < 1) return false;
+        void* tracks = At<void*>(inst, fTracks);
+        if (!tracks || ArrayLen(tracks) != size_t(base + kStationCount)) return false;
+        char first[64] = "";
+        TrackNameAscii(ArrayAt(tracks, size_t(base)), first, sizeof(first));
+        if (strcmp(first, kStations[0].name) != 0) return false;
+        return true;
+    }
+    static bool IsStationTrack(int track, void* inst = nullptr) {
         if (track <= 0) return false;
-        int base = BaseForRadio(activeRadio);
+        int base = BaseForRadio(inst ? inst : activeRadio);
         return track > base && track <= base + kStationCount;
     }
     static int StationPickForTrack(int track, void* inst = nullptr) {
@@ -890,17 +915,29 @@ namespace Radio {
         }
         return TRUE;
     }
+    // v1.1.68: raise the Windows timer resolution only while a station is
+    // actually playing (was raised for the whole process from startup, which
+    // costs CPU/battery on low-end laptops).
+    static void SetTimerPeriod(bool high) {
+        if (high == timerPeriodRaised) return;
+        HMODULE winmm = LoadLibraryW(L"winmm.dll");
+        if (!winmm) return;
+        typedef UINT (WINAPI *TimePeriodFn)(UINT);
+        if (high) {
+            auto fn = reinterpret_cast<TimePeriodFn>(GetProcAddress(winmm, "timeBeginPeriod"));
+            if (fn && fn(1) == 0) timerPeriodRaised = true;
+        } else {
+            auto fn = reinterpret_cast<TimePeriodFn>(GetProcAddress(winmm, "timeEndPeriod"));
+            if (fn) fn(1);
+            timerPeriodRaised = false;
+        }
+    }
     static void EnsureBackgroundPump() {
         if (bgOldWndProc) return;
-        if (!timerPeriodSet) {
-            timerPeriodSet = true;
-            HMODULE winmm = LoadLibraryW(L"winmm.dll");
-            if (winmm) {
-                typedef UINT (WINAPI *TimeBeginPeriodFn)(UINT);
-                auto fn = reinterpret_cast<TimeBeginPeriodFn>(GetProcAddress(winmm, "timeBeginPeriod"));
-                if (fn) fn(1);
-            }
-        }
+        static ULONGLONG lastTry = 0;
+        ULONGLONG t = GetTickCount64();
+        if (lastTry && t - lastTry < 2000) return; // retry the window search at most every 2 s
+        lastTry = t;
         HWND found = nullptr;
         EnumWindows(FindRadioWindow, reinterpret_cast<LPARAM>(&found));
         if (!found) return;
@@ -912,14 +949,22 @@ namespace Radio {
             return;
         }
         bgTimerId = 0x52444631;
-        SetTimer(found, bgTimerId, 25, nullptr);
+        SetTimer(found, bgTimerId, 50, nullptr);
         Log("[Radio] background pump timer installed on game window");
     }
     static LRESULT CALLBACK RadioWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_TIMER && wp == bgTimerId) {
-            if (enabled && (state != Idle || currentPick > 0)) {
-                KeepBackgroundAudio();
+            if (enabled) {
+                // v1.1.68: pump in the background even when idle. Scanning and
+                // station extension must not depend on the game window having
+                // focus (VR/laptops/alt-tabbed clients previously never saw the
+                // stations until they focused and waited).
+                if (state != Idle || currentPick > 0) {
+                    KeepBackgroundAudio();
+                }
+                bgTick = true;
                 Pump();
+                bgTick = false;
             }
             return 0;
         }
@@ -946,6 +991,7 @@ namespace Radio {
             Log("[Radio] background audio enabled (runInBackground=%s listenerPause=%s)",
                 mAppSetRunInBackground ? "yes" : "no", mListenerSetPause ? "yes" : "no");
         }
+        SetTimerPeriod(true);
     }
     static void SetNativeRadioEnabled(bool on) {
         // v1.1.62: disable the native Radio component while a Flux station is
@@ -1004,6 +1050,7 @@ namespace Radio {
         if (restoreVolume) {
             nativeVol = -1.f;
             nativeLoopSaved = false;
+            SetTimerPeriod(false);
         }
         if (request && mReqDispose) {
             Call(mReqDispose, request, {});
@@ -1062,7 +1109,10 @@ namespace Radio {
         SetNativeRadioEnabled(true);
         pendingNativeTrack = 0;
         pendingNativeSince = 0;
+        pendingNativeInst = nullptr;
         appliedNativeTrack = 0;
+        radioPendingTrack = 0;
+        radioPendingPick = -1;
         nativeStationSeen = 0;
         currentPick = 0;
         RefreshSelection();
@@ -1092,7 +1142,8 @@ namespace Radio {
             if (req && mReqDispose) {
                 Call(mReqDispose, req, {});
             }
-            resolveFailed = true;
+            // v1.1.68: a failed request is transient (decode/OOM/network) - retry
+            // instead of latching radio off for the rest of the session.
             return nullptr;
         }
         if (mReqSetHeader) {
@@ -1164,7 +1215,9 @@ namespace Radio {
             SetNativeRadioEnabled(true);
             pendingNativeTrack = 0;
             pendingNativeSince = 0;
+            pendingNativeInst = nullptr;
             appliedNativeTrack = 0;
+            radioPendingTrack = 0;
             nativeStationSeen = 0;
             RefreshSelection();
             TitleForState();
@@ -1179,7 +1232,6 @@ namespace Radio {
             return;
         }
         const Station& s = kStations[pick - 1];
-        appliedNativeTrack = s.id;
         // v1.1.57: keep playing unfocused; mute the placeholder native clip
         // NOW so failures stay silent instead of playing native OST tracks.
         KeepBackgroundAudio();
@@ -1199,6 +1251,7 @@ namespace Radio {
         char range[64];
         void* req = CreatePartRequest(s, 0, range, sizeof(range));
         if (!req) {
+            retryAtTick = GetTickCount64() + 3000; // transient miss: retry muted
             RefreshSelection();
             TitleForState();
             return;
@@ -1466,6 +1519,7 @@ namespace Radio {
         UiRuntime::Remember(next);
         UiRuntime::Remember(inst);
         WriteField(inst, fTracks, next);
+        ForgetRadioExt(inst);
         radioExt.push_back({ inst, int(base) });
         char first[64], last[64];
         TrackNameAscii(ArrayAt(next, base), first, sizeof(first));
@@ -1501,18 +1555,18 @@ namespace Radio {
         return (*p == '/' && n >= 1 && n <= 99) ? n : 0;
     }
     static void NativeScanUnsafe(ULONGLONG now) {
-        ULONGLONG scanEvery =
-            (currentPick > 0 || pendingNativeTrack > 0 || radioPendingPick >= 0) ? 120 : 500;
-        if (!enabled || now - lastNativeScan < scanEvery) {
+        if (!enabled) {
+            return;
+        }
+        const bool busy = (currentPick > 0 || pendingNativeTrack > 0 || radioPendingPick >= 0);
+        ULONGLONG scanEvery = busy ? 120 : (bgTick ? 2000 : 500);
+        if (now - lastNativeScan < scanEvery) {
             return;
         }
         lastNativeScan = now;
         if (!ResolveNative()) {
             return;
         }
-        // v1.1.67: once we have adopted the radio prop, inspect that instance directly
-        // instead of calling FindObjectsOfType (a full scene scan) every 120 ms while a
-        // station plays. That scene scan was the periodic hitch in radio playback.
         auto inspect = [&](void* inst, size_t i) {
             if (!inst || !Alive(inst)) {
                 return;
@@ -1520,6 +1574,7 @@ namespace Radio {
             void* tracks = At<void*>(inst, fTracks);
             size_t len = ArrayLen(tracks);
             if (!IsRadioExtended(inst)) {
+                ForgetRadioExt(inst); // stale map entry / different prop at this address
                 const size_t base = len;
                 if (base < 1 || base > 41) {
                     static size_t lastLen = 0;
@@ -1548,6 +1603,15 @@ namespace Radio {
             int track = ParseNowPlaying(inst, buf, sizeof(buf));
             const int stationPick = StationPickForTrack(track, inst);
             if (stationPick > 0) {
+                // Another radio prop is already playing a station: do not steal
+                // playback from it every scan.
+                if (activeRadio && activeRadio != inst && Alive(activeRadio)) {
+                    char abuf[96];
+                    int atrack = ParseNowPlaying(activeRadio, abuf, sizeof(abuf));
+                    if (StationPickForTrack(atrack, activeRadio) > 0) {
+                        return;
+                    }
+                }
                 void* src = At<void*>(inst, fAudioSource);
                 if (!src || !Alive(src)) {
                     return;
@@ -1570,43 +1634,73 @@ namespace Radio {
                 if (state != Playing || currentPick != stationPick) {
                     MuteSourceNow();
                 }
-                if (track != pendingNativeTrack) {
+                if (track != pendingNativeTrack || inst != pendingNativeInst) {
                     pendingNativeTrack = track;
+                    pendingNativeInst = inst;
                     pendingNativeSince = now;
                     Log("[Radio] native track candidate %d '%s'; waiting settle", track, buf);
                 } else if (track != appliedNativeTrack && now - pendingNativeSince >= 450) {
                     nativeStationSeen = track;
-                    if (radioPendingPick != stationPick) {
+                    if (radioPendingPick != stationPick || radioPendingTrack != track) {
                         radioPendingPick = stationPick; // 1..9, Pump starts it
-                        Log("[Radio] native station settled track=%d '%s' inst=%p src=%p", track, buf, inst,
-                            src);
+                        radioPendingTrack = track;
+                        Log("[Radio] native station settled track=%d pick=%d '%s' inst=%p src=%p",
+                            track, stationPick, buf, inst, src);
                     }
                 }
-            } else if (inst == activeRadio) {
+            } else if (inst == activeRadio && track > 0) {
+                // Only a parsed native track turns the station off; an unreadable
+                // now-playing string (track 0) must not stop working playback.
                 pendingNativeTrack = 0;
                 pendingNativeSince = 0;
+                pendingNativeInst = nullptr;
                 if (currentPick > 0 || nativeStationSeen > 0) {
                     Log("[Radio] native back to track=%d '%s'; station off", track, buf);
                     nativeStationSeen = 0;
                     appliedNativeTrack = 0;
                     radioPendingPick = 0;
+                    radioPendingTrack = 0;
                 }
             }
         };
-        if (activeRadio && Alive(activeRadio)) {
+        bool activeAlive = activeRadio && Alive(activeRadio);
+        if (activeAlive) {
             inspect(activeRadio, 0);
-            return;
         }
-        bool inactive = true;
-        void* arr = Call(mFindObjects, nullptr, {tRadio, &inactive});
-        size_t count = (std::min)(ArrayLen(arr), size_t(16));
-        static size_t lastCount = size_t(-1);
-        if (count != lastCount) {
-            lastCount = count;
-            Log("[Radio] native scan instances=%zu", count);
-        }
-        for (size_t i = 0; i < count; ++i) {
-            inspect(ArrayAt(arr, i), i);
+        // v1.1.68: slower full scene scan that extends EVERY Radio prop in the
+        // room (other props, Maker-Pen-spawned radios, a room after a scene
+        // change) - v1.1.67 returned after the first adopted prop, so other
+        // radios kept the native list with no stations.
+        ULONGLONG sceneEvery = busy ? 950 : (bgTick ? 3000 : 600);
+        if (!activeAlive || now - lastFullSceneScan >= sceneEvery) {
+            lastFullSceneScan = now;
+            bool inactive = true;
+            void* arr = Call(mFindObjects, nullptr, {tRadio, &inactive});
+            size_t count = (std::min)(ArrayLen(arr), size_t(16));
+            static size_t lastCount = size_t(-1);
+            if (count != lastCount) {
+                lastCount = count;
+                Log("[Radio] native scan instances=%zu", count);
+            }
+            for (size_t i = 0; i < count; ++i) {
+                void* inst = ArrayAt(arr, i);
+                if (!inst || !Alive(inst)) {
+                    continue;
+                }
+                if (activeAlive && inst == activeRadio) {
+                    continue; // already inspected above
+                }
+                inspect(inst, i);
+            }
+            // Drop extension records for destroyed props (roots keep live ones valid).
+            for (size_t i = 0; i < radioExt.size();) {
+                if (!radioExt[i].inst || !Alive(radioExt[i].inst)) {
+                    radioExt[i] = radioExt.back();
+                    radioExt.pop_back();
+                } else {
+                    ++i;
+                }
+            }
         }
     }
     static void NativeScan(ULONGLONG now) {
@@ -1630,19 +1724,33 @@ namespace Radio {
             state == Playing ? 40
                              : ((currentPick > 0 || pendingNativeTrack > 0 || radioPendingPick >= 0)
                                     ? 100
-                                    : 250);
+                                    : (bgTick ? 1000 : 250));
         if (now - lastPumpTick < interval) {
             return;
         }
         lastPumpTick = now;
         NativeScan(now); // probe/extend/detect; may set radioPendingPick
-        if (IsStationTrack(pendingNativeTrack) && (state != Playing || currentPick != StationPickForTrack(pendingNativeTrack))) {
+        if (pendingNativeTrack > 0 && IsStationTrack(pendingNativeTrack, pendingNativeInst) &&
+            (state != Playing || currentPick != StationPickForTrack(pendingNativeTrack, pendingNativeInst))) {
             MuteSourceNow();
         }
 
         if (radioPendingPick >= 0) {
             int pick = radioPendingPick;
+            int pendingTrack = radioPendingTrack;
             radioPendingPick = -1;
+            radioPendingTrack = 0;
+            if (pick > 0) {
+                // v1.1.68: remember the RAW now-playing track number for this
+                // prop (base+1..base+9). The old code stored s.id (42..50), which
+                // never matched the displayed number on a shorter 8-track/new-
+                // account radio list and restarted the station every 450 ms.
+                appliedNativeTrack = pendingTrack > 0
+                                         ? pendingTrack
+                                         : (activeRadio && Alive(activeRadio)
+                                                ? BaseForRadio(activeRadio) + pick
+                                                : 0);
+            }
             StartStation(pick);
             return; // one transition per pump tick
         }
@@ -2075,6 +2183,36 @@ namespace Radio {
     // UiRuntime releases GCHandle roots: drop card pointers only.
     // Playback/host/request are untouched (host is DontDestroyOnLoad);
     // the next Settings open rebuilds/adopts the card.
+    // v1.1.68: called from the UiRuntime scene-unload hook. The Radio prop and
+    // its AudioSource belong to the unloaded scene, so stop cleanly and drop
+    // every cached pointer; the next room's radio props are extended fresh.
+    static void ResetSceneState() {
+        __try {
+            StopCurrentUnsafe(true);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        activeRadio = nullptr;
+        source = nullptr;
+        host = nullptr;
+        card = nullptr;
+        options.clear();
+        optionLabels.clear();
+        titleLabel = nullptr;
+        lastTitle[0] = 0;
+        radioExt.clear();
+        pendingNativeTrack = 0;
+        pendingNativeSince = 0;
+        pendingNativeInst = nullptr;
+        appliedNativeTrack = 0;
+        radioPendingPick = -1;
+        radioPendingTrack = 0;
+        nativeStationSeen = 0;
+        nativeVol = -1.f;
+        nativeLoopSaved = false;
+        currentPick = 0;
+        lastNativeScan = 0;
+        lastFullSceneScan = 0;
+    }
     static void ClearCard() {
         card = nullptr;
         options.clear();
@@ -2335,6 +2473,7 @@ namespace Radio {
             EnsureBackgroundPump();
             radioBuildCard = nullptr; // native prop only; no Settings card
             radioClearCard = &ClearCard;
+            radioSceneReset = &ResetSceneState;
             Log("[Radio] enabled by %s (vol=%.2f); NATIVE Radio prop tracks 42-50, "
                 "probe+extension in pump, audio resolves on first station",
                 byEnv ? "FLUXREC_ENABLE_RADIO" : (byFile ? "radio.txt" : "default"), userVol);
@@ -2348,6 +2487,7 @@ namespace Radio {
             radioPump = nullptr;
             radioBuildCard = nullptr;
             radioClearCard = nullptr;
+            radioSceneReset = nullptr;
             Log("[Radio] startup fault; radio disabled");
         }
     }

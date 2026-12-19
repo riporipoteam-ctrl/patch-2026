@@ -73,6 +73,7 @@ namespace Themes {
     static void (*radioPump)() = nullptr;
     static void (*radioBuildCard)(void*) = nullptr;
     static void (*radioClearCard)() = nullptr;
+    static void (*radioSceneReset)() = nullptr; // v1.1.68: scene-unload state reset
     static std::map<void*, std::pair<Color, Color>> tracked; // graphic -> (original, applied)
     static bool inSetColor = false;
 
