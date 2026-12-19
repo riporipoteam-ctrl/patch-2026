@@ -1609,7 +1609,9 @@ namespace Radio {
             return;
         }
         const bool busy = (currentPick > 0 || pendingNativeTrack > 0 || radioPendingPick >= 0);
-        ULONGLONG scanEvery = busy ? 120 : (bgTick ? 3000 : 1200);
+        // v1.1.71: low-end optimization - fewer main-thread IL2CPP polls per
+        // second (the 450 ms settle already dominates station detection).
+        ULONGLONG scanEvery = busy ? 300 : (bgTick ? 4000 : 1500);
         if (now - lastNativeScan < scanEvery) {
             return;
         }
@@ -1723,8 +1725,14 @@ namespace Radio {
         // radios kept the native list with no stations.
         // v1.1.70: full-scene FindObjects was running every ~0.5-1 s (even in
         // rooms with no radio), hitching loading and room transitions.
-        ULONGLONG sceneEvery = busy ? 4000 : (bgTick ? 8000 : 2500);
-        if (!activeAlive || now - lastFullSceneScan >= sceneEvery) {
+        // v1.1.71: FindObjectsOfType over the whole room is the expensive
+        // part of the scan. Once a Radio prop is adopted it only runs as a
+        // sparse sweep (and immediately after a scene change, because
+        // radioSceneReset clears lastFullSceneScan). With no adopted prop yet
+        // it still runs often enough to pick the radio up quickly.
+        ULONGLONG sceneEvery = activeAlive ? (busy ? 15000 : (bgTick ? 15000 : 5000))
+                                           : (busy ? 1500 : (bgTick ? 8000 : 2500));
+        if (now - lastFullSceneScan >= sceneEvery) {
             lastFullSceneScan = now;
             bool inactive = true;
             void* arr = Call(mFindObjects, nullptr, {tRadio, &inactive});
@@ -1772,11 +1780,15 @@ namespace Radio {
         ULONGLONG now = GetTickCount64();
         // 40 ms service while a station plays so a prefetched 60 s part can be
         // handed to PlayOneShot at the boundary with no audible gap.
+        // v1.1.71: low-end optimization - the 40 ms tick is only needed when
+        // the next part is ready to swap in at the boundary. Everything else
+        // (volume/clip reassert, prefetch progress, pause/silence watchdogs)
+        // runs at 120 ms while playing, cutting steady playback churn ~3x.
         ULONGLONG interval =
-            state == Playing ? 40
+            state == Playing ? (prefetchReady ? 40 : 120)
                              : ((currentPick > 0 || pendingNativeTrack > 0 || radioPendingPick >= 0)
-                                    ? 100
-                                    : (bgTick ? 1000 : 250));
+                                    ? 150
+                                    : (bgTick ? 1000 : 300));
         if (now - lastPumpTick < interval) {
             return;
         }
