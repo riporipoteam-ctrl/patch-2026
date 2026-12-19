@@ -866,6 +866,7 @@ namespace RR::Patches {
             if (request && *field) {
                 std::string url;
                 if (StringUtf8(uriString(*field, nullptr), url)) {
+                    TextFix::OnHttpRequest(url.c_str());
                     const bool rewritten = networkConfig.Rewrite(url);
                     if (rewritten) {
                         void* value = stringNew(url.c_str());

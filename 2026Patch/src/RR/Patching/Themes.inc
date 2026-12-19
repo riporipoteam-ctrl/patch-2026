@@ -1609,6 +1609,35 @@ namespace Themes {
 namespace TextFix {
     using namespace Themes;
     static void (*setTextOriginal)(void*, void*, void*) = nullptr;
+    // v1.1.67: new-account onboarding loads Orientation while the client paints its
+    // loading screen with the requested destination's label ("Dorm Room"). The
+    // account-create request marks this window; while it is open, that one label is
+    // rewritten to "Orientation" for ordinary sign-in players nothing changes.
+    static ULONGLONG orientationLabelUntil = 0;
+    static void OnHttpRequest(const char* url) {
+        if (!url) return;
+        if (strstr(url, "/account/create") != nullptr) {
+            orientationLabelUntil = GetTickCount64() + 180000;
+            Log("[TextFix] new account request: loading screen label Dorm Room -> Orientation");
+        }
+    }
+    static bool EqualsLabel(void* s, const char* needle) {
+        if (!s || !needle) return false;
+        int32_t len = At<int32_t>(s, 0x10);
+        if (len <= 0 || len > 32) return false;
+        const wchar_t* c = reinterpret_cast<const wchar_t*>((uintptr_t)s + 0x14);
+        int32_t a = 0, b = len - 1;
+        while (a <= b && (c[a] == L' ' || c[a] == L'\t')) ++a;
+        while (b >= a && (c[b] == L' ' || c[b] == L'\t')) --b;
+        int32_t n = 0;
+        for (const char* p = needle; *p; ++p, ++n) {
+            if (a + n > b) return false;
+            wchar_t ch = c[a + n];
+            if (ch >= L'A' && ch <= L'Z') ch = wchar_t(ch + 32);
+            if (ch != wchar_t(*p)) return false;
+        }
+        return a + n > b;
+    }
     static wchar_t Lower(wchar_t ch) {
         return (ch >= L'A' && ch <= L'Z') ? wchar_t(ch + 32) : ch;
     }
@@ -1616,6 +1645,10 @@ namespace TextFix {
         __try {
             if (!s) {
                 return s;
+            }
+            if (orientationLabelUntil && GetTickCount64() < orientationLabelUntil &&
+                EqualsLabel(s, "dorm room")) {
+                return Str("Orientation");
             }
             const int32_t len = At<int32_t>(s, 0x10);
             if (len < 13 || len > 256) {
