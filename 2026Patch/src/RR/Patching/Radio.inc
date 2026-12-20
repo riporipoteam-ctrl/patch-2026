@@ -1141,6 +1141,10 @@ namespace Radio {
         L"45-lobby-classics.mp3", L"46-velvet-fm.mp3", L"47-strobe-fm.mp3",
         L"48-perreo-fm.mp3", L"49-rimo-ctrl-fm.mp3", L"50-north-pole-fm.mp3",
     };
+    static const uint64_t kLocalRadioSizes[9] = {
+        23844362ull, 24041848ull, 24036832ull, 23846243ull, 21702426ull,
+        19593090ull, 21542556ull, 21733146ull, 31592385ull,
+    };
     static std::wstring RadioGameDir() {
         wchar_t path[MAX_PATH]{};
         HMODULE module = nullptr;
@@ -1169,7 +1173,7 @@ namespace Radio {
             if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) &&
                 !(fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
                 uint64_t sz = (uint64_t(fa.nFileSizeHigh) << 32) | uint64_t(fa.nFileSizeLow);
-                ok = sz > 1000000ull;
+                ok = sz == kLocalRadioSizes[i];
             }
             radioLocalReady[i + 1] = ok;
         }
@@ -1186,7 +1190,19 @@ namespace Radio {
         int n = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, utf8, sizeof(utf8), nullptr, nullptr);
         if (n <= 0) return std::string();
         std::string url = "file:///";
-        for (int i = 0; utf8[i]; i++) url.push_back(utf8[i] == '\\' ? '/' : utf8[i]);
+        static const char* hex = "0123456789ABCDEF";
+        for (int i = 0; utf8[i]; i++) {
+            unsigned char c = (unsigned char)utf8[i];
+            if (c == '\\') { url.push_back('/'); continue; }
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '/' || c == ':' || c == '-' || c == '_' || c == '.' || c == '~') {
+                url.push_back(char(c));
+            } else {
+                url.push_back('%');
+                url.push_back(hex[c >> 4]);
+                url.push_back(hex[c & 15]);
+            }
+        }
         return url;
     }
 
