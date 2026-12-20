@@ -1822,6 +1822,89 @@ namespace TextFix {
         return nullptr;
     }
 
+    // A 2026 RRUI tab button is not a UnityEngine.UI.Button/Toggle; any
+    // button-ish component in the cell marks it clickable.
+    static bool LooksClickable(void* go) {
+        if (!go) {
+            return false;
+        }
+        void* arr = ComponentsIn(go, tComponent, false);
+        size_t n = (std::min)(ArrayLen(arr), size_t(32));
+        for (size_t i = 0; i < n; ++i) {
+            void* c = ArrayAt(arr, i);
+            if (!c || !Alive(c)) {
+                continue;
+            }
+            const char* cn = ClassName(objectClass(c));
+            if (cn && (strstr(cn, "Button") || strstr(cn, "Toggle") || strstr(cn, "Selectable") ||
+                       strstr(cn, "Tab"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool TransformUnder(void* ancestor, void* t) {
+        for (int i = 0; t && i < 64; ++i, t = TransformParent(t)) {
+            if (t == ancestor) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // GameObject to deactivate so the whole Limited Time tab disappears.
+    // Starts at the label and climbs to the highest ancestor that still
+    // belongs to this one tab: it stops before an ancestor holding the Daily
+    // or Weekly labels (the shared tab row), and before page/PageBar/Router
+    // and ProgressionEvents boundaries. Without Daily/Weekly peers it stays
+    // close to a real clickable, so it can never deactivate the whole row.
+    static void* TabHideTarget(void* label) {
+        void* own = Transform(label);
+        if (!own) {
+            return nullptr;
+        }
+        void* dailyT = dailyLabel && dailyLabel != label && Alive(dailyLabel) ? Transform(dailyLabel) : nullptr;
+        void* weeklyT = weeklyLabel && weeklyLabel != label && Alive(weeklyLabel) ? Transform(weeklyLabel) : nullptr;
+        if (dailyT == own) {
+            dailyT = nullptr;
+        }
+        if (weeklyT == own) {
+            weeklyT = nullptr;
+        }
+        const bool peers = dailyT || weeklyT;
+        void* comp = nullptr;
+        bool isToggle = false;
+        void* clickable = ClickableAncestor(label, &comp, &isToggle);
+        void* best = clickable ? clickable : GameObjectOf(own);
+        void* t = clickable ? Call(mGoTransform, clickable, {}) : own;
+        const int maxDepth = peers ? 6 : (clickable ? 3 : 1);
+        for (int depth = 0; t && depth < maxDepth; ++depth) {
+            void* parent = TransformParent(t);
+            if (!parent) {
+                break;
+            }
+            void* pname = Call(mGetName, parent, {});
+            if (StrEq(pname, L"Router") || StrStarts(pname, L"Page:") || StrEq(pname, L"[PageBar]") ||
+                StrEq(pname, L"(ProgressionEvents)(Clone)")) {
+                break;
+            }
+            if ((dailyT && TransformUnder(parent, dailyT)) || (weeklyT && TransformUnder(parent, weeklyT))) {
+                break;
+            }
+            void* pgo = GameObjectOf(parent);
+            if (!pgo) {
+                break;
+            }
+            if (!peers && !LooksClickable(pgo)) {
+                break;
+            }
+            best = pgo;
+            t = parent;
+        }
+        return best;
+    }
+
     // True when an ancestor within 4 levels also holds a label reading `other`
     // (the challenges tab row holds Daily/Weekly/Limited Time side by side).
     // Guards against hiding/clicking an unrelated "Limited Time" store badge or
@@ -1917,7 +2000,7 @@ namespace TextFix {
         }
         char text[64];
         if (!Normalize(TmpText(progressionTitle), text, sizeof(text)) ||
-            strcmp(text, "limited time challenge") || !PageBarTitle(progressionTitle)) {
+            strncmp(text, "limited time challenge", 22) || !PageBarTitle(progressionTitle)) {
             return;
         }
         if (!progressionRoot) {
@@ -1938,15 +2021,16 @@ namespace TextFix {
         if (!active) {
             return;
         }
-        // v1.1.70: the old five-request cap left the Limited Time page up for
-        // good (closing the watch or visiting another page used up the budget
-        // and the redirect stopped working). Redirect whenever the page is
-        // active, rate-limited to one request per 1.5 s.
-        // ShowChallengesPage routes by RRUI page ID and did not leave this
-        // page in #126. Use the actual watch entry point a Daily tap uses. It
-        // selects the native legacy/RRUI flow and performs its watch setup.
-        // Resolve the live Local each time; never retain a previous scene's watch.
-        if (mWatchLocal && mWatchDaily && now - progressionRequestTick >= 1500) {
+        // v1.1.75: take the expired Limited Time page off screen directly by
+        // deactivating its page root, and ask the native Daily watch entry
+        // point to show Daily Challenges (at most twice per activation). The
+        // old endless 1.5 s retry loop hammered the watch and never removed
+        // the page; the Daily tab auto-press is gone for the same reason.
+        bool off = false;
+        bool hideOk = false;
+        Call(mSetActive, progressionRoot, {&off}, &hideOk);
+        const bool stillActive = Alive(progressionRoot) && IsActive(progressionRoot, mActiveInHierarchy);
+        if (mWatchLocal && mWatchDaily && progressionRequests < 2 && now - progressionRequestTick >= 1500) {
             progressionRequestTick = now;
             void* watch = Call(mWatchLocal, nullptr, {});
             if (!watch || !Alive(watch)) {
@@ -1956,9 +2040,9 @@ namespace TextFix {
             bool ok = false;
             Call(mWatchDaily, watch, {}, &ok);
             progressionPending = progressionPending || ok;
-            Log("[UiFix] Daily WatchUI.ShowDailyChallenges requested attempt=%d invokeOk=%d "
-                "oldPageActive=%d; visual/title and inactive-old-page confirmation still required",
-                progressionRequests, ok, IsActive(progressionRoot, mActiveInHierarchy));
+            Log("[UiFix] Limited Time page hidden hideOk=%d stillActive=%d; "
+                "Daily WatchUI.ShowDailyChallenges requested attempt=%d invokeOk=%d",
+                hideOk, stillActive, progressionRequests, ok);
         }
     }
 
@@ -1983,19 +2067,26 @@ namespace TextFix {
         }
         if (strstr(buf, "report card")) {
             QueueHide(self, 0);
-        } else if (strstr(buf, "limited time challenge")) {
-            if (UiRuntime::Remember(self) && progressionTitle != self) {
-                progressionTitle = self;
-                progressionRoot = nullptr;
-                progressionRequests = 0;
-                progressionWasActive = progressionPending = false;
+        } else if (strstr(buf, "limited time")) {
+            // v1.1.75: only the routed [PageBar] title belongs to the expired
+            // ProgressionEvents page; every other "limited time" label (the
+            // tab, plus plural/cased variants like "Limited Time Challenges")
+            // is the tab that must be removed. The old exact-match branches
+            // missed those variants and left the tab on the Challenges page.
+            if (PageBarTitle(self)) {
+                if (UiRuntime::Remember(self) && progressionTitle != self) {
+                    progressionTitle = self;
+                    progressionRoot = nullptr;
+                    progressionRequests = 0;
+                    progressionWasActive = progressionPending = false;
+                }
+            } else {
+                if (!UiRuntime::Remember(self)) {
+                    return;
+                }
+                limitedLabel = self;
+                QueueHide(self, 1);
             }
-        } else if (!strcmp(buf, "limited time")) {
-            if (!UiRuntime::Remember(self)) {
-                return;
-            }
-            limitedLabel = self;
-            QueueHide(self, 1);
         } else if (!strcmp(buf, "weekly") || !strcmp(buf, "weekly challenges")) {
             if (UiRuntime::Remember(self)) {
                 weeklyLabel = self;
@@ -2064,12 +2155,14 @@ namespace TextFix {
                 if (++p.tries > 20 || !Alive(p.label)) {
                     continue;
                 }
-                // v1.1.70: the literal "limited time" label is specific enough.
-                // Requiring the Daily/Weekly peers to be discovered first left
-                // the tab visible whenever that context lookup missed.
+                // v1.1.75: the 2026 RRUI tabs are not UnityEngine.UI
+                // Button/Toggle components, so the same tab cell lookup that
+                // works for Report Card never found the Limited Time tab's
+                // control. TabHideTarget hides the whole tab cell instead.
                 void* comp = nullptr;
                 bool isToggle = false;
-                void* target = ClickableAncestor(p.label, &comp, &isToggle);
+                void* target = p.kind == 0 ? ClickableAncestor(p.label, &comp, &isToggle)
+                                           : TabHideTarget(p.label);
                 if (!target) {
                     if (p.tries == 1 || p.tries == 20) {
                         LookupMiss(p.label, p.kind == 0 ? "report card control missing"
@@ -2081,7 +2174,8 @@ namespace TextFix {
                 // A label observed before pooling must still name this action.
                 char current[64]{};
                 if (Normalize(TmpText(p.label), current, sizeof(current)) &&
-                    (p.kind == 0 ? !strstr(current, "report card") : strcmp(current, "limited time"))) {
+                    (p.kind == 0 ? !strstr(current, "report card")
+                                 : !strstr(current, "limited time"))) {
                     continue;
                 }
                 bool known = false;
@@ -2117,73 +2211,43 @@ namespace TextFix {
             // Pooled profile/tab UI the game reactivates on reopen is re-hidden
             // the same frame; destroyed targets are pruned.
             for (size_t i = hiddenTargets.size(); i-- > 0;) {
-                const auto& hidden = hiddenTargets[i];
+                auto& hidden = hiddenTargets[i];
                 void* target = hidden.target;
                 char current[64]{};
-                bool sameAction = Alive(hidden.label) &&
-                                  Normalize(TmpText(hidden.label), current, sizeof(current)) &&
-                                  !strcmp(current, hidden.kind == 0 ? "get report card" : "limited time");
+                bool sameAction =
+                    Alive(hidden.label) &&
+                    Normalize(TmpText(hidden.label), current, sizeof(current)) &&
+                    (hidden.kind == 0 ? !strcmp(current, "get report card")
+                                      : strstr(current, "limited time") != nullptr);
                 if (!Alive(target) || !sameAction) {
                     // Stop owning a recycled control. Its new native controller
                     // owns activation; never force an unrelated page/button on.
                     hiddenTargets.erase(hiddenTargets.begin() + i);
-                } else if (IsActive(target, mActiveSelf)) {
-                    bool off = false;
-                    Call(mSetActive, target, {&off});
-                }
-            }
-            // Daily default + Limited->Daily redirect: resolve the tab once, click
-            // it on each inactive -> active transition of the tab row (page open),
-            // and click it again whenever the Limited Time page is the one showing
-            // (hiding its tab alone left its page on screen in v1.1.25). Resolution
-            // retries while the label lives: context/ancestors may not exist yet.
-            if (dailyLabel && !dailyGo && dailyResolveTries++ < 20) {
-                if (!Alive(dailyLabel)) {
-                    dailyLabel = nullptr;
-                } else if (HasTabContext(dailyLabel, "weekly") || HasTabContext(dailyLabel, "limited")) {
-                    dailyGo = ClickableAncestor(dailyLabel, &dailyComp, &dailyIsToggle);
-                    if (!UiRuntime::Remember(dailyGo) || !UiRuntime::Remember(dailyComp)) {
-                        dailyGo = dailyComp = nullptr;
-                    }
-                }
-                if (dailyLabel && !dailyGo && (dailyResolveTries == 1 || dailyResolveTries == 20)) {
-                    LookupMiss(dailyLabel, "daily context/control missing");
-                }
-            }
-            if (dailyGo && !(progressionRoot && IsActive(progressionRoot, mActiveInHierarchy))) {
-                if (!Alive(dailyGo) || !Alive(dailyComp)) {
-                    dailyLabel = nullptr;
-                    dailyGo = nullptr;
-                    dailyComp = nullptr;
-                    dailyWasActive = false;
                 } else {
-                    const bool active = IsActive(dailyGo, mActiveInHierarchy);
-                    if (active && !dailyWasActive) {
-                        dailyClickedThisOpen = false;
-                    }
-                    bool limitedShowing = limitedLabel && Alive(limitedLabel) &&
-                                          IsActive(GameObjectOf(limitedLabel), mActiveInHierarchy);
-                    bool redirect = limitedShowing && nowTick - lastRedirectTick >= 1000;
-                    if (active && redirect) {
-                        dailyClickedThisOpen = true;
-                        if (redirect) {
-                            lastRedirectTick = nowTick;
-                        }
-                        if (dailyIsToggle) {
-                            bool on = true;
-                            Call(mToggleSetIsOn, dailyComp, {&on});
-                        } else {
-                            Call(mButtonPress, dailyComp, {});
-                        }
-                        if (!loggedDailyClick || redirect) {
-                            loggedDailyClick = true;
-                            Log("[UiFix] Daily tab navigation requested (%s); destination unconfirmed",
-                                dailyIsToggle ? "toggle" : "button");
+                    if (hidden.kind == 1) {
+                        // Once the Daily/Weekly siblings are known, widen the
+                        // hidden cell from the label/clickable to the whole tab
+                        // cell so no icon/background of the tab stays visible.
+                        void* better = TabHideTarget(hidden.label);
+                        if (better && better != target && UiRuntime::Remember(better)) {
+                            bool off = false;
+                            Call(mSetActive, target, {&off});
+                            hidden.target = better;
+                            target = better;
                         }
                     }
-                    dailyWasActive = active;
+                    if (IsActive(target, mActiveSelf)) {
+                        bool off = false;
+                        Call(mSetActive, target, {&off});
+                    }
                 }
             }
+            // v1.1.75: no automatic Daily tab press. The old "Limited Time label
+            // is active" test only meant its GameObject is visible — true the
+            // whole time the tab row exists — so Daily was pressed every second
+            // and the Challenges page kept snapping back to Daily. Redirecting
+            // away from Limited Time is handled in PumpProgressionPage above,
+            // by checking that the Limited Time PAGE itself is active.
         }
     }
 
