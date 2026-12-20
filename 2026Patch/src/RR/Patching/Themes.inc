@@ -1707,6 +1707,7 @@ namespace TextFix {
         void* target;
         void* label;
         int kind;
+        int widenTries = 0;
     };
     static std::vector<HiddenTarget> hiddenTargets;
     static void* dailyLabel = nullptr;
@@ -2224,7 +2225,7 @@ namespace TextFix {
                     // owns activation; never force an unrelated page/button on.
                     hiddenTargets.erase(hiddenTargets.begin() + i);
                 } else {
-                    if (hidden.kind == 1) {
+                    if (hidden.kind == 1 && hidden.widenTries++ < 8) {
                         // Once the Daily/Weekly siblings are known, widen the
                         // hidden cell from the label/clickable to the whole tab
                         // cell so no icon/background of the tab stays visible.
