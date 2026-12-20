@@ -2095,7 +2095,7 @@ namespace Radio {
                         prefetchClip = c;
                         prefetchClipLen = double(len > 0.f ? len : 60.0);
                         prefetchReady = true;
-                        Log("[Radio] prefetched part %d/%d len=%.1f", prefetchPart + 1, partCount,
+                        Log("[Radio] prefetched part %d/%d len=%.1f", prefetchPart + 1, StationPartCount(s),
                             prefetchClipLen);
                     }
                 }
