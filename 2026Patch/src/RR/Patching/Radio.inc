@@ -1130,11 +1130,98 @@ namespace Radio {
         Log("[Radio] off (%s)", why);
     }
 
+    // ---- v1.1.72 local radio pack -------------------------------------------------
+    // The launcher stores the 9 full mixes in <game dir>/Radio/<id>-<slug>.mp3.
+    // When present the station plays that local file as one looping AudioClip:
+    // no network, no 60 s chunk boundaries, no stops. Network streaming stays as
+    // the fallback for installs without the pack or if file playback fails.
+    static bool radioLocalReady[10] = {};
+    static const wchar_t* kLocalRadioNames[9] = {
+        L"42-flux-fm.mp3", L"43-neon-fm.mp3", L"44-f-rock.mp3",
+        L"45-lobby-classics.mp3", L"46-velvet-fm.mp3", L"47-strobe-fm.mp3",
+        L"48-perreo-fm.mp3", L"49-rimo-ctrl-fm.mp3", L"50-north-pole-fm.mp3",
+    };
+    static std::wstring RadioGameDir() {
+        wchar_t path[MAX_PATH]{};
+        HMODULE module = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(&RadioGameDir), &module)) {
+            return L"";
+        }
+        DWORD n = GetModuleFileNameW(module, path, MAX_PATH);
+        if (!n || n >= MAX_PATH) return L"";
+        std::wstring result(path, n);
+        size_t slash = result.find_last_of(L"\\/");
+        return slash == std::wstring::npos ? L"" : result.substr(0, slash + 1);
+    }
+    static void ScanLocalRadioFiles() {
+        static ULONGLONG lastScan = 0;
+        ULONGLONG now = GetTickCount64();
+        if (lastScan && now - lastScan < 10000) return;
+        lastScan = now;
+        std::wstring dir = RadioGameDir();
+        if (dir.empty()) return;
+        for (int i = 0; i < 9; i++) {
+            std::wstring path = dir + L"Radio\\" + kLocalRadioNames[i];
+            WIN32_FILE_ATTRIBUTE_DATA fa{};
+            bool ok = false;
+            if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) &&
+                !(fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                uint64_t sz = (uint64_t(fa.nFileSizeHigh) << 32) | uint64_t(fa.nFileSizeLow);
+                ok = sz > 1000000ull;
+            }
+            radioLocalReady[i + 1] = ok;
+        }
+    }
+    static bool IsLocalStation(const Station& s) {
+        return s.id >= 42 && s.id <= 50 && radioLocalReady[s.id - 41];
+    }
+    static int StationPartCount(const Station& s) {
+        return IsLocalStation(s) ? 1 : s.parts;
+    }
+    static std::string LocalFileUrl(const Station& s) {
+        std::wstring path = RadioGameDir() + L"Radio\\" + kLocalRadioNames[s.id - 42];
+        char utf8[1024]{};
+        int n = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, utf8, sizeof(utf8), nullptr, nullptr);
+        if (n <= 0) return std::string();
+        std::string url = "file:///";
+        for (int i = 0; utf8[i]; i++) url.push_back(utf8[i] == '\\' ? '/' : utf8[i]);
+        return url;
+    }
+
     // Build a Range request for one 60 s frame-aligned MP3 part. The server
     // answers 206 with exactly those bytes; no whole-mix download happens.
     static void* CreatePartRequest(const Station& s, int part, char* rangeOut, int cap) {
-        if (part < 0 || part >= s.parts) {
+        if (part < 0 || part >= StationPartCount(s)) {
             return nullptr;
+        }
+        if (IsLocalStation(s)) {
+            sprintf_s(rangeOut, size_t(cap), "local-file");
+            std::string url = LocalFileUrl(s);
+            int32_t mpeg = 13;
+            bool ok = false;
+            void* req = url.empty() ? nullptr : Call(mGetAudioClip, nullptr, {Str(url.c_str()), &mpeg}, &ok);
+            void* handler = (ok && req) ? Call(mReqGetHandler, req, {}) : nullptr;
+            const char* handlerClass = handler ? ClassName(objectClass(handler)) : "";
+            if (ok && req && handler && strcmp(handlerClass, "DownloadHandlerAudioClip") == 0) {
+                if (mReqSetTimeout) {
+                    int32_t timeoutSec = 120;
+                    Call(mReqSetTimeout, req, {&timeoutSec});
+                }
+                Call(mReqSend, req, {});
+                if (!UiRuntime::Remember(req)) {
+                    Log("[Radio] local request rooting unavailable; continuing unrooted");
+                }
+                Log("[Radio] playing local file %d/%d part=%d url=%s", s.id, kStationCount, part + 1,
+                    url.c_str());
+                return req;
+            }
+            if (req && mReqDispose) Call(mReqDispose, req, {});
+            // File playback could not start: fall back to streaming for this station.
+            radioLocalReady[s.id - 41] = false;
+            Log("[Radio] local file request failed id=%d ok=%d req=%d handler=%s; using stream",
+                s.id, ok, !!req, handlerClass);
         }
         const uint32_t start = s.bounds[part];
         const uint32_t end = s.bounds[part + 1];
@@ -1198,7 +1285,7 @@ namespace Radio {
     // (used to recover from an underrun or stuck AudioSource without leaving
     // the radio silent forever). Disposes any in-flight part requests.
     static bool BeginPartRequest(const Station& s, int part) {
-        if (part < 0 || part >= s.parts) return false;
+        if (part < 0 || part >= StationPartCount(s)) return false;
         char range[64];
         void* req = CreatePartRequest(s, part, range, sizeof(range));
         if (!req) return false;
@@ -1225,7 +1312,7 @@ namespace Radio {
         bufferStartTick = GetTickCount64();
         requestLastBytes = 0;
         requestProgressTick = bufferStartTick;
-        Log("[Radio] buffering part %d/%d (%s) range=%s", part + 1, s.parts, s.name, range);
+        Log("[Radio] buffering part %d/%d (%s) range=%s", part + 1, StationPartCount(s), s.name, range);
         return true;
     }
 
@@ -1279,6 +1366,7 @@ namespace Radio {
             return;
         }
         const Station& s = kStations[pick - 1];
+        ScanLocalRadioFiles();
         // v1.1.57: keep playing unfocused; mute the placeholder native clip
         // NOW so failures stay silent instead of playing native OST tracks.
         KeepBackgroundAudio();
@@ -1312,7 +1400,7 @@ namespace Radio {
         requestProgressTick = bufferStartTick;
         RefreshSelection();
         TitleForState();
-        Log("[Radio] pick %d %s chunked-from-start parts=%d first=%s url=%s", s.id, s.name, s.parts,
+        Log("[Radio] pick %d %s parts=%d first=%s url=%s", s.id, s.name, StationPartCount(s),
             range, s.url);
     }
 
@@ -1320,7 +1408,7 @@ namespace Radio {
         void* handler = request ? Call(mReqGetHandler, request, {}) : nullptr;
         void* c = handler ? Call(mHandlerGetClip, handler, {}) : nullptr;
         if (!c) {
-            Log("[Radio] audio clip null for part 1/%d; retrying muted", s.parts);
+            Log("[Radio] audio clip null for part 1/%d; retrying muted", StationPartCount(s));
             StopCurrent(false);
             retryAtTick = now + 5000;
             return;
@@ -1335,9 +1423,10 @@ namespace Radio {
                     nativeLoopWasOn = Unbox<bool>(Call(mSrcGetLoop, source, {}), false);
                     nativeLoopSaved = true;
                 }
-                bool noLoop = false;
+                bool localLoop = IsLocalStation(s);
                 if (mSrcSetLoop) {
-                    Call(mSrcSetLoop, source, {&noLoop}); // chunks loop via prefetch, not 60s clip loop
+                    // Local full-file clip loops itself; network chunks loop via prefetch.
+                    Call(mSrcSetLoop, source, {&localLoop});
                 }
             }
             float base = nativeVol >= 0.f ? nativeVol : userVol;
@@ -1357,8 +1446,8 @@ namespace Radio {
         partIndex = requestPart;
         nextPrefetchAtTick = 0;
         TitleForState();
-        Log("[Radio] playing %d %s at 0.0 part=1/%d len=%.1f vol=%.3f", s.id, s.name, s.parts, curClipLen,
-            vol);
+        Log("[Radio] playing %d %s at 0.0 part=1/%d len=%.1f vol=%.3f local=%d", s.id, s.name,
+            StationPartCount(s), curClipLen, vol, IsLocalStation(s) ? 1 : 0);
     }
 
     static bool ResolveCardHelpers(); // defined below (card section)
@@ -1879,6 +1968,11 @@ namespace Radio {
                 }
                 Log("[Radio] part 1 stream failed result=%d downloaded=%llu err='%s'; retrying muted",
                     result, (unsigned long long)got, err);
+                if (IsLocalStation(s)) {
+                    // Local file failed to decode: fall back to network streaming next try.
+                    radioLocalReady[s.id - 41] = false;
+                    Log("[Radio] local file failed id=%d; switching to stream fallback", s.id);
+                }
                 StopCurrent(false);
                 retryAtTick = now + 2000;
                 return;
@@ -1924,6 +2018,10 @@ namespace Radio {
                     Log("[Radio] source clip was replaced by native radio; restoring stream part %d",
                         partIndex + 1);
                     Call(mSrcSetClip, source, {ownedSourceClip});
+                    if (mSrcSetLoop) {
+                        bool localLoop = IsLocalStation(s);
+                        Call(mSrcSetLoop, source, {&localLoop});
+                    }
                     Call(mSrcSetVolume, source, {&expectVol});
                     if (mSrcPlay) {
                         Call(mSrcPlay, source, {});
@@ -1997,7 +2095,7 @@ namespace Radio {
                         prefetchClip = c;
                         prefetchClipLen = double(len > 0.f ? len : 60.0);
                         prefetchReady = true;
-                        Log("[Radio] prefetched part %d/%d len=%.1f", prefetchPart + 1, s.parts,
+                        Log("[Radio] prefetched part %d/%d len=%.1f", prefetchPart + 1, partCount,
                             prefetchClipLen);
                     }
                 }
@@ -2005,6 +2103,12 @@ namespace Radio {
         }
         double effectiveNow = dspNow;
         double remaining = (partStartDsp + curClipLen) - dspNow;
+        if (IsLocalStation(s) && remaining <= 0.05) {
+            // Full-file local clip loops in AudioSource: resync the clock window so the
+            // silence/underrun watchdogs never treat the wrap as a stalled stream.
+            partStartDsp = dspNow;
+            remaining = curClipLen;
+        }
         bool playing = mSrcIsPlaying ? Unbox<bool>(Call(mSrcIsPlaying, source, {}), true) : true;
         if (playing) {
             lastSoundTick = now;
@@ -2040,8 +2144,9 @@ namespace Radio {
 
         // v1.1.70: if the next part is already downloading and still making
         // progress, wait for it instead of throwing the download away.
+        const int partCount = StationPartCount(s);
         int nextPart = partIndex + 1;
-        if (nextPart >= s.parts) {
+        if (nextPart >= partCount) {
             nextPart = 0;
         }
         bool nextInFlight = prefetchReq && prefetchPart == nextPart && prefetchStartTick &&
@@ -2075,9 +2180,9 @@ namespace Radio {
         }
 
         // Start prefetching the next 60 s part while the current one plays.
-        if (!prefetchReq && !prefetchReady && now >= nextPrefetchAtTick) {
+        if (!IsLocalStation(s) && !prefetchReq && !prefetchReady && now >= nextPrefetchAtTick) {
             int next = partIndex + 1;
-            if (next >= s.parts) {
+            if (next >= partCount) {
                 next = 0; // full mix loops from the top once the last part ends
             }
             QueuePrefetch(s, next);
@@ -2123,7 +2228,7 @@ namespace Radio {
             lastSoundTick = now;
             nextPrefetchAtTick = 0;
             TitleForState();
-            Log("[Radio] part %d/%d %s started (len=%.1f)", partIndex + 1, s.parts, s.name,
+            Log("[Radio] part %d/%d %s started (len=%.1f)", partIndex + 1, partCount, s.name,
                 curClipLen);
         }
     }
