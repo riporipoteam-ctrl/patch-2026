@@ -98,4 +98,9 @@ namespace RR::Offsets::TlsAuthentication {
 
 namespace RR::Offsets::HTTPResponse {
     inline constexpr uintptr_t StatusCode = 0x18;
+    // BestHTTP layout is unobfuscated and matches patch-2025's runtime dump
+    // (Data 72, DataLength 80); Uri/Response/StatusCode above already match
+    // that dump on this build. Data is a byte[] (ManagedArray layout).
+    inline constexpr uintptr_t Data = 0x48;
+    inline constexpr uintptr_t DataLength = 0x50;
 }

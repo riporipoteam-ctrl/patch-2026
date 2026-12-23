@@ -16,6 +16,7 @@ namespace RR::Config {
         int framesPerSecond = 0;
         bool verbose = false;
         bool suppressDuidMismatch = true;
+        int heartbeatMinIntervalSeconds = 120;
     };
 
     // Win32 INI reads return the fallback for an absent field. Empty routing
@@ -94,6 +95,14 @@ namespace RR::Config {
             error = "DisableCertificatePinning, AllowUnsignedImages, EnableTracing and SuppressDuidMismatch "
                     "must be "
                     "true or false.";
+            return false;
+        }
+        settings.heartbeatMinIntervalSeconds = static_cast<int>(
+            GetPrivateProfileIntW(L"config", L"HeartbeatMinIntervalSeconds", 120, path.c_str()));
+        if (settings.heartbeatMinIntervalSeconds < 0 ||
+            settings.heartbeatMinIntervalSeconds > 300) {
+            error = "HeartbeatMinIntervalSeconds must be between 0 and 300 "
+                    "(0 disables heartbeat throttling).";
             return false;
         }
         settings.framesPerSecond =
