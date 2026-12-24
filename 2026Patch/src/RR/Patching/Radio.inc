@@ -73,447 +73,220 @@ namespace Radio {
         const uint32_t* bounds; // parts+1 byte offsets aligned to MP3 frames
         int parts;
     };
-    // 60 s frame-aligned byte ranges (720,039 / 720,040 bytes per full part) for
-    // HTTP Range chunking. Each part decodes as a standalone ~60 s MP3; this keeps
-    // main-thread AudioClip decode/memory small instead of decoding a 30-min mix.
+    // v88 radio instant: 15 s frame-aligned byte ranges (<=180,245 bytes
+    // per part, ~5.3 MB decoded PCM) for HTTP Range / local part files.
+    // Each part decodes as a standalone ~15 s MP3. The old 60 s parts
+    // (720 KB / 21 MB PCM) and especially the whole-file local pack
+    // (20-32 MB / 576-929 MB PCM) froze the game 5-10 s per switch.
     static const uint32_t kPartBounds42[] = {
-
-        
-0u,
-720039u,
-1440078u,
-2160117u,
-2880156u,
-3600195u,
-4320235u,
-5040274u,
-5760313u,
-6480352u,
-7200391u,
-7920431u,
-
-        
-8640470u,
-9360509u,
-10080548u,
-10800587u,
-11520626u,
-12240666u,
-12960705u,
-13680744u,
-14400783u,
-15120822u,
-15840862u,
-16560901u,
-
-        
-17280940u,
-18000979u,
-18721018u,
-19441058u,
-20161097u,
-20881136u,
-21601175u,
-22321214u,
-23041253u,
-23761293u,
-23844362u
-
+        0u, 180244u, 360489u, 540734u, 720979u, 901224u, 1081469u, 1261714u,
+        1441959u, 1622204u, 1802449u, 1982693u, 2162938u, 2343183u, 2523428u, 2703673u,
+        2883918u, 3064163u, 3244408u, 3424653u, 3604898u, 3785142u, 3965387u, 4145632u,
+        4325877u, 4506122u, 4686367u, 4866612u, 5046857u, 5227102u, 5407346u, 5587591u,
+        5767836u, 5948081u, 6128326u, 6308571u, 6488816u, 6669061u, 6849306u, 7029551u,
+        7209795u, 7390040u, 7570285u, 7750530u, 7930775u, 8111020u, 8291265u, 8471510u,
+        8651755u, 8832000u, 9012244u, 9192489u, 9372734u, 9552979u, 9733224u, 9913469u,
+        10093714u, 10273959u, 10454204u, 10634449u, 10814693u, 10994938u, 11175183u, 11355428u,
+        11535673u, 11715918u, 11896163u, 12076408u, 12256653u, 12436898u, 12617142u, 12797387u,
+        12977632u, 13157877u, 13338122u, 13518367u, 13698612u, 13878857u, 14059102u, 14239346u,
+        14419591u, 14599836u, 14780081u, 14960326u, 15140571u, 15320816u, 15501061u, 15681306u,
+        15861551u, 16041795u, 16222040u, 16402285u, 16582530u, 16762775u, 16943020u, 17123265u,
+        17303510u, 17483755u, 17664000u, 17844244u, 18024489u, 18204734u, 18384979u, 18565224u,
+        18745469u, 18925714u, 19105959u, 19286204u, 19466449u, 19646693u, 19826938u, 20007183u,
+        20187428u, 20367673u, 20547918u, 20728163u, 20908408u, 21088653u, 21268898u, 21449142u,
+        21629387u, 21809632u, 21989877u, 22170122u, 22350367u, 22530612u, 22710857u, 22891102u,
+        23071346u, 23251591u, 23431836u, 23612081u, 23792326u, 23844362u,
     };
-
     static const uint32_t kPartBounds43[] = {
-
-        
-0u,
-720039u,
-1440078u,
-2160117u,
-2880156u,
-3600195u,
-4320235u,
-5040274u,
-5760313u,
-6480352u,
-7200391u,
-7920431u,
-
-        
-8640470u,
-9360509u,
-10080548u,
-10800587u,
-11520626u,
-12240666u,
-12960705u,
-13680744u,
-14400783u,
-15120822u,
-15840862u,
-16560901u,
-
-        
-17280940u,
-18000979u,
-18721018u,
-19441058u,
-20161097u,
-20881136u,
-21601175u,
-22321214u,
-23041253u,
-23761293u,
-24041848u
-
+        0u, 180244u, 360489u, 540734u, 720979u, 901224u, 1081469u, 1261714u,
+        1441959u, 1622204u, 1802449u, 1982693u, 2162938u, 2343183u, 2523428u, 2703673u,
+        2883918u, 3064163u, 3244408u, 3424653u, 3604898u, 3785142u, 3965387u, 4145632u,
+        4325877u, 4506122u, 4686367u, 4866612u, 5046857u, 5227102u, 5407346u, 5587591u,
+        5767836u, 5948081u, 6128326u, 6308571u, 6488816u, 6669061u, 6849306u, 7029551u,
+        7209795u, 7390040u, 7570285u, 7750530u, 7930775u, 8111020u, 8291265u, 8471510u,
+        8651755u, 8832000u, 9012244u, 9192489u, 9372734u, 9552979u, 9733224u, 9913469u,
+        10093714u, 10273959u, 10454204u, 10634449u, 10814693u, 10994938u, 11175183u, 11355428u,
+        11535673u, 11715918u, 11896163u, 12076408u, 12256653u, 12436898u, 12617142u, 12797387u,
+        12977632u, 13157877u, 13338122u, 13518367u, 13698612u, 13878857u, 14059102u, 14239346u,
+        14419591u, 14599836u, 14780081u, 14960326u, 15140571u, 15320816u, 15501061u, 15681306u,
+        15861551u, 16041795u, 16222040u, 16402285u, 16582530u, 16762775u, 16943020u, 17123265u,
+        17303510u, 17483755u, 17664000u, 17844244u, 18024489u, 18204734u, 18384979u, 18565224u,
+        18745469u, 18925714u, 19105959u, 19286204u, 19466449u, 19646693u, 19826938u, 20007183u,
+        20187428u, 20367673u, 20547918u, 20728163u, 20908408u, 21088653u, 21268898u, 21449142u,
+        21629387u, 21809632u, 21989877u, 22170122u, 22350367u, 22530612u, 22710857u, 22891102u,
+        23071346u, 23251591u, 23431836u, 23612081u, 23792326u, 23972571u, 24041848u,
     };
-
     static const uint32_t kPartBounds44[] = {
-
-        
-0u,
-720039u,
-1440078u,
-2160117u,
-2880156u,
-3600195u,
-4320235u,
-5040274u,
-5760313u,
-6480352u,
-7200391u,
-7920431u,
-
-        
-8640470u,
-9360509u,
-10080548u,
-10800587u,
-11520626u,
-12240666u,
-12960705u,
-13680744u,
-14400783u,
-15120822u,
-15840862u,
-16560901u,
-
-        
-17280940u,
-18000979u,
-18721018u,
-19441058u,
-20161097u,
-20881136u,
-21601175u,
-22321214u,
-23041253u,
-23761293u,
-24036832u
-
+        0u, 180244u, 360489u, 540734u, 720979u, 901224u, 1081469u, 1261714u,
+        1441959u, 1622204u, 1802449u, 1982693u, 2162938u, 2343183u, 2523428u, 2703673u,
+        2883918u, 3064163u, 3244408u, 3424653u, 3604898u, 3785142u, 3965387u, 4145632u,
+        4325877u, 4506122u, 4686367u, 4866612u, 5046857u, 5227102u, 5407346u, 5587591u,
+        5767836u, 5948081u, 6128326u, 6308571u, 6488816u, 6669061u, 6849306u, 7029551u,
+        7209795u, 7390040u, 7570285u, 7750530u, 7930775u, 8111020u, 8291265u, 8471510u,
+        8651755u, 8832000u, 9012244u, 9192489u, 9372734u, 9552979u, 9733224u, 9913469u,
+        10093714u, 10273959u, 10454204u, 10634449u, 10814693u, 10994938u, 11175183u, 11355428u,
+        11535673u, 11715918u, 11896163u, 12076408u, 12256653u, 12436898u, 12617142u, 12797387u,
+        12977632u, 13157877u, 13338122u, 13518367u, 13698612u, 13878857u, 14059102u, 14239346u,
+        14419591u, 14599836u, 14780081u, 14960326u, 15140571u, 15320816u, 15501061u, 15681306u,
+        15861551u, 16041795u, 16222040u, 16402285u, 16582530u, 16762775u, 16943020u, 17123265u,
+        17303510u, 17483755u, 17664000u, 17844244u, 18024489u, 18204734u, 18384979u, 18565224u,
+        18745469u, 18925714u, 19105959u, 19286204u, 19466449u, 19646693u, 19826938u, 20007183u,
+        20187428u, 20367673u, 20547918u, 20728163u, 20908408u, 21088653u, 21268898u, 21449142u,
+        21629387u, 21809632u, 21989877u, 22170122u, 22350367u, 22530612u, 22710857u, 22891102u,
+        23071346u, 23251591u, 23431836u, 23612081u, 23792326u, 23972571u, 24036832u,
     };
-
     static const uint32_t kPartBounds45[] = {
-
-        
-0u,
-720039u,
-1440078u,
-2160117u,
-2880156u,
-3600195u,
-4320235u,
-5040274u,
-5760313u,
-6480352u,
-7200391u,
-7920431u,
-
-        
-8640470u,
-9360509u,
-10080548u,
-10800587u,
-11520626u,
-12240666u,
-12960705u,
-13680744u,
-14400783u,
-15120822u,
-15840862u,
-16560901u,
-
-        
-17280940u,
-18000979u,
-18721018u,
-19441058u,
-20161097u,
-20881136u,
-21601175u,
-22321214u,
-23041253u,
-23761293u,
-23846243u
-
+        0u, 180244u, 360489u, 540734u, 720979u, 901224u, 1081469u, 1261714u,
+        1441959u, 1622204u, 1802449u, 1982693u, 2162938u, 2343183u, 2523428u, 2703673u,
+        2883918u, 3064163u, 3244408u, 3424653u, 3604898u, 3785142u, 3965387u, 4145632u,
+        4325877u, 4506122u, 4686367u, 4866612u, 5046857u, 5227102u, 5407346u, 5587591u,
+        5767836u, 5948081u, 6128326u, 6308571u, 6488816u, 6669061u, 6849306u, 7029551u,
+        7209795u, 7390040u, 7570285u, 7750530u, 7930775u, 8111020u, 8291265u, 8471510u,
+        8651755u, 8832000u, 9012244u, 9192489u, 9372734u, 9552979u, 9733224u, 9913469u,
+        10093714u, 10273959u, 10454204u, 10634449u, 10814693u, 10994938u, 11175183u, 11355428u,
+        11535673u, 11715918u, 11896163u, 12076408u, 12256653u, 12436898u, 12617142u, 12797387u,
+        12977632u, 13157877u, 13338122u, 13518367u, 13698612u, 13878857u, 14059102u, 14239346u,
+        14419591u, 14599836u, 14780081u, 14960326u, 15140571u, 15320816u, 15501061u, 15681306u,
+        15861551u, 16041795u, 16222040u, 16402285u, 16582530u, 16762775u, 16943020u, 17123265u,
+        17303510u, 17483755u, 17664000u, 17844244u, 18024489u, 18204734u, 18384979u, 18565224u,
+        18745469u, 18925714u, 19105959u, 19286204u, 19466449u, 19646693u, 19826938u, 20007183u,
+        20187428u, 20367673u, 20547918u, 20728163u, 20908408u, 21088653u, 21268898u, 21449142u,
+        21629387u, 21809632u, 21989877u, 22170122u, 22350367u, 22530612u, 22710857u, 22891102u,
+        23071346u, 23251591u, 23431836u, 23612081u, 23792326u, 23846243u,
     };
-
     static const uint32_t kPartBounds46[] = {
-
-        
-0u,
-720039u,
-1440078u,
-2160117u,
-2880156u,
-3600195u,
-4320235u,
-5040274u,
-5760313u,
-6480352u,
-7200391u,
-7920431u,
-
-        
-8640470u,
-9360509u,
-10080548u,
-10800587u,
-11520626u,
-12240666u,
-12960705u,
-13680744u,
-14400783u,
-15120822u,
-15840862u,
-16560901u,
-
-        
-17280940u,
-18000979u,
-18721018u,
-19441058u,
-20161097u,
-20881136u,
-21601175u,
-21702426u
-
+        0u, 180244u, 360489u, 540734u, 720979u, 901224u, 1081469u, 1261714u,
+        1441959u, 1622204u, 1802449u, 1982693u, 2162938u, 2343183u, 2523428u, 2703673u,
+        2883918u, 3064163u, 3244408u, 3424653u, 3604898u, 3785142u, 3965387u, 4145632u,
+        4325877u, 4506122u, 4686367u, 4866612u, 5046857u, 5227102u, 5407346u, 5587591u,
+        5767836u, 5948081u, 6128326u, 6308571u, 6488816u, 6669061u, 6849306u, 7029551u,
+        7209795u, 7390040u, 7570285u, 7750530u, 7930775u, 8111020u, 8291265u, 8471510u,
+        8651755u, 8832000u, 9012244u, 9192489u, 9372734u, 9552979u, 9733224u, 9913469u,
+        10093714u, 10273959u, 10454204u, 10634449u, 10814693u, 10994938u, 11175183u, 11355428u,
+        11535673u, 11715918u, 11896163u, 12076408u, 12256653u, 12436898u, 12617142u, 12797387u,
+        12977632u, 13157877u, 13338122u, 13518367u, 13698612u, 13878857u, 14059102u, 14239346u,
+        14419591u, 14599836u, 14780081u, 14960326u, 15140571u, 15320816u, 15501061u, 15681306u,
+        15861551u, 16041795u, 16222040u, 16402285u, 16582530u, 16762775u, 16943020u, 17123265u,
+        17303510u, 17483755u, 17664000u, 17844244u, 18024489u, 18204734u, 18384979u, 18565224u,
+        18745469u, 18925714u, 19105959u, 19286204u, 19466449u, 19646693u, 19826938u, 20007183u,
+        20187428u, 20367673u, 20547918u, 20728163u, 20908408u, 21088653u, 21268898u, 21449142u,
+        21629387u, 21702426u,
     };
-
     static const uint32_t kPartBounds47[] = {
-
-        
-0u,
-720039u,
-1440078u,
-2160117u,
-2880156u,
-3600195u,
-4320235u,
-5040274u,
-5760313u,
-6480352u,
-7200391u,
-7920431u,
-
-        
-8640470u,
-9360509u,
-10080548u,
-10800587u,
-11520626u,
-12240666u,
-12960705u,
-13680744u,
-14400783u,
-15120822u,
-15840862u,
-16560901u,
-
-        
-17280940u,
-18000979u,
-18721018u,
-19441058u,
-19593090u
-
+        0u, 180244u, 360489u, 540734u, 720979u, 901224u, 1081469u, 1261714u,
+        1441959u, 1622204u, 1802449u, 1982693u, 2162938u, 2343183u, 2523428u, 2703673u,
+        2883918u, 3064163u, 3244408u, 3424653u, 3604898u, 3785142u, 3965387u, 4145632u,
+        4325877u, 4506122u, 4686367u, 4866612u, 5046857u, 5227102u, 5407346u, 5587591u,
+        5767836u, 5948081u, 6128326u, 6308571u, 6488816u, 6669061u, 6849306u, 7029551u,
+        7209795u, 7390040u, 7570285u, 7750530u, 7930775u, 8111020u, 8291265u, 8471510u,
+        8651755u, 8832000u, 9012244u, 9192489u, 9372734u, 9552979u, 9733224u, 9913469u,
+        10093714u, 10273959u, 10454204u, 10634449u, 10814693u, 10994938u, 11175183u, 11355428u,
+        11535673u, 11715918u, 11896163u, 12076408u, 12256653u, 12436898u, 12617142u, 12797387u,
+        12977632u, 13157877u, 13338122u, 13518367u, 13698612u, 13878857u, 14059102u, 14239346u,
+        14419591u, 14599836u, 14780081u, 14960326u, 15140571u, 15320816u, 15501061u, 15681306u,
+        15861551u, 16041795u, 16222040u, 16402285u, 16582530u, 16762775u, 16943020u, 17123265u,
+        17303510u, 17483755u, 17664000u, 17844244u, 18024489u, 18204734u, 18384979u, 18565224u,
+        18745469u, 18925714u, 19105959u, 19286204u, 19466449u, 19593090u,
     };
-
     static const uint32_t kPartBounds48[] = {
-
-        
-0u,
-720039u,
-1440078u,
-2160117u,
-2880156u,
-3600195u,
-4320235u,
-5040274u,
-5760313u,
-6480352u,
-7200391u,
-7920431u,
-
-        
-8640470u,
-9360509u,
-10080548u,
-10800587u,
-11520626u,
-12240666u,
-12960705u,
-13680744u,
-14400783u,
-15120822u,
-15840862u,
-16560901u,
-
-        
-17280940u,
-18000979u,
-18721018u,
-19441058u,
-20161097u,
-20881136u,
-21542556u
-
+        0u, 180244u, 360489u, 540734u, 720979u, 901224u, 1081469u, 1261714u,
+        1441959u, 1622204u, 1802449u, 1982693u, 2162938u, 2343183u, 2523428u, 2703673u,
+        2883918u, 3064163u, 3244408u, 3424653u, 3604898u, 3785142u, 3965387u, 4145632u,
+        4325877u, 4506122u, 4686367u, 4866612u, 5046857u, 5227102u, 5407346u, 5587591u,
+        5767836u, 5948081u, 6128326u, 6308571u, 6488816u, 6669061u, 6849306u, 7029551u,
+        7209795u, 7390040u, 7570285u, 7750530u, 7930775u, 8111020u, 8291265u, 8471510u,
+        8651755u, 8832000u, 9012244u, 9192489u, 9372734u, 9552979u, 9733224u, 9913469u,
+        10093714u, 10273959u, 10454204u, 10634449u, 10814693u, 10994938u, 11175183u, 11355428u,
+        11535673u, 11715918u, 11896163u, 12076408u, 12256653u, 12436898u, 12617142u, 12797387u,
+        12977632u, 13157877u, 13338122u, 13518367u, 13698612u, 13878857u, 14059102u, 14239346u,
+        14419591u, 14599836u, 14780081u, 14960326u, 15140571u, 15320816u, 15501061u, 15681306u,
+        15861551u, 16041795u, 16222040u, 16402285u, 16582530u, 16762775u, 16943020u, 17123265u,
+        17303510u, 17483755u, 17664000u, 17844244u, 18024489u, 18204734u, 18384979u, 18565224u,
+        18745469u, 18925714u, 19105959u, 19286204u, 19466449u, 19646693u, 19826938u, 20007183u,
+        20187428u, 20367673u, 20547918u, 20728163u, 20908408u, 21088653u, 21268898u, 21449142u,
+        21542556u,
     };
-
     static const uint32_t kPartBounds49[] = {
-
-        
-0u,
-720039u,
-1440078u,
-2160117u,
-2880156u,
-3600195u,
-4320235u,
-5040274u,
-5760313u,
-6480352u,
-7200391u,
-7920431u,
-
-        
-8640470u,
-9360509u,
-10080548u,
-10800587u,
-11520626u,
-12240666u,
-12960705u,
-13680744u,
-14400783u,
-15120822u,
-15840862u,
-16560901u,
-
-        
-17280940u,
-18000979u,
-18721018u,
-19441058u,
-20161097u,
-20881136u,
-21601175u,
-21733146u
-
+        0u, 180244u, 360489u, 540734u, 720979u, 901224u, 1081469u, 1261714u,
+        1441959u, 1622204u, 1802449u, 1982693u, 2162938u, 2343183u, 2523428u, 2703673u,
+        2883918u, 3064163u, 3244408u, 3424653u, 3604898u, 3785142u, 3965387u, 4145632u,
+        4325877u, 4506122u, 4686367u, 4866612u, 5046857u, 5227102u, 5407346u, 5587591u,
+        5767836u, 5948081u, 6128326u, 6308571u, 6488816u, 6669061u, 6849306u, 7029551u,
+        7209795u, 7390040u, 7570285u, 7750530u, 7930775u, 8111020u, 8291265u, 8471510u,
+        8651755u, 8832000u, 9012244u, 9192489u, 9372734u, 9552979u, 9733224u, 9913469u,
+        10093714u, 10273959u, 10454204u, 10634449u, 10814693u, 10994938u, 11175183u, 11355428u,
+        11535673u, 11715918u, 11896163u, 12076408u, 12256653u, 12436898u, 12617142u, 12797387u,
+        12977632u, 13157877u, 13338122u, 13518367u, 13698612u, 13878857u, 14059102u, 14239346u,
+        14419591u, 14599836u, 14780081u, 14960326u, 15140571u, 15320816u, 15501061u, 15681306u,
+        15861551u, 16041795u, 16222040u, 16402285u, 16582530u, 16762775u, 16943020u, 17123265u,
+        17303510u, 17483755u, 17664000u, 17844244u, 18024489u, 18204734u, 18384979u, 18565224u,
+        18745469u, 18925714u, 19105959u, 19286204u, 19466449u, 19646693u, 19826938u, 20007183u,
+        20187428u, 20367673u, 20547918u, 20728163u, 20908408u, 21088653u, 21268898u, 21449142u,
+        21629387u, 21733146u,
     };
-
     static const uint32_t kPartBounds50[] = {
-
-        
-0u,
-720039u,
-1440078u,
-2160117u,
-2880156u,
-3600195u,
-4320235u,
-5040274u,
-5760313u,
-6480352u,
-7200391u,
-7920431u,
-
-        
-8640470u,
-9360509u,
-10080548u,
-10800587u,
-11520626u,
-12240666u,
-12960705u,
-13680744u,
-14400783u,
-15120822u,
-15840862u,
-16560901u,
-
-        
-17280940u,
-18000979u,
-18721018u,
-19441058u,
-20161097u,
-20881136u,
-21601175u,
-22321214u,
-23041253u,
-23761293u,
-24481332u,
-25201371u,
-
-        
-25921410u,
-26641449u,
-27361489u,
-28081528u,
-28801567u,
-29521606u,
-30241645u,
-30961684u,
-31592385u
-
+        0u, 180244u, 360489u, 540734u, 720979u, 901224u, 1081469u, 1261714u,
+        1441959u, 1622204u, 1802449u, 1982693u, 2162938u, 2343183u, 2523428u, 2703673u,
+        2883918u, 3064163u, 3244408u, 3424653u, 3604898u, 3785142u, 3965387u, 4145632u,
+        4325877u, 4506122u, 4686367u, 4866612u, 5046857u, 5227102u, 5407346u, 5587591u,
+        5767836u, 5948081u, 6128326u, 6308571u, 6488816u, 6669061u, 6849306u, 7029551u,
+        7209795u, 7390040u, 7570285u, 7750530u, 7930775u, 8111020u, 8291265u, 8471510u,
+        8651755u, 8832000u, 9012244u, 9192489u, 9372734u, 9552979u, 9733224u, 9913469u,
+        10093714u, 10273959u, 10454204u, 10634449u, 10814693u, 10994938u, 11175183u, 11355428u,
+        11535673u, 11715918u, 11896163u, 12076408u, 12256653u, 12436898u, 12617142u, 12797387u,
+        12977632u, 13157877u, 13338122u, 13518367u, 13698612u, 13878857u, 14059102u, 14239346u,
+        14419591u, 14599836u, 14780081u, 14960326u, 15140571u, 15320816u, 15501061u, 15681306u,
+        15861551u, 16041795u, 16222040u, 16402285u, 16582530u, 16762775u, 16943020u, 17123265u,
+        17303510u, 17483755u, 17664000u, 17844244u, 18024489u, 18204734u, 18384979u, 18565224u,
+        18745469u, 18925714u, 19105959u, 19286204u, 19466449u, 19646693u, 19826938u, 20007183u,
+        20187428u, 20367673u, 20547918u, 20728163u, 20908408u, 21088653u, 21268898u, 21449142u,
+        21629387u, 21809632u, 21989877u, 22170122u, 22350367u, 22530612u, 22710857u, 22891102u,
+        23071346u, 23251591u, 23431836u, 23612081u, 23792326u, 23972571u, 24152816u, 24333061u,
+        24513306u, 24693551u, 24873795u, 25054040u, 25234285u, 25414530u, 25594775u, 25775020u,
+        25955265u, 26135510u, 26315755u, 26496000u, 26676244u, 26856489u, 27036734u, 27216979u,
+        27397224u, 27577469u, 27757714u, 27937959u, 28118204u, 28298449u, 28478693u, 28658938u,
+        28839183u, 29019428u, 29199673u, 29379918u, 29560163u, 29740408u, 29920653u, 30100898u,
+        30281142u, 30461387u, 30641632u, 30821877u, 31002122u, 31182367u, 31362612u, 31542857u,
+        31592385u,
     };
     static constexpr int kStationCount = 9;
     static const Station kStations[kStationCount] = {
         {42, "FLUX FM",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/42-flux-fm.mp3",
-         1986.966, 0.8f, kPartBounds42, 34},
+         1986.966, 0.8f, kPartBounds42, 133},
         {43, "NEON FM",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/43-neon-fm.mp3",
-         2003.421, 1.0f, kPartBounds43, 34},
+         2003.421, 1.0f, kPartBounds43, 134},
         {44, "F-ROCK",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/44-f-rock.mp3",
-         2003.009, 0.8f, kPartBounds44, 34},
+         2003.009, 0.8f, kPartBounds44, 134},
         {45, "LOBBY CLASSICS",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/45-lobby-classics.mp3",
-         1987.127, 0.8f, kPartBounds45, 34},
+         1987.127, 0.8f, kPartBounds45, 133},
         {46, "VELVET FM",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/46-velvet-fm.mp3",
-         1808.478, 0.9f, kPartBounds46, 31},
+         1808.478, 0.9f, kPartBounds46, 121},
         {47, "STROBE FM",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/47-strobe-fm.mp3",
-         1632.691, 0.9f, kPartBounds47, 28},
+         1632.691, 0.9f, kPartBounds47, 109},
         {48, "PERREO FM",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/48-perreo-fm.mp3",
-         1795.143, 0.9f, kPartBounds48, 30},
+         1795.143, 0.9f, kPartBounds48, 120},
         {49, "RIMO CTRL FM",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/49-rimo-ctrl-fm.mp3",
-         1811.021, 0.8f, kPartBounds49, 31},
+         1811.021, 0.8f, kPartBounds49, 121},
         {50, "NORTH POLE FM",
          "https://github.com/riporipoteam-ctrl/rrflux/releases/download/"
          "radio-update50/50-north-pole-fm.mp3",
-         2632.64, 0.8f, kPartBounds50, 44},
+         2632.64, 0.8f, kPartBounds50, 176},
     };
     // Card option labels: index 0 = Off, 1..9 = stations 42..50.
     static const char* const kOptionNames[kStationCount + 1] = {
@@ -537,6 +310,14 @@ namespace Radio {
     static double prefetchClipLen = 0.0;
     static bool prefetchReady = false;
     static ULONGLONG nextPrefetchAtTick = 0;
+    // v88: one speculative part-1 request for the candidate station,
+    // started on first sight (before settle); adopted by StartStation.
+    static void* specReq = nullptr;
+    static int specPick = 0;
+    static ULONGLONG specStartTick = 0;
+    static ULONGLONG pickStartTick = 0; // candidate seen -> audible log
+    static bool keepPlayingWhileBuffering = false;
+    static int prevPick = 0;
     static void* retireReq = nullptr;
     static double retireAtDsp = 0.0;
     static double partStartDsp = 0.0;
@@ -1067,6 +848,13 @@ namespace Radio {
         if (retireReq && mReqDispose) {
             Call(mReqDispose, retireReq, {});
         }
+        if (specReq && mReqDispose) {
+            Call(mReqDispose, specReq, {});
+        }
+        specReq = nullptr;
+        specPick = 0;
+        keepPlayingWhileBuffering = false;
+        prevPick = 0;
         request = nullptr;
         prefetchReq = nullptr;
         retireReq = nullptr;
@@ -1130,11 +918,13 @@ namespace Radio {
         Log("[Radio] off (%s)", why);
     }
 
-    // ---- v1.1.72 local radio pack -------------------------------------------------
+    // ---- local radio pack (v88: part files, never whole-file) --------------------
     // The launcher stores the 9 full mixes in <game dir>/Radio/<id>-<slug>.mp3.
-    // When present the station plays that local file as one looping AudioClip:
-    // no network, no 60 s chunk boundaries, no stops. Network streaming stays as
-    // the fallback for installs without the pack or if file playback fails.
+    // v1.1.72 played that file as ONE AudioClip: with streamAudio stripped,
+    // Unity decoded the whole 27-44 min mix (~576-929 MB float PCM) on every
+    // switch, freezing the game 5-10 s. v88 extracts only the needed 15 s
+    // part's byte range to a disk-cache part file and plays that; network
+    // Range streaming stays the fallback without the pack / on IO failure.
     static bool radioLocalReady[10] = {};
     static const wchar_t* kLocalRadioNames[9] = {
         L"42-flux-fm.mp3", L"43-neon-fm.mp3", L"44-f-rock.mp3",
@@ -1177,15 +967,16 @@ namespace Radio {
             }
             radioLocalReady[i + 1] = ok;
         }
+        MaybePreExtractFirstParts();
     }
     static bool IsLocalStation(const Station& s) {
         return s.id >= 42 && s.id <= 50 && radioLocalReady[s.id - 41];
     }
     static int StationPartCount(const Station& s) {
-        return IsLocalStation(s) ? 1 : s.parts;
+        return s.parts; // v88: local stations chunk exactly like network ones
     }
-    static std::string LocalFileUrl(const Station& s) {
-        std::wstring path = RadioGameDir() + L"Radio\\" + kLocalRadioNames[s.id - 42];
+    static void MaybePreExtractFirstParts(); // defined below
+    static std::string LocalFileUrlForPath(const std::wstring& path) {
         char utf8[1024]{};
         int n = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, utf8, sizeof(utf8), nullptr, nullptr);
         if (n <= 0) return std::string();
@@ -1206,15 +997,153 @@ namespace Radio {
         return url;
     }
 
-    // Build a Range request for one 60 s frame-aligned MP3 part. The server
-    // answers 206 with exactly those bytes; no whole-mix download happens.
+
+    // v88-local-part-begin
+    static std::wstring RadioCacheDir() {
+        wchar_t base[MAX_PATH]{};
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+        std::wstring dir;
+        if (n && n < MAX_PATH) {
+            dir = std::wstring(base) + L"\\FluxRec";
+            CreateDirectoryW(dir.c_str(), nullptr);
+            dir += L"\\radio-cache";
+        } else {
+            dir = RadioGameDir() + L"Radio\\cache";
+        }
+        CreateDirectoryW(dir.c_str(), nullptr);
+        DWORD attr = GetFileAttributesW(dir.c_str());
+        return (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) ? dir
+                                                                                      : L"";
+    }
+    static bool FileSizeIs(const std::wstring& path, uint64_t want) {
+        WIN32_FILE_ATTRIBUTE_DATA fa{};
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) ||
+            (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            return false;
+        }
+        return ((uint64_t(fa.nFileSizeHigh) << 32) | uint64_t(fa.nFileSizeLow)) == want;
+    }
+    // Extract one 15 s part (<=180,245 bytes) from the local full mix into the
+    // disk cache. Cache name carries version+offset+length, so a pack update
+    // can never serve stale audio. Atomic temp+rename; a size-valid cache hit
+    // does zero IO. Pure Win32: safe on the pre-extract worker thread.
+    static bool EnsureLocalPartFile(const Station& s, int part, std::wstring& outPath) {
+        if (part < 0 || part >= s.parts || s.id < 42 || s.id > 50) {
+            return false;
+        }
+        const uint32_t start = s.bounds[part];
+        const uint32_t len = s.bounds[part + 1] - start;
+        std::wstring dir = RadioCacheDir();
+        if (dir.empty()) {
+            return false;
+        }
+        wchar_t name[128]{};
+        swprintf_s(name, L"v88-%d-%03d-%u-%u.mp3", s.id, part, start, len);
+        outPath = dir + L"\\" + name;
+        if (FileSizeIs(outPath, len)) {
+            return true;
+        }
+        std::wstring src = RadioGameDir() + L"Radio\\" + kLocalRadioNames[s.id - 42];
+        HANDLE in = CreateFileW(src.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (in == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        LARGE_INTEGER pos{};
+        pos.QuadPart = start;
+        std::vector<char> buf(len);
+        DWORD got = 0;
+        bool readOk = SetFilePointerEx(in, pos, nullptr, FILE_BEGIN) != FALSE;
+        while (readOk && got < len) {
+            DWORD chunk = 0;
+            readOk = ReadFile(in, buf.data() + got, len - got, &chunk, nullptr) && chunk > 0;
+            got += chunk;
+        }
+        CloseHandle(in);
+        if (!readOk || got != len) {
+            return false;
+        }
+        wchar_t tmpName[192]{};
+        swprintf_s(tmpName, L"%s.tmp-%lu-%lu", name, GetCurrentProcessId(),
+                   GetCurrentThreadId());
+        std::wstring tmp = dir + L"\\" + tmpName;
+        HANDLE out = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (out == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        DWORD wrote = 0;
+        bool writeOk = true;
+        while (writeOk && wrote < len) {
+            DWORD chunk = 0;
+            writeOk = WriteFile(out, buf.data() + wrote, len - wrote, &chunk, nullptr) &&
+                      chunk > 0;
+            wrote += chunk;
+        }
+        if (writeOk) {
+            FlushFileBuffers(out);
+        }
+        CloseHandle(out);
+        if (!writeOk || wrote != len) {
+            DeleteFileW(tmp.c_str());
+            return false;
+        }
+        if (MoveFileExW(tmp.c_str(), outPath.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+        DeleteFileW(tmp.c_str());
+        return FileSizeIs(outPath, len); // worker/main race: other writer won
+    }
+    // Pre-extract part 1+2 of every local station once, off the main thread,
+    // so the first switch to any station is a cache hit + 15 s decode only.
+    static volatile LONG preExtractStarted = 0;
+    static DWORD WINAPI PreExtractThread(void*) {
+        for (int i = 0; i < kStationCount; ++i) {
+            if (!radioLocalReady[i + 1]) {
+                continue;
+            }
+            for (int part = 0; part < 2 && part < kStations[i].parts; ++part) {
+                std::wstring path;
+                EnsureLocalPartFile(kStations[i], part, path);
+            }
+        }
+        return 0;
+    }
+    static void MaybePreExtractFirstParts() {
+        bool any = false;
+        for (int i = 0; i < kStationCount; ++i) {
+            any = any || radioLocalReady[i + 1];
+        }
+        if (!any || InterlockedCompareExchange(&preExtractStarted, 1, 0) != 0) {
+            return;
+        }
+        HANDLE h = CreateThread(nullptr, 0, PreExtractThread, nullptr, 0, nullptr);
+        if (h) {
+            CloseHandle(h);
+            Log("[Radio] v88 pre-extracting local part 1+2 for all stations (background)");
+        } else {
+            InterlockedExchange(&preExtractStarted, 0); // on-demand extraction still works
+        }
+    }
+    // v88-local-part-end
+
+    // Build a request for one 15 s frame-aligned MP3 part: a local cache
+    // part file, or an HTTP Range the server answers 206 with exactly
+    // those bytes. No whole-mix download/decode ever happens.
     static void* CreatePartRequest(const Station& s, int part, char* rangeOut, int cap) {
         if (part < 0 || part >= StationPartCount(s)) {
             return nullptr;
         }
         if (IsLocalStation(s)) {
-            sprintf_s(rangeOut, size_t(cap), "local-file");
-            std::string url = LocalFileUrl(s);
+            std::wstring partPath;
+            if (!EnsureLocalPartFile(s, part, partPath)) {
+                Log("[Radio] v88 local part extract failed id=%d part=%d; using stream", s.id,
+                    part + 1);
+                // fall through to the network Range request below
+            } else {
+            sprintf_s(rangeOut, size_t(cap), "local-part-%d", part + 1);
+            std::string url = LocalFileUrlForPath(partPath);
             int32_t mpeg = 13;
             bool ok = false;
             void* req = url.empty() ? nullptr : Call(mGetAudioClip, nullptr, {Str(url.c_str()), &mpeg}, &ok);
@@ -1222,7 +1151,7 @@ namespace Radio {
             const char* handlerClass = handler ? ClassName(objectClass(handler)) : "";
             if (ok && req && handler && strcmp(handlerClass, "DownloadHandlerAudioClip") == 0) {
                 if (mReqSetTimeout) {
-                    int32_t timeoutSec = 120;
+                    int32_t timeoutSec = 30;
                     Call(mReqSetTimeout, req, {&timeoutSec});
                 }
                 Call(mReqSend, req, {});
@@ -1234,10 +1163,11 @@ namespace Radio {
                 return req;
             }
             if (req && mReqDispose) Call(mReqDispose, req, {});
-            // File playback could not start: fall back to streaming for this station.
+            // Part-file playback could not start: stream this station instead.
             radioLocalReady[s.id - 41] = false;
-            Log("[Radio] local file request failed id=%d ok=%d req=%d handler=%s; using stream",
+            Log("[Radio] local part request failed id=%d ok=%d req=%d handler=%s; using stream",
                 s.id, ok, !!req, handlerClass);
+            }
         }
         const uint32_t start = s.bounds[part];
         const uint32_t end = s.bounds[part + 1];
@@ -1332,6 +1262,44 @@ namespace Radio {
         return true;
     }
 
+
+    // v88: speculative part-1 load for the candidate station. Exactly one
+    // exists at a time; a new candidate disposes the previous request, so
+    // rapid Next/Prev cycling cannot pile up downloads/decodes.
+    static void DisposeSpec() {
+        if (specReq && mReqDispose) {
+            Call(mReqDispose, specReq, {});
+        }
+        specReq = nullptr;
+        specPick = 0;
+    }
+    static void StartSpeculative(int pick) {
+        if (pick < 1 || pick > kStationCount || pick == currentPick) {
+            DisposeSpec();
+            return;
+        }
+        if (specReq && specPick == pick) {
+            return;
+        }
+        DisposeSpec();
+        if (!ResolveAudio()) {
+            return;
+        }
+        ScanLocalRadioFiles();
+        char range[64];
+        void* req = CreatePartRequest(kStations[pick - 1], 0, range, sizeof(range));
+        if (!req) {
+            return;
+        }
+        specReq = req;
+        specPick = pick;
+        specStartTick = GetTickCount64();
+        if (!pickStartTick) {
+            pickStartTick = specStartTick;
+        }
+        Log("[Radio] v88 speculative part 1 for %s (%s)", kStations[pick - 1].name, range);
+    }
+
     // Pump only, main thread. pick: 0 = Off, 1..9 = station.
     static void StartStation(int pick) {
         ++stationEpoch;
@@ -1356,9 +1324,40 @@ namespace Radio {
                 }
             }
         }
-        // Any station pick keeps the native placeholder muted until the real
-        // station clip is ready; only leaving stations (pick 0) restores volume.
-        StopCurrent(pick == 0);
+        // v88: adopt the speculative request for this pick (already loading
+        // since the candidate was first seen); any other speculative dies.
+        void* adoptedReq = nullptr;
+        if (pick >= 1 && pick <= kStationCount && specReq && specPick == pick) {
+            adoptedReq = specReq;
+            specReq = nullptr;
+            specPick = 0;
+        } else {
+            DisposeSpec();
+        }
+        if (!pickStartTick) {
+            pickStartTick = GetTickCount64();
+        }
+        // v88 keep-playing: switching station-to-station never stops/mutes
+        // the current station while the new part buffers; the clip swaps
+        // in BeginInitialPlayback and the old request retires after it.
+        bool keepPlaying = pick >= 1 && pick <= kStationCount && state == Playing && clip &&
+                           source && Alive(source);
+        keepPlayingWhileBuffering = keepPlaying;
+        prevPick = keepPlaying ? currentPick : 0;
+        if (keepPlaying) {
+            if (prefetchReq && mReqDispose) {
+                Call(mReqDispose, prefetchReq, {});
+            }
+            prefetchReq = nullptr;
+            prefetchClip = nullptr;
+            prefetchReady = false;
+            prefetchPart = -1;
+        } else {
+            // Any station pick keeps the native placeholder muted until the
+            // real station clip is ready; only pick 0 restores volume.
+            StopCurrent(pick == 0);
+            keepPlayingWhileBuffering = false;
+        }
         currentPick = pick;
         retryAtTick = 0;
         if (pick == 0) {
@@ -1369,6 +1368,7 @@ namespace Radio {
             appliedNativeTrack = 0;
             radioPendingTrack = 0;
             nativeStationSeen = 0;
+            pickStartTick = 0;
             RefreshSelection();
             TitleForState();
             Log("[Radio] pick Off");
@@ -1386,12 +1386,21 @@ namespace Radio {
         // v1.1.57: keep playing unfocused; mute the placeholder native clip
         // NOW so failures stay silent instead of playing native OST tracks.
         KeepBackgroundAudio();
-        MuteSourceNow();
-        if (source && Alive(source) && mSrcSetVolume) {
-            float zeroVol = 0.f;
-            Call(mSrcSetVolume, source, {&zeroVol});
+        if (!keepPlayingWhileBuffering) {
+            MuteSourceNow();
+            if (source && Alive(source) && mSrcSetVolume) {
+                float zeroVol = 0.f;
+                Call(mSrcSetVolume, source, {&zeroVol});
+            }
         }
         if (!resolved || !MakeHost()) {
+            if (adoptedReq && mReqDispose) {
+                Call(mReqDispose, adoptedReq, {});
+            }
+            if (keepPlayingWhileBuffering && prevPick >= 1) {
+                currentPick = prevPick; // old station keeps playing, managed
+                keepPlayingWhileBuffering = false;
+            }
             if (!resolveFailed) {
                 retryAtTick = GetTickCount64() + 5000;
             }
@@ -1400,12 +1409,21 @@ namespace Radio {
             return;
         }
         char range[64];
-        void* req = CreatePartRequest(s, 0, range, sizeof(range));
+        sprintf_s(range, "speculative");
+        void* req = adoptedReq ? adoptedReq : CreatePartRequest(s, 0, range, sizeof(range));
         if (!req) {
-            retryAtTick = GetTickCount64() + 3000; // transient miss: retry muted
+            // Old station (if any) keeps playing; retry the new pick shortly.
+            retryAtTick = GetTickCount64() + 3000;
             RefreshSelection();
             TitleForState();
             return;
+        }
+        if (keepPlayingWhileBuffering && request && request != req) {
+            if (retireReq && mReqDispose) {
+                Call(mReqDispose, retireReq, {});
+            }
+            retireReq = request; // old station, retired 2 s after the swap
+            retireAtDsp = DspNow() + 2.0;
         }
         request = req;
         requestPart = 0;
@@ -1424,9 +1442,18 @@ namespace Radio {
         void* handler = request ? Call(mReqGetHandler, request, {}) : nullptr;
         void* c = handler ? Call(mHandlerGetClip, handler, {}) : nullptr;
         if (!c) {
-            Log("[Radio] audio clip null for part 1/%d; retrying muted", StationPartCount(s));
-            StopCurrent(false);
-            retryAtTick = now + 5000;
+            Log("[Radio] audio clip null for part 1/%d; retrying", StationPartCount(s));
+            if (keepPlayingWhileBuffering) {
+                if (request && mReqDispose) {
+                    Call(mReqDispose, request, {});
+                }
+                request = nullptr;
+                keepPlayingWhileBuffering = false;
+                state = Idle; // old clip keeps playing unmanaged until retry
+            } else {
+                StopCurrent(false);
+            }
+            retryAtTick = now + 2000;
             return;
         }
         clip = c;
@@ -1439,10 +1466,9 @@ namespace Radio {
                     nativeLoopWasOn = Unbox<bool>(Call(mSrcGetLoop, source, {}), false);
                     nativeLoopSaved = true;
                 }
-                bool localLoop = IsLocalStation(s);
+                bool noLoop = false; // v88: parts loop via next-part prefetch
                 if (mSrcSetLoop) {
-                    // Local full-file clip loops itself; network chunks loop via prefetch.
-                    Call(mSrcSetLoop, source, {&localLoop});
+                    Call(mSrcSetLoop, source, {&noLoop});
                 }
             }
             float base = nativeVol >= 0.f ? nativeVol : userVol;
@@ -1462,8 +1488,11 @@ namespace Radio {
         partIndex = requestPart;
         nextPrefetchAtTick = 0;
         TitleForState();
-        Log("[Radio] playing %d %s at 0.0 part=1/%d len=%.1f vol=%.3f local=%d", s.id, s.name,
-            StationPartCount(s), curClipLen, vol, IsLocalStation(s) ? 1 : 0);
+        keepPlayingWhileBuffering = false;
+        Log("[Radio] playing %d %s at 0.0 part=1/%d len=%.1f vol=%.3f local=%d switch_ms=%llu",
+            s.id, s.name, StationPartCount(s), curClipLen, vol, IsLocalStation(s) ? 1 : 0,
+            (unsigned long long)(pickStartTick ? now - pickStartTick : 0));
+        pickStartTick = 0;
     }
 
     static bool ResolveCardHelpers(); // defined below (card section)
@@ -1716,7 +1745,7 @@ namespace Radio {
         const bool busy = (currentPick > 0 || pendingNativeTrack > 0 || radioPendingPick >= 0);
         // v1.1.71: low-end optimization - fewer main-thread IL2CPP polls per
         // second (the 450 ms settle already dominates station detection).
-        ULONGLONG scanEvery = busy ? 300 : (bgTick ? 4000 : 1500);
+        ULONGLONG scanEvery = busy ? 150 : (bgTick ? 4000 : 400); // v88 instant detect
         if (now - lastNativeScan < scanEvery) {
             return;
         }
@@ -1788,15 +1817,17 @@ namespace Radio {
                         nativeVol = captured;
                     }
                 }
-                if (state != Playing || currentPick != stationPick) {
-                    MuteSourceNow();
+                if (state != Playing) {
+                    MuteSourceNow(); // v88: never mute a playing station to switch
                 }
                 if (track != pendingNativeTrack || inst != pendingNativeInst) {
                     pendingNativeTrack = track;
                     pendingNativeInst = inst;
                     pendingNativeSince = now;
+                    pickStartTick = now;
                     Log("[Radio] native track candidate %d '%s'; waiting settle", track, buf);
-                } else if (track != appliedNativeTrack && now - pendingNativeSince >= 450) {
+                    StartSpeculative(stationPick); // v88: load part 1 during settle
+                } else if (track != appliedNativeTrack && now - pendingNativeSince >= 200) {
                     nativeStationSeen = track;
                     if (radioPendingPick != stationPick || radioPendingTrack != track) {
                         radioPendingPick = stationPick; // 1..9, Pump starts it
@@ -1806,6 +1837,7 @@ namespace Radio {
                     }
                 }
             } else if (inst == activeRadio && track > 0) {
+                DisposeSpec(); // back on a native track: no speculative load
                 // Only a parsed native track turns the station off; an unreadable
                 // now-playing string (track 0) must not stop working playback.
                 pendingNativeTrack = 0;
@@ -1893,15 +1925,15 @@ namespace Radio {
             state == Playing ? (prefetchReady ? 40 : 120)
                              : ((currentPick > 0 || pendingNativeTrack > 0 || radioPendingPick >= 0)
                                     ? 150
-                                    : (bgTick ? 1000 : 300));
+                                    : (bgTick ? 1000 : 150)); // v88 instant detect
         if (now - lastPumpTick < interval) {
             return;
         }
         lastPumpTick = now;
         NativeScan(now); // probe/extend/detect; may set radioPendingPick
         if (pendingNativeTrack > 0 && IsStationTrack(pendingNativeTrack, pendingNativeInst) &&
-            (state != Playing || currentPick != StationPickForTrack(pendingNativeTrack, pendingNativeInst))) {
-            MuteSourceNow();
+            state != Playing) {
+            MuteSourceNow(); // v88: current station keeps playing until swap
         }
 
         if (radioPendingPick >= 0) {
@@ -1953,8 +1985,10 @@ namespace Radio {
         }
 
         if (state == Buffering) {
-            MuteSourceNow();
-            if (mSrcIsPlaying) {
+            if (!keepPlayingWhileBuffering) {
+                MuteSourceNow();
+            }
+            if (mSrcIsPlaying && !keepPlayingWhileBuffering) {
                 bool audible = Unbox<bool>(Call(mSrcIsPlaying, source, {}), false);
                 if (audible) {
                     if (mSrcStop) {
@@ -1965,8 +1999,13 @@ namespace Radio {
                 }
             }
             if (!request) {
-                Log("[Radio] request lost while buffering; retrying muted");
-                StopCurrent(false);
+                Log("[Radio] request lost while buffering; retrying");
+                if (keepPlayingWhileBuffering) {
+                    keepPlayingWhileBuffering = false;
+                    state = Idle; // old clip keeps playing until retry
+                } else {
+                    StopCurrent(false);
+                }
                 retryAtTick = now + 2000;
                 return;
             }
@@ -1985,11 +2024,20 @@ namespace Radio {
                 Log("[Radio] part 1 stream failed result=%d downloaded=%llu err='%s'; retrying muted",
                     result, (unsigned long long)got, err);
                 if (IsLocalStation(s)) {
-                    // Local file failed to decode: fall back to network streaming next try.
+                    // Local part failed to decode: stream this station next try.
                     radioLocalReady[s.id - 41] = false;
-                    Log("[Radio] local file failed id=%d; switching to stream fallback", s.id);
+                    Log("[Radio] local part failed id=%d; switching to stream fallback", s.id);
                 }
-                StopCurrent(false);
+                if (keepPlayingWhileBuffering) {
+                    if (request && mReqDispose) {
+                        Call(mReqDispose, request, {});
+                    }
+                    request = nullptr;
+                    keepPlayingWhileBuffering = false;
+                    state = Idle; // old clip keeps playing until retry
+                } else {
+                    StopCurrent(false);
+                }
                 retryAtTick = now + 2000;
                 return;
             }
@@ -2001,9 +2049,18 @@ namespace Radio {
             // v1.1.70: only time out a buffer download when bytes stop arriving
             // (25 s without progress), not because a slow link takes >40 s.
             if (now - requestProgressTick > 25000 || now - bufferStartTick > 240000) {
-                Log("[Radio] part %d buffer stalled %llums got=%llu; retrying muted", requestPart + 1,
+                Log("[Radio] part %d buffer stalled %llums got=%llu; retrying", requestPart + 1,
                     (unsigned long long)(now - bufferStartTick), (unsigned long long)got);
-                StopCurrent(false);
+                if (keepPlayingWhileBuffering) {
+                    if (request && mReqDispose) {
+                        Call(mReqDispose, request, {});
+                    }
+                    request = nullptr;
+                    keepPlayingWhileBuffering = false;
+                    state = Idle; // old clip keeps playing until retry
+                } else {
+                    StopCurrent(false);
+                }
                 retryAtTick = now + 2000;
             }
             return;
@@ -2035,8 +2092,8 @@ namespace Radio {
                         partIndex + 1);
                     Call(mSrcSetClip, source, {ownedSourceClip});
                     if (mSrcSetLoop) {
-                        bool localLoop = IsLocalStation(s);
-                        Call(mSrcSetLoop, source, {&localLoop});
+                        bool noLoop = false;
+                        Call(mSrcSetLoop, source, {&noLoop});
                     }
                     Call(mSrcSetVolume, source, {&expectVol});
                     if (mSrcPlay) {
@@ -2119,12 +2176,6 @@ namespace Radio {
         }
         double effectiveNow = dspNow;
         double remaining = (partStartDsp + curClipLen) - dspNow;
-        if (IsLocalStation(s) && remaining <= 0.05) {
-            // Full-file local clip loops in AudioSource: resync the clock window so the
-            // silence/underrun watchdogs never treat the wrap as a stalled stream.
-            partStartDsp = dspNow;
-            remaining = curClipLen;
-        }
         bool playing = mSrcIsPlaying ? Unbox<bool>(Call(mSrcIsPlaying, source, {}), true) : true;
         if (playing) {
             lastSoundTick = now;
@@ -2195,8 +2246,9 @@ namespace Radio {
             }
         }
 
-        // Start prefetching the next 60 s part while the current one plays.
-        if (!IsLocalStation(s) && !prefetchReq && !prefetchReady && now >= nextPrefetchAtTick) {
+        // Start prefetching the next 15 s part while the current one plays
+        // (local cache part or network Range; v88 local parts prefetch too).
+        if (!prefetchReq && !prefetchReady && now >= nextPrefetchAtTick) {
             int next = partIndex + 1;
             if (next >= partCount) {
                 next = 0; // full mix loops from the top once the last part ends
@@ -2258,6 +2310,9 @@ namespace Radio {
         pendingNativeSince = 0;
         appliedNativeTrack = 0;
         ownedSourceClip = nullptr;
+        specReq = nullptr;
+        specPick = 0;
+        keepPlayingWhileBuffering = false;
         request = nullptr;
         prefetchReq = nullptr;
         retireReq = nullptr;
