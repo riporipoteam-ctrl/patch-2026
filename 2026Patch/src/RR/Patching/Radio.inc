@@ -949,6 +949,7 @@ namespace Radio {
         size_t slash = result.find_last_of(L"\\/");
         return slash == std::wstring::npos ? L"" : result.substr(0, slash + 1);
     }
+    static void MaybePreExtractFirstParts(); // defined below
     static void ScanLocalRadioFiles() {
         static ULONGLONG lastScan = 0;
         ULONGLONG now = GetTickCount64();
@@ -975,7 +976,6 @@ namespace Radio {
     static int StationPartCount(const Station& s) {
         return s.parts; // v88: local stations chunk exactly like network ones
     }
-    static void MaybePreExtractFirstParts(); // defined below
     static std::string LocalFileUrlForPath(const std::wstring& path) {
         char utf8[1024]{};
         int n = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, utf8, sizeof(utf8), nullptr, nullptr);
