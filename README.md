@@ -49,6 +49,8 @@ and `Verbose` to `EnableTracing`. On/off settings accept `true`/`false` or `1`/`
 | `ApiHost` | Discovery host name, such as `ns.example.com`. A port or a full `http://`/`https://` address is also allowed; paths, trailing slashes, credentials and query strings are not. |
 | `ServerDomain` | Service domain without a scheme, port or path. It should cover the server's service addresses, including `ApiHost` when both are set. |
 | `CachedServerDomain` | Previous server domain when migrating cached addresses. Leave blank unless your operator asks you to set it. Needs `ServerDomain`. |
+| `FailoverHost` | Optional bare host name outside `ServerDomain`. If the service domain starts failing after launch, future service requests (not images/CDN) move to this host for the rest of the session. Blank disables failover. |
+| `MidSessionFailover` | `true` (default) allows the failover above when `FailoverHost` is set. `false` never fails over. |
 | `VoiceKeyXml` | Your operator's RSA **public** key, on one line, containing only `Modulus` and `Exponent`. Blank keeps the client's key. Never enter a private key. |
 | `DisableCertificatePinning` | `true` enables certificate compatibility for your configured service domain and its subdomains. Use `false` to keep original checks. |
 | `AllowUnsignedImages` | `true` accepts images without the original service's signature. This applies to all images checked by the patch. Use `false` to keep original checks. |

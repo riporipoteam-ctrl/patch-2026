@@ -96,9 +96,13 @@ namespace RR::Config {
     }
 
     struct Network {
-        std::string apiHost, serverDomain, cachedServerDomain, roomieRealtimeHost;
+        std::string apiHost, serverDomain, cachedServerDomain, roomieRealtimeHost, failoverHost;
         bool disableCertificatePinning = false;
         bool allowUnsignedImages = false;
+        // Mid-session failover: when the configured service domain starts
+        // failing after launch (quota/block), Patches latches and Rewrite
+        // sends future service requests to the single failoverHost instead.
+        bool midSessionFailover = true;
 
         // ApiHost shares the 2025 patch's key. A bare host[:port] replaces only
         // the authority, so the request keeps its scheme as it does there; a
@@ -115,18 +119,61 @@ namespace RR::Config {
                  url.authorityEnd != origin.size())) {
                 return false;
             }
+            // FailoverHost is a bare host outside the service domain: a host
+            // inside it would fail with the domain it is meant to replace,
+            // and ns.rec.net is the stock discovery seam Rewrite replaces.
             return (serverDomain.empty() || Host(serverDomain)) &&
                    (apiHost.empty() || serverDomain.empty() || InDomain(url.host, serverDomain)) &&
                    (cachedServerDomain.empty() || Host(cachedServerDomain)) &&
                    (roomieRealtimeHost.empty() || (Host(roomieRealtimeHost) && !serverDomain.empty() &&
-                                                   InDomain(roomieRealtimeHost, serverDomain)));
+                                                   InDomain(roomieRealtimeHost, serverDomain))) &&
+                   (failoverHost.empty() ||
+                    (Host(failoverHost) && failoverHost != serverDomain && failoverHost != "ns.rec.net" &&
+                     !InDomain(failoverHost, serverDomain)));
+        }
+
+        static std::string FirstLabel(const std::string& host) {
+            const auto dot = host.find('.');
+            return dot == std::string::npos ? host : host.substr(0, dot);
+        }
+
+        // A request that may move to FailoverHost once failover latches:
+        // a service-domain host other than the byte/AI edges. img/cdn bytes
+        // stay on the primary domain and ai (Roomie) has no failover route,
+        // so neither counts toward the failure streak nor is rewritten.
+        bool IsFailoverCandidate(const std::string& value) const {
+            Url url;
+            if (failoverHost.empty() || !midSessionFailover || !ParseUrl(value, url) ||
+                !InDomain(url.host, serverDomain)) {
+                return false;
+            }
+            const std::string label = FirstLabel(url.host);
+            return label != "img" && label != "cdn" && label != "ai";
+        }
+
+        // Flatten a candidate onto the single failover host, preserving
+        // path/query/fragment byte-for-byte (they may carry signed data).
+        // The port is dropped: FailoverHost is a bare host. http upgrades
+        // to https and ws to wss; wss stays wss.
+        bool RewriteFailover(std::string& value) const {
+            Url url;
+            if (!IsFailoverCandidate(value) || !ParseUrl(value, url)) {
+                return false;
+            }
+            const std::string scheme = (url.scheme == "wss" || url.scheme == "ws") ? "wss" : "https";
+            value = scheme + "://" + failoverHost + value.substr(url.authorityEnd);
+            return true;
         }
 
         // ns.rec.net is the stock client's discovery seam, not an operator
         // default. Replace its origin only when configured. Service discovery
         // still supplies other endpoints; cached-domain migration changes only
         // explicitly recognized old hosts, retaining service prefixes and ports.
-        bool Rewrite(std::string& value) const {
+        // When failover has latched (failedOver), discovery re-runs and every
+        // future service request go to FailoverHost instead; that check must
+        // precede the current-domain early return below, which would
+        // otherwise strand service hosts on the failing domain.
+        bool Rewrite(std::string& value, bool failedOver = false) const {
             Url url;
             if (!ParseUrl(value, url)) {
                 return false;
@@ -150,13 +197,23 @@ namespace RR::Config {
                 value.replace(url.authorityStart, url.authorityEnd - url.authorityStart, authority);
                 return true;
             }
-            if (!apiHost.empty() && url.host == "ns.rec.net" &&
-                (url.scheme == "https" || url.scheme == "http")) {
-                if (ApiOrigin()) {
-                    value.replace(0, url.authorityEnd, apiHost);
-                } else {
-                    value.replace(url.authorityStart, url.authorityEnd - url.authorityStart, apiHost);
+            if (url.host == "ns.rec.net" && (url.scheme == "https" || url.scheme == "http")) {
+                // Latched: RETRY re-discovery must land on the failover host,
+                // not back on the failing domain's discovery host.
+                if (failedOver && !failoverHost.empty() && midSessionFailover) {
+                    value.replace(0, url.authorityEnd, "https://" + failoverHost);
+                    return true;
                 }
+                if (!apiHost.empty()) {
+                    if (ApiOrigin()) {
+                        value.replace(0, url.authorityEnd, apiHost);
+                    } else {
+                        value.replace(url.authorityStart, url.authorityEnd - url.authorityStart, apiHost);
+                    }
+                    return true;
+                }
+            }
+            if (failedOver && RewriteFailover(value)) {
                 return true;
             }
             // Current hosts take precedence when the old domain is a parent of
@@ -170,6 +227,12 @@ namespace RR::Config {
                     url.host.substr(0, url.host.size() - cachedServerDomain.size()) + serverDomain;
                 value.replace(url.authorityStart, url.authorityEnd - url.authorityStart,
                               host + (url.port.empty() ? "" : ":" + url.port));
+                // A cached-domain URL first seen after the latch migrates
+                // onto the failing domain; send it to failover in the same
+                // pass instead of stranding this one request there.
+                if (failedOver) {
+                    RewriteFailover(value);
+                }
                 return true;
             }
             return false;
@@ -177,7 +240,11 @@ namespace RR::Config {
 
         bool Owns(const std::string& value) const {
             Url url;
-            return ParseUrl(value, url) && InDomain(url.host, serverDomain);
+            // The failover host is owned from startup, before any latch, so
+            // certificate compatibility already covers it on the first
+            // failed-over request.
+            return ParseUrl(value, url) &&
+                   (InDomain(url.host, serverDomain) || (!failoverHost.empty() && url.host == failoverHost));
         }
     };
 

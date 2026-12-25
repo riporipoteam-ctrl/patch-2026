@@ -204,6 +204,26 @@ Uri replacement uses a fresh native Uri and the write barrier; do not assume eve
 network stack goes through that hook. Investigate a failing request's actual path
 instead of assuming one hook intercepts every network stack.
 
+Mid-session failover (`FailoverHost`, `MidSessionFailover=true` default): launch
+routing picks the primary domain once, so if it starts failing after launch the
+BestHTTP callback counts consecutive transport/server failures (status -1/0/5xx)
+on service-domain candidates and latches process-wide at 3 failures spanning at
+least 2 distinct service labels (one worker's 5xx must not split-brain the
+session; a status below 400 resets, 4xx neither counts nor resets). Once latched,
+`Network::Rewrite(value, true)` sends future candidates and `ns.rec.net`
+re-discovery to the single bare `FailoverHost` (outside `ServerDomain`, validated
+at startup; path/query/fragment preserved, http/ws upgraded), and budget replay
+is skipped for candidates so cached primary responses cannot mask presence or
+re-serve primary discovery. img/cdn/ai are excluded from counting and rewriting.
+Failed requests are never replayed; the next client action/retry (including a
+future `/connect/token` mint) is the first failover request. `Owns()` covers
+`FailoverHost` from startup so certificate compatibility applies before the latch.
+An already-open SignalR hub socket is not BestHTTP and stays on the primary domain
+until the client reconnects; only its next HTTP negotiate moves, so live push may
+lag until reconnect/relaunch. Blank `FailoverHost` or `MidSessionFailover=false`
+disables all of this. This is code-only until a blocked-primary drill shows the
+`[FAILOVER]` log line and failover-host writes succeeding during the block.
+
 Certificate pin bypass applies only to configured service hosts. The native image
 verifier receives bytes, not a URL, so `AllowUnsignedImages` is global; do not claim
 domain restrictions. Both flags can retain original checks. Paths, query strings

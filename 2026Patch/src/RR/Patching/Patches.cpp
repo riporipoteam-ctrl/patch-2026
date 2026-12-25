@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <vector>
 #include <map>
+#include <set>
+#include <atomic>
 #include <mutex>
 #include <intrin.h>
 #include <cmath>
@@ -881,6 +883,59 @@ namespace RR::Patches {
     static size_t budgetBytes = 0;
     static long budgetReplayed = 0;
 
+    // ---- Mid-session failover ----
+    // Launch routing only picks the primary domain once; if it starts
+    // failing mid-session (quota/block), nothing rerouted and the session
+    // died. Count consecutive transport/server failures on service-domain
+    // candidates (Network::IsFailoverCandidate: img/cdn/ai excluded) and
+    // latch process-wide once at least 3 failures span at least 2 distinct
+    // service labels, so one worker's 5xx (e.g. an econ queue 503) cannot
+    // split-brain the session while a domain-wide outage still latches.
+    // A status below 400 proves the domain answered and resets the streak;
+    // 4xx neither counts nor resets. The failed request itself is never
+    // replayed: the client's next action/retry is the first failover
+    // request, including a future /connect/token mint and ns.rec.net
+    // re-discovery. BudgetReplay calls callbackOriginal directly, so local
+    // replays never reach Callback and cannot reset the streak. An already
+    // open SignalR hub socket is not BestHTTP and stays on the primary
+    // domain until the client reconnects; its next negotiate is HTTP and
+    // moves. Live push may therefore lag until reconnect/relaunch.
+    static std::mutex failoverLock;
+    static int cfFailStreak = 0;
+    static std::set<std::string> cfFailLabels;
+    static std::atomic<bool> failedOver{false};
+    static void ObserveFailover(const std::string& url, int status) {
+        if (failedOver.load(std::memory_order_relaxed) || !networkConfig.IsFailoverCandidate(url)) {
+            return;
+        }
+        bool latched = false;
+        {
+            std::lock_guard<std::mutex> guard(failoverLock);
+            if (failedOver.load(std::memory_order_relaxed)) {
+                return;
+            }
+            if (status == -1 || status == 0 || status >= 500) {
+                ++cfFailStreak;
+                RR::Config::Url parsed;
+                if (RR::Config::ParseUrl(url, parsed)) {
+                    cfFailLabels.insert(RR::Config::Network::FirstLabel(parsed.host));
+                }
+                if (cfFailStreak >= 3 && cfFailLabels.size() >= 2) {
+                    failedOver.store(true, std::memory_order_release);
+                    latched = true;
+                }
+            } else if (status > 0 && status < 400) {
+                cfFailStreak = 0;
+                cfFailLabels.clear();
+            }
+        }
+        if (latched) {
+            Log("[FAILOVER] Cloudflare failing mid-session; future requests -> CMO %s (failed requests not "
+                "replayed)",
+                networkConfig.failoverHost.c_str());
+        }
+    }
+
     static std::string BudgetPath(const std::string& url, RR::Config::Url& parsed) {
         if (!RR::Config::ParseUrl(url, parsed)) {
             return std::string();
@@ -1051,7 +1106,13 @@ namespace RR::Patches {
                 std::string url;
                 if (StringUtf8(uriString(*field, nullptr), url)) {
                     TextFix::OnHttpRequest(url.c_str());
-                    const bool rewritten = networkConfig.Rewrite(url);
+                    // Snapshot the latch and candidacy before rewriting: a
+                    // concurrent latch must not split this request between
+                    // the primary rewrite and the failover budget rule, and
+                    // the rewritten failover URL is no longer a candidate.
+                    const bool latched = failedOver.load(std::memory_order_acquire);
+                    const bool failoverCandidate = networkConfig.IsFailoverCandidate(url);
+                    const bool rewritten = networkConfig.Rewrite(url, latched);
                     if (rewritten) {
                         void* value = stringNew(url.c_str());
                         void* replacement = objectNew(objectClass(*field));
@@ -1068,7 +1129,12 @@ namespace RR::Patches {
                         LogVerbose("[HTTP] host=%s", parsed.host.c_str());
                     }
                     Themes::DevOnly::Capture(request, url);
-                    if (BudgetReplay(request, url)) {
+                    // Once latched, never answer a service candidate from
+                    // the primary-domain cache: a heartbeat replay would
+                    // mask presence on the failover host and a static
+                    // replay would serve a discovery doc naming primary
+                    // hosts. The request goes to the failover host instead.
+                    if (!(latched && failoverCandidate) && BudgetReplay(request, url)) {
                         return request;
                     }
                 }
@@ -1108,6 +1174,7 @@ namespace RR::Patches {
                 const int status =
                     response ? *reinterpret_cast<int*>(response + RR::Offsets::HTTPResponse::StatusCode) : -1;
                 LogVerbose("[Response] status=%d", status);
+                ObserveFailover(url, status);
                 BudgetCapture(url, reinterpret_cast<void*>(response), status);
                 // Endpoint inventory: log each distinct (status, host+path) once, with
                 // digits masked and the query dropped, so missing/failing RecNet calls

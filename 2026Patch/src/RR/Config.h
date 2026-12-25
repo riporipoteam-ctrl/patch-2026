@@ -76,6 +76,7 @@ namespace RR::Config {
             !ReadIni(path, L"ServerDomain", settings.network.serverDomain) ||
             !ReadIni(path, L"CachedServerDomain", settings.network.cachedServerDomain) ||
             !ReadIni(path, L"RoomieRealtimeHost", settings.network.roomieRealtimeHost) ||
+            !ReadIni(path, L"FailoverHost", settings.network.failoverHost) ||
             !ReadIni(path, L"VoiceKeyXml", settings.voiceKeyXml)) {
             error = "A configuration setting is too long or contains invalid text.";
             return false;
@@ -83,18 +84,19 @@ namespace RR::Config {
         settings.network.serverDomain = Lower(settings.network.serverDomain);
         settings.network.cachedServerDomain = Lower(settings.network.cachedServerDomain);
         settings.network.roomieRealtimeHost = Lower(settings.network.roomieRealtimeHost);
+        settings.network.failoverHost = Lower(settings.network.failoverHost);
         if (!settings.network.Valid()) {
-            error = "When supplied, ApiHost must be a host name or HTTP(S) origin and ServerDomain a valid "
-                    "service domain covering it.";
+            error = "When supplied, ApiHost must be a host name or HTTP(S) origin, ServerDomain a valid "
+                    "service domain covering it, and FailoverHost a bare host name outside ServerDomain.";
             return false;
         }
         if (!ReadFlag(path, L"DisableCertificatePinning", settings.network.disableCertificatePinning) ||
             !ReadFlag(path, L"AllowUnsignedImages", settings.network.allowUnsignedImages) ||
+            !ReadFlag(path, L"MidSessionFailover", settings.network.midSessionFailover) ||
             !ReadFlag(path, L"EnableTracing", settings.verbose) ||
             !ReadFlag(path, L"SuppressDuidMismatch", settings.suppressDuidMismatch)) {
-            error = "DisableCertificatePinning, AllowUnsignedImages, EnableTracing and SuppressDuidMismatch "
-                    "must be "
-                    "true or false.";
+            error = "DisableCertificatePinning, AllowUnsignedImages, MidSessionFailover, EnableTracing and "
+                    "SuppressDuidMismatch must be true or false.";
             return false;
         }
         settings.heartbeatMinIntervalSeconds = static_cast<int>(
