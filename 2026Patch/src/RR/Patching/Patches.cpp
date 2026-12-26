@@ -1004,6 +1004,38 @@ namespace RR::Patches {
                 return 30;
             }
         }
+        // Profile / people-search / social reads (accounts worker). Every route
+        // below is GET-only (account writes live under /account/me/...), so a
+        // 200 body can be replayed for a few seconds: Watch profiles, people
+        // search and stats then open without waiting on a round trip.
+        if (label == "accounts") {
+            static const char* const kReadOnlyAccounts[] = {
+                "/account/search", "/emojiConfig/whitelistedEmojis", "/fluxsocial/stats",
+                "/fluxsocial/rooms", "/fluxsocial/photos", "/fluxsocial/me",
+                "/fluxsocial/status", "/fluxsocial/creators/public",
+                "/fluxsocial/profile/public/", "/fluxsocial/tokens/public/",
+            };
+            for (const char* prefix : kReadOnlyAccounts) {
+                if (lower.rfind(prefix, 0) == 0) {
+                    return 30;
+                }
+            }
+            if (lower.rfind("/account/bulk", 0) == 0 && url.find('?') != std::string::npos) {
+                return 30;
+            }
+            if (lower.rfind("/account/", 0) == 0) {
+                size_t pos = 9;
+                while (pos < lower.size() && lower[pos] >= '0' && lower[pos] <= '9') {
+                    ++pos;
+                }
+                if (pos > 9) {
+                    const std::string rest = lower.substr(pos);
+                    if (rest.empty() || rest == "/bio") {
+                        return 30;
+                    }
+                }
+            }
+        }
         return 0;
     }
     static bool BudgetBody(void* response, std::vector<char>& body) {
