@@ -980,6 +980,30 @@ namespace RR::Patches {
         if (label == "img" || label == "cdn") {
             return 7 * 24 * 3600;
         }
+        // Watch / Play list reads: the same feed is re-requested every time the
+        // Watch page is switched or re-opened. Replay the last good body for a
+        // short window so those pages open instantly (server feeds already allow
+        // <=60s staleness). Read-only routes only: none of these paths has a
+        // POST/PUT mutation at the same path, so an action is never replayed.
+        if (label == "rooms") {
+            static const char* const kReadOnlyRooms[] = {
+                "/rooms/hot", "/rooms/base", "/rooms/search", "/rooms/recommendations",
+                "/rooms/curated_playlists", "/rooms/carousel/", "/rooms/bulk",
+                "/rooms/visitedby/", "/rooms/favoritedby/", "/rooms/ownedby/",
+                "/rooms/createdby/", "/rooms/contributedby/",
+            };
+            for (const char* prefix : kReadOnlyRooms) {
+                if (lower.rfind(prefix, 0) == 0) {
+                    return 30;
+                }
+            }
+        }
+        if (label == "lists") {
+            if (lower.rfind("/algorithmiclists/", 0) == 0 ||
+                lower.rfind("/curatedlists/bulk", 0) == 0) {
+                return 30;
+            }
+        }
         return 0;
     }
     static bool BudgetBody(void* response, std::vector<char>& body) {
