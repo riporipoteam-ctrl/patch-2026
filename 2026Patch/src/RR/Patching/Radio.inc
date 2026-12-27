@@ -950,23 +950,18 @@ namespace Radio {
         return slash == std::wstring::npos ? L"" : result.substr(0, slash + 1);
     }
     static void MaybePreExtractFirstParts(); // defined below
+    static std::wstring LocalPackPath(int i); // defined below (game dir, then cache)
+    // v1.1.93: set by the background pack downloader when a full mix lands in
+    // the cache, so the next part request rescans at once instead of waiting.
+    static volatile LONG packJustReady = 0;
     static void ScanLocalRadioFiles() {
         static ULONGLONG lastScan = 0;
         ULONGLONG now = GetTickCount64();
-        if (lastScan && now - lastScan < 10000) return;
+        bool forced = InterlockedExchange(&packJustReady, 0) != 0;
+        if (!forced && lastScan && now - lastScan < 10000) return;
         lastScan = now;
-        std::wstring dir = RadioGameDir();
-        if (dir.empty()) return;
         for (int i = 0; i < 9; i++) {
-            std::wstring path = dir + L"Radio\\" + kLocalRadioNames[i];
-            WIN32_FILE_ATTRIBUTE_DATA fa{};
-            bool ok = false;
-            if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) &&
-                !(fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                uint64_t sz = (uint64_t(fa.nFileSizeHigh) << 32) | uint64_t(fa.nFileSizeLow);
-                ok = sz == kLocalRadioSizes[i];
-            }
-            radioLocalReady[i + 1] = ok;
+            radioLocalReady[i + 1] = !LocalPackPath(i).empty();
         }
         MaybePreExtractFirstParts();
     }
@@ -1023,6 +1018,163 @@ namespace Radio {
         }
         return ((uint64_t(fa.nFileSizeHigh) << 32) | uint64_t(fa.nFileSizeLow)) == want;
     }
+    // v1.1.93: the full mix for station index i (0..8): the launcher's copy in
+    // <game dir>\Radio\, else the copy the in-game downloader left in the cache.
+    static std::wstring LocalPackPath(int i) {
+        if (i < 0 || i >= 9) return L"";
+        std::wstring game = RadioGameDir();
+        if (!game.empty()) {
+            std::wstring p = game + L"Radio\\" + kLocalRadioNames[i];
+            if (FileSizeIs(p, kLocalRadioSizes[i])) return p;
+        }
+        std::wstring dir = RadioCacheDir();
+        if (!dir.empty()) {
+            std::wstring p = dir + L"\\pack-" + kLocalRadioNames[i];
+            if (FileSizeIs(p, kLocalRadioSizes[i])) return p;
+        }
+        return L"";
+    }
+
+    // ---- v1.1.93 background pack download ------------------------------------
+    // Players without the launcher pack streamed every 15 s part as a fresh
+    // GitHub Release Range request (302 to a signed CDN URL each time): any slow
+    // redirect or dropped request meant an underrun -> stutter, and repeated
+    // failures left the radio stopped. Now the first pick of a station also
+    // downloads that station's full mix once, off the main thread, into
+    // %LOCALAPPDATA%\FluxRec\radio-cache\pack-<name> (resumable .dl file, size
+    // verified, atomic rename). From then on every part is a local cache read.
+    // One download at a time; 4 attempts per station per session with backoff.
+    static volatile LONG packDlBusy = 0;
+    static volatile LONG packDlAttempts[9] = {};
+    static volatile LONG packDlWant = -1;
+    static bool PackHttpGet(const wchar_t* url, const std::wstring& dl, uint64_t want) {
+        URL_COMPONENTS uc{};
+        uc.dwStructSize = sizeof(uc);
+        wchar_t host[256]{}, path[1024]{};
+        uc.lpszHostName = host;
+        uc.dwHostNameLength = 255;
+        uc.lpszUrlPath = path;
+        uc.dwUrlPathLength = 1023;
+        if (!WinHttpCrackUrl(url, 0, 0, &uc)) return false;
+        uint64_t have = 0;
+        {
+            WIN32_FILE_ATTRIBUTE_DATA fa{};
+            if (GetFileAttributesExW(dl.c_str(), GetFileExInfoStandard, &fa)) {
+                have = (uint64_t(fa.nFileSizeHigh) << 32) | uint64_t(fa.nFileSizeLow);
+                if (have >= want) {
+                    DeleteFileW(dl.c_str());
+                    have = 0;
+                }
+            }
+        }
+        HINTERNET ses = WinHttpOpen(L"FluxRec-Radio", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr,
+                                    nullptr, 0);
+        if (!ses) return false;
+        WinHttpSetTimeouts(ses, 10000, 15000, 15000, 30000);
+        HINTERNET con = WinHttpConnect(ses, host, uc.nPort, 0);
+        HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", path, nullptr, nullptr, nullptr,
+                                                 WINHTTP_FLAG_SECURE)
+                            : nullptr;
+        bool ok = false;
+        if (req) {
+            wchar_t range[64]{};
+            if (have) swprintf_s(range, L"Range: bytes=%llu-\r\n", (unsigned long long)have);
+            if (WinHttpSendRequest(req, have ? range : WINHTTP_NO_ADDITIONAL_HEADERS,
+                                   have ? (DWORD)-1L : 0, nullptr, 0, 0, 0) &&
+                WinHttpReceiveResponse(req, nullptr)) {
+                DWORD status = 0, sz = sizeof(status);
+                WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    nullptr, &status, &sz, nullptr);
+                if (status == 200) have = 0; // server ignored Range: start over
+                if (status == 200 || (status == 206 && have)) {
+                    HANDLE out = CreateFileW(dl.c_str(), GENERIC_WRITE, 0, nullptr,
+                                             have ? OPEN_ALWAYS : CREATE_ALWAYS,
+                                             FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (out != INVALID_HANDLE_VALUE) {
+                        LARGE_INTEGER end{};
+                        SetFilePointerEx(out, end, nullptr, FILE_END);
+                        std::vector<char> buf(64 * 1024);
+                        bool wok = true;
+                        for (;;) {
+                            DWORD got = 0;
+                            if (!WinHttpReadData(req, buf.data(), (DWORD)buf.size(), &got)) {
+                                wok = false;
+                                break;
+                            }
+                            if (got == 0) break;
+                            DWORD wrote = 0;
+                            if (!WriteFile(out, buf.data(), got, &wrote, nullptr) || wrote != got) {
+                                wok = false;
+                                break;
+                            }
+                            have += got;
+                            if (have > want) {
+                                wok = false;
+                                break;
+                            }
+                        }
+                        FlushFileBuffers(out);
+                        CloseHandle(out);
+                        ok = wok && have == want;
+                    }
+                }
+            }
+            WinHttpCloseHandle(req);
+        }
+        if (con) WinHttpCloseHandle(con);
+        WinHttpCloseHandle(ses);
+        return ok;
+    }
+    static const char* StationUrlForIndex(int i) {
+        return (i >= 0 && i < kStationCount) ? kStations[i].url : nullptr;
+    }
+    static DWORD WINAPI PackDownloadThread(LPVOID) {
+        for (;;) {
+            LONG i = InterlockedExchange(&packDlWant, -1);
+            if (i < 0 || i >= 9) break;
+            if (!LocalPackPath(i).empty()) continue;
+            std::wstring dir = RadioCacheDir();
+            const char* u8 = StationUrlForIndex(i);
+            if (dir.empty() || !u8) continue;
+            wchar_t url[512]{};
+            MultiByteToWideChar(CP_UTF8, 0, u8, -1, url, 511);
+            std::wstring final_ = dir + L"\\pack-" + kLocalRadioNames[i];
+            std::wstring dl = final_ + L".dl";
+            bool ok = false;
+            while (!ok && InterlockedIncrement(&packDlAttempts[i]) <= 4) {
+                ok = PackHttpGet(url, dl, kLocalRadioSizes[i]);
+                if (!ok) Sleep(3000u * DWORD(packDlAttempts[i]));
+            }
+            if (ok && MoveFileExW(dl.c_str(), final_.c_str(),
+                                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) &&
+                FileSizeIs(final_, kLocalRadioSizes[i])) {
+                InterlockedExchange(&packJustReady, 1);
+                Log("[Radio] v1.1.93 full mix %d cached locally; switching to local parts", 42 + i);
+            } else {
+                Log("[Radio] v1.1.93 full mix %d download failed; streaming parts", 42 + i);
+            }
+        }
+        InterlockedExchange(&packDlBusy, 0);
+        // A pick made while we were exiting: pick it up.
+        if (packDlWant >= 0 && InterlockedCompareExchange(&packDlBusy, 1, 0) == 0) {
+            HANDLE h = CreateThread(nullptr, 0, PackDownloadThread, nullptr, 0, nullptr);
+            if (h) CloseHandle(h); else InterlockedExchange(&packDlBusy, 0);
+        }
+        return 0;
+    }
+    static void RequestPackDownload(int stationId) {
+        int i = stationId - 42;
+        if (i < 0 || i >= 9 || radioLocalReady[i + 1] || packDlAttempts[i] >= 4) return;
+        InterlockedExchange(&packDlWant, i);
+        if (InterlockedCompareExchange(&packDlBusy, 1, 0) != 0) return; // running thread takes it
+        HANDLE h = CreateThread(nullptr, 0, PackDownloadThread, nullptr, 0, nullptr);
+        if (h) {
+            CloseHandle(h);
+            Log("[Radio] v1.1.93 downloading full mix %d in background", stationId);
+        } else {
+            InterlockedExchange(&packDlBusy, 0);
+        }
+    }
     // Extract one 15 s part (<=180,245 bytes) from the local full mix into the
     // disk cache. Cache name carries version+offset+length, so a pack update
     // can never serve stale audio. Atomic temp+rename; a size-valid cache hit
@@ -1043,7 +1195,10 @@ namespace Radio {
         if (FileSizeIs(outPath, len)) {
             return true;
         }
-        std::wstring src = RadioGameDir() + L"Radio\\" + kLocalRadioNames[s.id - 42];
+        std::wstring src = LocalPackPath(s.id - 42);
+        if (src.empty()) {
+            return false;
+        }
         HANDLE in = CreateFileW(src.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (in == INVALID_HANDLE_VALUE) {
@@ -1134,6 +1289,10 @@ namespace Radio {
     static void* CreatePartRequest(const Station& s, int part, char* rangeOut, int cap) {
         if (part < 0 || part >= StationPartCount(s)) {
             return nullptr;
+        }
+        ScanLocalRadioFiles(); // throttled; immediate after a pack download lands
+        if (!IsLocalStation(s)) {
+            RequestPackDownload(s.id);
         }
         if (IsLocalStation(s)) {
             std::wstring partPath;
