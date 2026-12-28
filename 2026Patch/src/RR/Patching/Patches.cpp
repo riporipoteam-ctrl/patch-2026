@@ -29,23 +29,17 @@
         void* klass = nullptr;
         std::vector<char> body;
         ULONGLONG tick = 0;
-        ULONGLONG lastStaleReplay = 0;
         int ttlSeconds = 0;
-    };
-    struct BudgetWaiter {
-        void* request = nullptr;
-        void* method = nullptr;
-    };
-    struct BudgetInflight {
-        void* leader = nullptr;
-        std::vector<BudgetWaiter> waiters;
     };
     static std::mutex budgetLock;
     static std::map<std::string, BudgetEntry> budgetCache;
-    static std::map<std::string, BudgetInflight> budgetInflight;
     static std::map<void*, ULONGLONG> requestStart;
     static size_t budgetBytes = 0;
     static long budgetReplayed = 0;
+    // v1.1.94: set after a successful write. For a short window, reads on the
+    // same service add `Cache-Control: no-cache` so the worker edge cache cannot
+    // answer with the pre-action copy (the UI looked out of sync after toggles).
+    static std::atomic<ULONGLONG> budgetFreshUntil{0};
 
     // ---- Mid-session failover ----
     // Launch routing only picks the primary domain once; if it starts
@@ -287,14 +281,11 @@
             BudgetEntry& entry = found->second;
             const ULONGLONG now = GetTickCount64();
             const ULONGLONG age = now - entry.tick;
-            const bool fresh = age < static_cast<ULONGLONG>(entry.ttlSeconds) * 1000;
-            const bool staleGrace = !fresh && entry.ttlSeconds <= 60 && age < 180000 &&
-                                    now - entry.lastStaleReplay >= 30000 && BudgetWatchFeed(url);
-            if (!fresh && !staleGrace) {
+            // v1.1.94: fresh-only replay. The old 180 s stale grace answered
+            // pre-action Watch feeds long after a write and left buttons out of
+            // sync; the worker's own edge cache already absorbs reopen latency.
+            if (age >= static_cast<ULONGLONG>(entry.ttlSeconds) * 1000) {
                 return false;
-            }
-            if (staleGrace) {
-                entry.lastStaleReplay = now;
             }
             // Revalidate the retained object before trusting the pointer.
             if (!entry.response || objectClass(entry.response) != entry.klass ||
@@ -321,6 +312,76 @@
         writeBarrier(field, response);
         callbackOriginal(request, nullptr);
         return true;
+    }
+    // v1.1.94: URL heuristics for successful writes (this build has no verified
+    // HTTP method offset). Only the hosts whose short-TTL reads are cached can
+    // leave a stale UI; routes already known as cached reads never match.
+    static bool BudgetMutation(const std::string& url) {
+        RR::Config::Url parsed;
+        const std::string path = RR::Config::Lower(BudgetPath(url, parsed));
+        if (path.empty() || BudgetTtl(url) > 0) {
+            return false;
+        }
+        const std::string label = FirstLabel(parsed.host);
+        if (label == "rooms") {
+            if (path == "/rooms") {
+                return true;
+            }
+            static const char* const kHints[] = {
+                "/interactionby/me/cheer", "/interactionby/me/favorite", "/modify",
+                "/publish_save", "/permissions", "/accessibility", "/description",
+                "/roles", "/clone", "/report", "/visit", "/delete", "/data", "/saves",
+            };
+            for (const char* hint : kHints) {
+                if (path.find(hint) != std::string::npos) {
+                    return true;
+                }
+            }
+        } else if (label == "accounts") {
+            return path.rfind("/account/me/", 0) == 0 || path == "/account/create";
+        } else if (label == "lists") {
+            return path.find("/createlistifneeded") != std::string::npos ||
+                   path == "/contextualfeatures";
+        }
+        return false;
+    }
+    static void BudgetDropShort(const std::string& label) {
+        std::lock_guard<std::mutex> guard(budgetLock);
+        size_t dropped = 0;
+        for (auto it = budgetCache.begin(); it != budgetCache.end();) {
+            if (it->second.ttlSeconds <= 60) {
+                budgetBytes -= it->second.body.size();
+                it = budgetCache.erase(it);
+                ++dropped;
+            } else {
+                ++it;
+            }
+        }
+        if (dropped) {
+            Log("[Budget] write on %s dropped %zu cached reads", label.c_str(), dropped);
+        }
+    }
+    // Tell the worker edge cache to rebuild the next read after a write, so it
+    // cannot answer with the pre-action public copy.
+    static void BudgetNoCache(void* request, const std::string& label) {
+        if (!request || GetTickCount64() >= budgetFreshUntil.load(std::memory_order_relaxed)) {
+            return;
+        }
+        if (label != "rooms" && label != "accounts" && label != "lists") {
+            return;
+        }
+        static void* setHeader = nullptr;
+        static bool tried = false;
+        if (!tried) {
+            tried = true;
+            setHeader = Themes::Method(objectClass(request), "SetHeader", 2);
+            Log("[Budget] post-write no-cache header method=%d", !!setHeader);
+        }
+        if (!setHeader) {
+            return;
+        }
+        bool ok = false;
+        Themes::Call(setHeader, request, {Themes::Str("Cache-Control"), Themes::Str("no-cache")}, &ok);
     }
     static void* Send(void* request, void* method) {
         // First RecNet request runs on the main thread after IL2CPP init: set up themes once.
@@ -378,26 +439,23 @@
                         return request;
                     }
                     {
-                        std::lock_guard<std::mutex> guard(budgetLock);
                         const std::string timingLabel = FirstLabel(parsed.host);
                         const bool timed = timingLabel == "rooms" || timingLabel == "lists" ||
-                                           timingLabel == "accounts" || timingLabel == "match";
-                        if (timed && requestStart.size() < 512) {
-                            requestStart[request] = GetTickCount64();
-                        }
-                        // Coalesce only the public GET feeds above. Other cached
-                        // routes include POST-capable or identity-specific URLs.
-                        if (BudgetWatchFeed(url) && !(latched && failoverCandidate)) {
-                            auto found = budgetInflight.find(url);
-                            if (found == budgetInflight.end()) {
-                                BudgetInflight inflight;
-                                inflight.leader = request;
-                                budgetInflight.emplace(url, std::move(inflight));
-                            } else if (found->second.waiters.size() < 8) {
-                                found->second.waiters.push_back({request, method});
-                                return request;
+                                           timingLabel == "accounts" || timingLabel == "match" ||
+                                           timingLabel == "api" || timingLabel == "playersettings" ||
+                                           timingLabel == "clubs" || timingLabel == "econ";
+                        if (timed) {
+                            std::lock_guard<std::mutex> guard(budgetLock);
+                            if (requestStart.size() < 1024) {
+                                requestStart[request] = GetTickCount64();
                             }
                         }
+                        // v1.1.94: the in-flight coalescing that held duplicate
+                        // Watch requests on a raw request pointer is removed: a
+                        // cancelled/collected leader left followers hung forever
+                        // (pages stuck loading). Duplicate feeds go to the
+                        // worker's edge cache instead.
+                        BudgetNoCache(request, timingLabel);
                     }
                 }
             }
@@ -423,8 +481,6 @@
         certificateOriginal(instance, certificate, method);
     }
     static void Callback(void* request, void* method) {
-        std::vector<BudgetWaiter> budgetWaiters;
-        uintptr_t sharedResponse = 0;
         try {
             auto address = reinterpret_cast<uintptr_t>(request);
             if (!request) {
@@ -438,6 +494,7 @@
                 const int status =
                     response ? *reinterpret_cast<int*>(response + RR::Offsets::HTTPResponse::StatusCode) : -1;
                 LogVerbose("[Response] status=%d", status);
+                const ULONGLONG now = GetTickCount64();
                 ULONGLONG started = 0;
                 {
                     std::lock_guard<std::mutex> guard(budgetLock);
@@ -446,22 +503,26 @@
                         started = timing->second;
                         requestStart.erase(timing);
                     }
-                    auto held = budgetInflight.find(url);
-                    if (held != budgetInflight.end() && held->second.leader == request) {
-                        budgetWaiters = std::move(held->second.waiters);
-                        budgetInflight.erase(held);
-                    }
                 }
-                if (started) {
-                    RR::Config::Url timingUrl;
-                    const std::string label =
-                        RR::Config::ParseUrl(url, timingUrl) ? FirstLabel(timingUrl.host) : std::string("?");
-                    Log("[Timing] %s status=%d ms=%llu waiters=%zu", label.c_str(), status,
-                        GetTickCount64() - started, budgetWaiters.size());
+                RR::Config::Url timingUrl;
+                const std::string label =
+                    RR::Config::ParseUrl(url, timingUrl) ? FirstLabel(timingUrl.host) : std::string("?");
+                const ULONGLONG duration = started ? now - started : 0;
+                if (started && (duration >= 800 || verboseLogging)) {
+                    Log("[Timing] %s status=%d ms=%llu", label.c_str(), status, duration);
                 }
-                sharedResponse = response;
                 ObserveFailover(url, status);
+                // v1.1.94: a Cloudflare route that hangs and eventually answers
+                // 200 never tripped the failover latch; count slow answers as a
+                // failure so the session moves to CMO instead of stalling UI.
+                if (started && duration >= 6000 && status > 0 && status < 400) {
+                    ObserveFailover(url, 503);
+                }
                 BudgetCapture(url, reinterpret_cast<void*>(response), status);
+                if (status >= 200 && status < 300 && BudgetMutation(url)) {
+                    budgetFreshUntil.store(now + 10000, std::memory_order_relaxed);
+                    BudgetDropShort(label);
+                }
                 // Endpoint inventory: log each distinct (status, host+path) once, with
                 // digits masked and the query dropped, so missing/failing RecNet calls
                 // can be diffed against the server routes without leaking account data.
@@ -505,17 +566,6 @@
             }
         } catch (...) {
             Log("[Response] diagnostic unavailable");
-        }
-        for (const BudgetWaiter& waiter : budgetWaiters) {
-            if (sharedResponse) {
-                auto field = reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(waiter.request) +
-                                                      RR::Offsets::HTTPRequest::Response);
-                *field = reinterpret_cast<void*>(sharedResponse);
-                writeBarrier(field, reinterpret_cast<void*>(sharedResponse));
-                callbackOriginal(waiter.request, nullptr);
-            } else {
-                sendOriginal(waiter.request, waiter.method);
-            }
         }
         callbackOriginal(request, method);
     }
