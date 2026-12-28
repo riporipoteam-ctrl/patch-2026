@@ -30,19 +30,7 @@
         std::vector<char> body;
         ULONGLONG tick = 0;
         int ttlSeconds = 0;
-        ULONGLONG lastStaleReplay = 0;
     };
-    // v1.1.95 Lane B: bounded in-flight dedupe for short-TTL Watch reads.
-    // Unlike the v1.1.93 coalescing removed in v1.1.94, waiters are never
-    // held indefinitely: a watchdog releases every waiter to the network
-    // after 3.5 s if the leader has not called back (cancelled/collected
-    // leader), and at most 4 waiters queue per URL.
-    struct BudgetInflight {
-        ULONGLONG leaderTick = 0;
-        std::vector<void*> waiters;
-    };
-    static std::map<std::string, BudgetInflight> budgetInflight;
-    static std::atomic<bool> budgetWatchdogStarted{false};
     static std::mutex budgetLock;
     static std::map<std::string, BudgetEntry> budgetCache;
     static std::map<void*, ULONGLONG> requestStart;
@@ -177,14 +165,14 @@
             };
             for (const char* prefix : kReadOnlyRooms) {
                 if (lower.rfind(prefix, 0) == 0) {
-                    return 60;
+                    return 30;
                 }
             }
         }
         if (label == "lists") {
             if (lower.rfind("/algorithmiclists/", 0) == 0 ||
                 lower.rfind("/curatedlists/bulk", 0) == 0) {
-                return 60;
+                return 30;
             }
         }
         // Profile / people-search / social reads (accounts worker). Every route
@@ -200,11 +188,11 @@
             };
             for (const char* prefix : kReadOnlyAccounts) {
                 if (lower.rfind(prefix, 0) == 0) {
-                    return 60;
+                    return 30;
                 }
             }
             if (lower.rfind("/account/bulk", 0) == 0 && url.find('?') != std::string::npos) {
-                return 60;
+                return 30;
             }
             if (lower.rfind("/account/", 0) == 0) {
                 size_t pos = 9;
@@ -214,7 +202,7 @@
                 if (pos > 9) {
                     const std::string rest = lower.substr(pos);
                     if (rest.empty() || rest == "/bio") {
-                        return 60;
+                        return 30;
                     }
                 }
             }
@@ -293,20 +281,11 @@
             BudgetEntry& entry = found->second;
             const ULONGLONG now = GetTickCount64();
             const ULONGLONG age = now - entry.tick;
-            const bool fresh = age < static_cast<ULONGLONG>(entry.ttlSeconds) * 1000;
-            // v1.1.95 stale grace: short-TTL Watch feeds replay up to 180 s
-            // old, at most once per 30 s per URL (next open refreshes), so a
-            // reopen just past the TTL paints instantly instead of paying a
-            // full round trip. Never stale after a write: mutations drop
-            // short-TTL entries and the post-write fresh window blocks this.
-            const bool staleGrace = !fresh && entry.ttlSeconds <= 60 && age < 180000 &&
-                                    now - entry.lastStaleReplay >= 30000 &&
-                                    now >= budgetFreshUntil.load(std::memory_order_relaxed);
-            if (!fresh && !staleGrace) {
+            // v1.1.94: fresh-only replay. The old 180 s stale grace answered
+            // pre-action Watch feeds long after a write and left buttons out of
+            // sync; the worker's own edge cache already absorbs reopen latency.
+            if (age >= static_cast<ULONGLONG>(entry.ttlSeconds) * 1000) {
                 return false;
-            }
-            if (staleGrace) {
-                entry.lastStaleReplay = now;
             }
             // Revalidate the retained object before trusting the pointer.
             if (!entry.response || objectClass(entry.response) != entry.klass ||
@@ -384,20 +363,6 @@
     }
     // Tell the worker edge cache to rebuild the next read after a write, so it
     // cannot answer with the pre-action public copy.
-    static void BudgetSetHeader(void* request, const char* name, const char* value) {
-        static void* setHeader = nullptr;
-        static bool tried = false;
-        if (!tried) {
-            tried = true;
-            setHeader = Themes::Method(objectClass(request), "SetHeader", 2);
-            Log("[Budget] SetHeader method=%d", !!setHeader);
-        }
-        if (!setHeader) {
-            return;
-        }
-        bool ok = false;
-        Themes::Call(setHeader, request, {Themes::Str(name), Themes::Str(value)}, &ok);
-    }
     static void BudgetNoCache(void* request, const std::string& label) {
         if (!request || GetTickCount64() >= budgetFreshUntil.load(std::memory_order_relaxed)) {
             return;
@@ -405,81 +370,18 @@
         if (label != "rooms" && label != "accounts" && label != "lists") {
             return;
         }
-        BudgetSetHeader(request, "Cache-Control", "no-cache");
-    }
-    // v1.1.95 gzip: the client sent identity encoding, paying 42 KB for
-    // rooms/hot, 183 KB gameconfigs, 77 KB avatar search instead of the
-    // 3.6/36/13 KB gzip bodies the workers already serve. BestHTTP
-    // decompresses Content-Encoding: gzip natively; ask for it on the
-    // JSON service labels only (never img/cdn binaries).
-    static void BudgetGzip(void* request, const std::string& label) {
-        if (!request) {
+        static void* setHeader = nullptr;
+        static bool tried = false;
+        if (!tried) {
+            tried = true;
+            setHeader = Themes::Method(objectClass(request), "SetHeader", 2);
+            Log("[Budget] post-write no-cache header method=%d", !!setHeader);
+        }
+        if (!setHeader) {
             return;
         }
-        if (label != "rooms" && label != "accounts" && label != "lists" && label != "api" &&
-            label != "econ" && label != "clubs" && label != "playersettings" && label != "match") {
-            return;
-        }
-        BudgetSetHeader(request, "Accept-Encoding", "gzip");
-    }
-    // Watchdog: release dedupe waiters whose leader never called back.
-    static DWORD WINAPI BudgetWatchdog(void*) {
-        for (;;) {
-            Sleep(250);
-            std::vector<void*> release;
-            {
-                std::lock_guard<std::mutex> guard(budgetLock);
-                const ULONGLONG now = GetTickCount64();
-                for (auto it = budgetInflight.begin(); it != budgetInflight.end();) {
-                    if (now - it->second.leaderTick >= 3500) {
-                        release.insert(release.end(), it->second.waiters.begin(),
-                                       it->second.waiters.end());
-                        it = budgetInflight.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            }
-            for (void* waiter : release) {
-                if (sendOriginal) {
-                    sendOriginal(waiter, nullptr);
-                }
-            }
-            if (!release.empty()) {
-                Log("[Budget] dedupe watchdog released %zu waiters", release.size());
-            }
-        }
-    }
-    // True when this duplicate was held as a waiter (skip the network for
-    // now; Callback answers it, or the watchdog releases it in 3.5 s).
-    static bool BudgetDedupe(void* request, const std::string& url, bool latched,
-                             bool failoverCandidate) {
-        if (latched && failoverCandidate) {
-            return false;
-        }
-        const int ttl = BudgetTtl(url);
-        if (ttl <= 0 || ttl > 60) {
-            return false;
-        }
-        std::lock_guard<std::mutex> guard(budgetLock);
-        auto found = budgetInflight.find(url);
-        if (found == budgetInflight.end()) {
-            BudgetInflight entry;
-            entry.leaderTick = GetTickCount64();
-            budgetInflight.emplace(url, std::move(entry));
-            if (!budgetWatchdogStarted.exchange(true)) {
-                HANDLE thread = CreateThread(nullptr, 0, BudgetWatchdog, nullptr, 0, nullptr);
-                if (thread) {
-                    CloseHandle(thread);
-                }
-            }
-            return false;
-        }
-        if (found->second.waiters.size() >= 4) {
-            return false;
-        }
-        found->second.waiters.push_back(request);
-        return true;
+        bool ok = false;
+        Themes::Call(setHeader, request, {Themes::Str("Cache-Control"), Themes::Str("no-cache")}, &ok);
     }
     static void* Send(void* request, void* method) {
         // First RecNet request runs on the main thread after IL2CPP init: set up themes once.
@@ -548,11 +450,12 @@
                                 requestStart[request] = GetTickCount64();
                             }
                         }
-                        BudgetGzip(request, timingLabel);
+                        // v1.1.94: the in-flight coalescing that held duplicate
+                        // Watch requests on a raw request pointer is removed: a
+                        // cancelled/collected leader left followers hung forever
+                        // (pages stuck loading). Duplicate feeds go to the
+                        // worker's edge cache instead.
                         BudgetNoCache(request, timingLabel);
-                        if (BudgetDedupe(request, url, latched, failoverCandidate)) {
-                            return request;
-                        }
                     }
                 }
             }
@@ -616,32 +519,6 @@
                     ObserveFailover(url, 503);
                 }
                 BudgetCapture(url, reinterpret_cast<void*>(response), status);
-                {
-                    std::vector<void*> waiters;
-                    {
-                        std::lock_guard<std::mutex> guard(budgetLock);
-                        auto held = budgetInflight.find(url);
-                        if (held != budgetInflight.end()) {
-                            waiters = std::move(held->second.waiters);
-                            budgetInflight.erase(held);
-                        }
-                    }
-                    for (void* waiter : waiters) {
-                        if (response && callbackOriginal) {
-                            auto field = reinterpret_cast<void**>(
-                                reinterpret_cast<uintptr_t>(waiter) +
-                                RR::Offsets::HTTPRequest::Response);
-                            *field = reinterpret_cast<void*>(response);
-                            writeBarrier(field, reinterpret_cast<void*>(response));
-                            callbackOriginal(waiter, nullptr);
-                        } else if (sendOriginal) {
-                            sendOriginal(waiter, nullptr);
-                        }
-                    }
-                    if (!waiters.empty()) {
-                        Log("[Budget] dedupe answered %zu waiters", waiters.size());
-                    }
-                }
                 if (status >= 200 && status < 300 && BudgetMutation(url)) {
                     budgetFreshUntil.store(now + 10000, std::memory_order_relaxed);
                     BudgetDropShort(label);
