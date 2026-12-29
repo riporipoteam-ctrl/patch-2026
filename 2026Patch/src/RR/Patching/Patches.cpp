@@ -24,12 +24,19 @@
     // replayed after revalidating its class, status and exact body
     // bytes against the copy taken at capture, so a collected/reused
     // object is detected and the request goes to the network instead.
+    // Step 2 (isolated, post-v1.1.95): short reads stay fresh 60 s (the
+    // workers' s-maxage), and rooms/lists feeds may additionally paint from
+    // a stale copy up to 180 s old instead of blocking on the network.
+    // No dedupe, no watchdog, no header changes in this step.
+    static constexpr int kShortTtlSeconds = 60;
+    static constexpr int kStaleGraceSeconds = 180;
     struct BudgetEntry {
         void* response = nullptr;
         void* klass = nullptr;
         std::vector<char> body;
         ULONGLONG tick = 0;
         int ttlSeconds = 0;
+        bool staleOk = false;
     };
     static std::mutex budgetLock;
     static std::map<std::string, BudgetEntry> budgetCache;
@@ -165,14 +172,14 @@
             };
             for (const char* prefix : kReadOnlyRooms) {
                 if (lower.rfind(prefix, 0) == 0) {
-                    return 30;
+                    return kShortTtlSeconds;
                 }
             }
         }
         if (label == "lists") {
             if (lower.rfind("/algorithmiclists/", 0) == 0 ||
                 lower.rfind("/curatedlists/bulk", 0) == 0) {
-                return 30;
+                return kShortTtlSeconds;
             }
         }
         // Profile / people-search / social reads (accounts worker). Every route
@@ -188,11 +195,11 @@
             };
             for (const char* prefix : kReadOnlyAccounts) {
                 if (lower.rfind(prefix, 0) == 0) {
-                    return 30;
+                    return kShortTtlSeconds;
                 }
             }
             if (lower.rfind("/account/bulk", 0) == 0 && url.find('?') != std::string::npos) {
-                return 30;
+                return kShortTtlSeconds;
             }
             if (lower.rfind("/account/", 0) == 0) {
                 size_t pos = 9;
@@ -202,7 +209,7 @@
                 if (pos > 9) {
                     const std::string rest = lower.substr(pos);
                     if (rest.empty() || rest == "/bio") {
-                        return 30;
+                        return kShortTtlSeconds;
                     }
                 }
             }
@@ -263,6 +270,12 @@
         entry.body = std::move(body);
         entry.tick = GetTickCount64();
         entry.ttlSeconds = ttl;
+        {
+            RR::Config::Url parsed;
+            BudgetPath(url, parsed);
+            const std::string label = FirstLabel(parsed.host);
+            entry.staleOk = label == "rooms" || label == "lists";
+        }
         budgetBytes += entry.body.size();
         budgetCache.emplace(url, std::move(entry));
     }
@@ -281,10 +294,19 @@
             BudgetEntry& entry = found->second;
             const ULONGLONG now = GetTickCount64();
             const ULONGLONG age = now - entry.tick;
-            // v1.1.94: fresh-only replay. The old 180 s stale grace answered
-            // pre-action Watch feeds long after a write and left buttons out of
-            // sync; the worker's own edge cache already absorbs reopen latency.
-            if (age >= static_cast<ULONGLONG>(entry.ttlSeconds) * 1000) {
+            // Fresh replay inside the TTL. Beyond it, rooms/lists feeds may
+            // paint stale up to kStaleGraceSeconds: v1.1.94 removed the old
+            // ungated grace because pre-action feeds left buttons out of
+            // sync, so stale replay is now mutation-gated -- a recognized
+            // successful write drops every short-TTL entry (BudgetDropShort)
+            // and the post-write fresh window blocks stale answers outright.
+            // Accounts/profile reads are fresh-only. Anything older, or any
+            // doubt below, goes to the network (fail open).
+            const bool fresh = age < static_cast<ULONGLONG>(entry.ttlSeconds) * 1000;
+            const bool stale = !fresh && entry.staleOk &&
+                               age < static_cast<ULONGLONG>(kStaleGraceSeconds) * 1000 &&
+                               now >= budgetFreshUntil.load(std::memory_order_relaxed);
+            if (!fresh && !stale) {
                 return false;
             }
             // Revalidate the retained object before trusting the pointer.
@@ -302,6 +324,7 @@
                 return false;
             }
             response = entry.response;
+            LogVerbose("[Budget] replay age_ms=%llu stale=%d", age, stale ? 1 : 0);
             if (++budgetReplayed == 1 || budgetReplayed % 100 == 0) {
                 Log("[Budget] replayed %ld requests locally this session", budgetReplayed);
             }
