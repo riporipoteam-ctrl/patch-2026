@@ -28,6 +28,21 @@
     // workers' s-maxage), and rooms/lists feeds may additionally paint from
     // a stale copy up to 180 s old instead of blocking on the network.
     // No dedupe, no watchdog, no header changes in this step.
+    // Step 4 (poll replay; combined lane stacks it on Step 2 + Step 3
+    // gzip): the duo speed digest showed the api
+    // label at n=5435 avg 883 ms with durations completing in identical
+    // groups of four -- a background poll saturating BestHTTP's per-server
+    // connection slots, so every cold page request queues behind polls
+    // (Watch lists rows landed ~6-8 s apart, tiles at ~30 s) while the
+    // workers answer warm in ~200-340 ms. The known api poll reads below
+    // therefore replay locally for a few seconds, exactly like the shipped
+    // heartbeat POST replay: friendOnlineStatus 20 s (the worker's own
+    // per-caller edge-cache TTL; presence moves on a ~minute heartbeat),
+    // relationships/v2/get 15 s, messages/v2/get 5 s (live delivery is the
+    // SignalR MessageReceived push; this GET is the durable inbox re-read).
+    // Fresh-only, never stale; recognized message/relationship writes drop
+    // every short entry via BudgetDropShort. A sampled [Poll] counter in
+    // the endpoint inventory names any remaining repeat flood by route.
     static constexpr int kShortTtlSeconds = 60;
     static constexpr int kStaleGraceSeconds = 180;
     struct BudgetEntry {
@@ -214,14 +229,91 @@
                 }
             }
         }
+        // Api poll reads (Step 4, see header note). Exact paths only: the
+        // neighbouring writes (messages send/delete, relationship actions)
+        // must always reach the server, and BudgetMutation drops these
+        // entries when they succeed.
+        if (label == "api") {
+            if (lower == "/api/messages/v1/friendonlinestatus" ||
+                lower == "/api/messages/v1/favoritefriendonlinestatus") {
+                return 20;
+            }
+            if (lower == "/api/messages/v2/get") {
+                return 5;
+            }
+            if (lower == "/api/relationships/v2/get") {
+                return 15;
+            }
+        }
         return 0;
+    }
+    // Data/DataLength offsets resolved by name on the live response class:
+    // the hardcoded Data 0x48 (patch-2025 layout) is unverified on 2026 and
+    // the old silent body gate meant a wrong offset produced no proof lines
+    // at all. Property name first, then the auto-property backing field,
+    // then the hardcoded offset; the resolution logs once per class.
+    // BudgetBody (capture + replay revalidation) uses this same resolver:
+    // with the hardcoded 0x48 it likely never captured at all, which also
+    // left every BudgetReplay (incl. Step 4 poll reads) with nothing to
+    // replay.
+    struct BudgetGzipOffsets {
+        uintptr_t data;
+        uintptr_t dataLength;
+    };
+    static uintptr_t BudgetGzipFieldOffset(void* klass, const char* name, const char* backing,
+                                           uintptr_t fallback, int32_t alignment, const char** source) {
+        if (Themes::apiReady) {
+            const int32_t byName = Themes::FieldOffset(klass, name);
+            if (byName >= 0x10 && byName < 0x400 && byName % alignment == 0) {
+                *source = "name";
+                return uintptr_t(byName);
+            }
+            const int32_t byBacking = Themes::FieldOffset(klass, backing);
+            if (byBacking >= 0x10 && byBacking < 0x400 && byBacking % alignment == 0) {
+                *source = "backing";
+                return uintptr_t(byBacking);
+            }
+        }
+        *source = "fallback";
+        return fallback;
+    }
+    static BudgetGzipOffsets BudgetGzipResolveOffsets(void* response) {
+        static std::mutex resolveLock;
+        static void* resolvedClass = nullptr;
+        static BudgetGzipOffsets resolved{RR::Offsets::HTTPResponse::Data,
+                                          RR::Offsets::HTTPResponse::DataLength};
+        void* klass = response ? objectClass(response) : nullptr;
+        if (!klass) {
+            return BudgetGzipOffsets{RR::Offsets::HTTPResponse::Data,
+                                     RR::Offsets::HTTPResponse::DataLength};
+        }
+        std::lock_guard<std::mutex> guard(resolveLock);
+        if (klass == resolvedClass) {
+            return resolved;
+        }
+        const char* dataSource = "fallback";
+        const char* dataLengthSource = "fallback";
+        resolved.data = BudgetGzipFieldOffset(klass, "Data", "<Data>k__BackingField",
+                                              RR::Offsets::HTTPResponse::Data, 8, &dataSource);
+        resolved.dataLength =
+            BudgetGzipFieldOffset(klass, "DataLength", "<DataLength>k__BackingField",
+                                  RR::Offsets::HTTPResponse::DataLength, 4, &dataLengthSource);
+        if (resolved.data == resolved.dataLength) {
+            resolved.dataLength = RR::Offsets::HTTPResponse::DataLength;
+            dataLengthSource = "fallback";
+        }
+        resolvedClass = klass;
+        Log("[Budget] gzip offsets data=0x%llx source=%s datalength=0x%llx source=%s",
+            static_cast<unsigned long long>(resolved.data), dataSource,
+            static_cast<unsigned long long>(resolved.dataLength), dataLengthSource);
+        return resolved;
     }
     static bool BudgetBody(void* response, std::vector<char>& body) {
         if (!response) {
             return false;
         }
         const auto address = reinterpret_cast<uintptr_t>(response);
-        auto data = *reinterpret_cast<void**>(address + RR::Offsets::HTTPResponse::Data);
+        auto data = *reinterpret_cast<void**>(address + BudgetGzipResolveOffsets(response).data);
         if (!data) {
             return false;
         }
@@ -365,6 +457,21 @@
         } else if (label == "lists") {
             return path.find("/createlistifneeded") != std::string::npos ||
                    path == "/contextualfeatures";
+        } else if (label == "api") {
+            // Message/relationship writes invalidate the Step 4 poll reads
+            // (and every other short entry). Cached reads never reach here:
+            // BudgetTtl > 0 already returned false above.
+            static const char* const kHints[] = {
+                "/api/messages/v2/send", "/api/messages/v1/sendmultiple",
+                "/api/messages/v3/delete", "sendfriendrequest", "acceptfriendrequest",
+                "removefriend", "addfriend", "/ignore", "/unignore", "/mute", "/unmute",
+                "/favorite", "/unfavorite", "/subscribe", "/unsubscribe",
+            };
+            for (const char* hint : kHints) {
+                if (path.find(hint) != std::string::npos) {
+                    return true;
+                }
+            }
         }
         return false;
     }
@@ -774,65 +881,6 @@
         const std::string encoding = BudgetManagedLower(first);
         return encoding.empty() ? "unknown" : encoding;
     }
-    // Data/DataLength offsets resolved by name on the live response class:
-    // the hardcoded Data 0x48 (patch-2025 layout) is unverified on 2026 and
-    // the old silent body gate meant a wrong offset produced no proof lines
-    // at all. Property name first, then the auto-property backing field,
-    // then the hardcoded offset; the resolution logs once per class.
-    // BudgetBody/BudgetCapture deliberately keep the old offset in this
-    // lane; capture is a separate fix once the true offset is logged.
-    struct BudgetGzipOffsets {
-        uintptr_t data;
-        uintptr_t dataLength;
-    };
-    static uintptr_t BudgetGzipFieldOffset(void* klass, const char* name, const char* backing,
-                                           uintptr_t fallback, int32_t alignment, const char** source) {
-        if (Themes::apiReady) {
-            const int32_t byName = Themes::FieldOffset(klass, name);
-            if (byName >= 0x10 && byName < 0x400 && byName % alignment == 0) {
-                *source = "name";
-                return uintptr_t(byName);
-            }
-            const int32_t byBacking = Themes::FieldOffset(klass, backing);
-            if (byBacking >= 0x10 && byBacking < 0x400 && byBacking % alignment == 0) {
-                *source = "backing";
-                return uintptr_t(byBacking);
-            }
-        }
-        *source = "fallback";
-        return fallback;
-    }
-    static BudgetGzipOffsets BudgetGzipResolveOffsets(void* response) {
-        static std::mutex resolveLock;
-        static void* resolvedClass = nullptr;
-        static BudgetGzipOffsets resolved{RR::Offsets::HTTPResponse::Data,
-                                          RR::Offsets::HTTPResponse::DataLength};
-        void* klass = response ? objectClass(response) : nullptr;
-        if (!klass) {
-            return BudgetGzipOffsets{RR::Offsets::HTTPResponse::Data,
-                                     RR::Offsets::HTTPResponse::DataLength};
-        }
-        std::lock_guard<std::mutex> guard(resolveLock);
-        if (klass == resolvedClass) {
-            return resolved;
-        }
-        const char* dataSource = "fallback";
-        const char* dataLengthSource = "fallback";
-        resolved.data = BudgetGzipFieldOffset(klass, "Data", "<Data>k__BackingField",
-                                              RR::Offsets::HTTPResponse::Data, 8, &dataSource);
-        resolved.dataLength =
-            BudgetGzipFieldOffset(klass, "DataLength", "<DataLength>k__BackingField",
-                                  RR::Offsets::HTTPResponse::DataLength, 4, &dataLengthSource);
-        if (resolved.data == resolved.dataLength) {
-            resolved.dataLength = RR::Offsets::HTTPResponse::DataLength;
-            dataLengthSource = "fallback";
-        }
-        resolvedClass = klass;
-        Log("[Budget] gzip offsets data=0x%llx source=%s datalength=0x%llx source=%s",
-            static_cast<unsigned long long>(resolved.data), dataSource,
-            static_cast<unsigned long long>(resolved.dataLength), dataLengthSource);
-        return resolved;
-    }
     // Sampled nodata diagnostic only: what the get_Data getter itself
     // returns (byte count, or null/failed/nomethod), so a field-offset miss
     // is distinguishable from a genuinely empty body in the proof log.
@@ -1084,7 +1132,7 @@
                 // can be diffed against the server routes without leaking account data.
                 {
                     static std::mutex seenLock;
-                    static std::map<std::string, bool> seen;
+                    static std::map<std::string, long> seen;
                     std::string key = url.substr(0, url.find('?'));
                     const auto scheme = key.find("://");
                     if (scheme != std::string::npos) {
@@ -1097,8 +1145,17 @@
                     }
                     key = std::to_string(status) + " " + key;
                     std::lock_guard<std::mutex> guard(seenLock);
-                    if (seen.size() < 2000 && seen.emplace(key, true).second) {
-                        Log("[Endpoint] %s", key.c_str());
+                    auto found = seen.find(key);
+                    if (found == seen.end()) {
+                        if (seen.size() < 2000) {
+                            seen.emplace(key, 1);
+                            Log("[Endpoint] %s", key.c_str());
+                        }
+                    } else if (++found->second % 500 == 0) {
+                        // Step 4 proof: name any route still flooding the
+                        // connection pool after poll replay (digits masked,
+                        // query dropped, same key as [Endpoint]).
+                        Log("[Poll] %s count=%ld", key.c_str(), found->second);
                     }
                 }
                 // 20260323.14 caches case detail and run category lists separately.
