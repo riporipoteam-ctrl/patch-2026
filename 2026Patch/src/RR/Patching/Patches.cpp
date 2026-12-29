@@ -24,12 +24,33 @@
     // replayed after revalidating its class, status and exact body
     // bytes against the copy taken at capture, so a collected/reused
     // object is detected and the request goes to the network instead.
+    // Step 2 (isolated, post-v1.1.95): short reads stay fresh 60 s (the
+    // workers' s-maxage), and rooms/lists feeds may additionally paint from
+    // a stale copy up to 180 s old instead of blocking on the network.
+    // No dedupe, no watchdog, no header changes in this step.
+    // Step 4 (poll replay, on Step 2): the duo speed digest showed the api
+    // label at n=5435 avg 883 ms with durations completing in identical
+    // groups of four -- a background poll saturating BestHTTP's per-server
+    // connection slots, so every cold page request queues behind polls
+    // (Watch lists rows landed ~6-8 s apart, tiles at ~30 s) while the
+    // workers answer warm in ~200-340 ms. The known api poll reads below
+    // therefore replay locally for a few seconds, exactly like the shipped
+    // heartbeat POST replay: friendOnlineStatus 20 s (the worker's own
+    // per-caller edge-cache TTL; presence moves on a ~minute heartbeat),
+    // relationships/v2/get 15 s, messages/v2/get 5 s (live delivery is the
+    // SignalR MessageReceived push; this GET is the durable inbox re-read).
+    // Fresh-only, never stale; recognized message/relationship writes drop
+    // every short entry via BudgetDropShort. A sampled [Poll] counter in
+    // the endpoint inventory names any remaining repeat flood by route.
+    static constexpr int kShortTtlSeconds = 60;
+    static constexpr int kStaleGraceSeconds = 180;
     struct BudgetEntry {
         void* response = nullptr;
         void* klass = nullptr;
         std::vector<char> body;
         ULONGLONG tick = 0;
         int ttlSeconds = 0;
+        bool staleOk = false;
     };
     static std::mutex budgetLock;
     static std::map<std::string, BudgetEntry> budgetCache;
@@ -165,14 +186,14 @@
             };
             for (const char* prefix : kReadOnlyRooms) {
                 if (lower.rfind(prefix, 0) == 0) {
-                    return 30;
+                    return kShortTtlSeconds;
                 }
             }
         }
         if (label == "lists") {
             if (lower.rfind("/algorithmiclists/", 0) == 0 ||
                 lower.rfind("/curatedlists/bulk", 0) == 0) {
-                return 30;
+                return kShortTtlSeconds;
             }
         }
         // Profile / people-search / social reads (accounts worker). Every route
@@ -188,11 +209,11 @@
             };
             for (const char* prefix : kReadOnlyAccounts) {
                 if (lower.rfind(prefix, 0) == 0) {
-                    return 30;
+                    return kShortTtlSeconds;
                 }
             }
             if (lower.rfind("/account/bulk", 0) == 0 && url.find('?') != std::string::npos) {
-                return 30;
+                return kShortTtlSeconds;
             }
             if (lower.rfind("/account/", 0) == 0) {
                 size_t pos = 9;
@@ -202,9 +223,25 @@
                 if (pos > 9) {
                     const std::string rest = lower.substr(pos);
                     if (rest.empty() || rest == "/bio") {
-                        return 30;
+                        return kShortTtlSeconds;
                     }
                 }
+            }
+        }
+        // Api poll reads (Step 4, see header note). Exact paths only: the
+        // neighbouring writes (messages send/delete, relationship actions)
+        // must always reach the server, and BudgetMutation drops these
+        // entries when they succeed.
+        if (label == "api") {
+            if (lower == "/api/messages/v1/friendonlinestatus" ||
+                lower == "/api/messages/v1/favoritefriendonlinestatus") {
+                return 20;
+            }
+            if (lower == "/api/messages/v2/get") {
+                return 5;
+            }
+            if (lower == "/api/relationships/v2/get") {
+                return 15;
             }
         }
         return 0;
@@ -263,6 +300,12 @@
         entry.body = std::move(body);
         entry.tick = GetTickCount64();
         entry.ttlSeconds = ttl;
+        {
+            RR::Config::Url parsed;
+            BudgetPath(url, parsed);
+            const std::string label = FirstLabel(parsed.host);
+            entry.staleOk = label == "rooms" || label == "lists";
+        }
         budgetBytes += entry.body.size();
         budgetCache.emplace(url, std::move(entry));
     }
@@ -281,10 +324,19 @@
             BudgetEntry& entry = found->second;
             const ULONGLONG now = GetTickCount64();
             const ULONGLONG age = now - entry.tick;
-            // v1.1.94: fresh-only replay. The old 180 s stale grace answered
-            // pre-action Watch feeds long after a write and left buttons out of
-            // sync; the worker's own edge cache already absorbs reopen latency.
-            if (age >= static_cast<ULONGLONG>(entry.ttlSeconds) * 1000) {
+            // Fresh replay inside the TTL. Beyond it, rooms/lists feeds may
+            // paint stale up to kStaleGraceSeconds: v1.1.94 removed the old
+            // ungated grace because pre-action feeds left buttons out of
+            // sync, so stale replay is now mutation-gated -- a recognized
+            // successful write drops every short-TTL entry (BudgetDropShort)
+            // and the post-write fresh window blocks stale answers outright.
+            // Accounts/profile reads are fresh-only. Anything older, or any
+            // doubt below, goes to the network (fail open).
+            const bool fresh = age < static_cast<ULONGLONG>(entry.ttlSeconds) * 1000;
+            const bool stale = !fresh && entry.staleOk &&
+                               age < static_cast<ULONGLONG>(kStaleGraceSeconds) * 1000 &&
+                               now >= budgetFreshUntil.load(std::memory_order_relaxed);
+            if (!fresh && !stale) {
                 return false;
             }
             // Revalidate the retained object before trusting the pointer.
@@ -302,6 +354,7 @@
                 return false;
             }
             response = entry.response;
+            LogVerbose("[Budget] replay age_ms=%llu stale=%d", age, stale ? 1 : 0);
             if (++budgetReplayed == 1 || budgetReplayed % 100 == 0) {
                 Log("[Budget] replayed %ld requests locally this session", budgetReplayed);
             }
@@ -342,6 +395,21 @@
         } else if (label == "lists") {
             return path.find("/createlistifneeded") != std::string::npos ||
                    path == "/contextualfeatures";
+        } else if (label == "api") {
+            // Message/relationship writes invalidate the Step 4 poll reads
+            // (and every other short entry). Cached reads never reach here:
+            // BudgetTtl > 0 already returned false above.
+            static const char* const kHints[] = {
+                "/api/messages/v2/send", "/api/messages/v1/sendmultiple",
+                "/api/messages/v3/delete", "sendfriendrequest", "acceptfriendrequest",
+                "removefriend", "addfriend", "/ignore", "/unignore", "/mute", "/unmute",
+                "/favorite", "/unfavorite", "/subscribe", "/unsubscribe",
+            };
+            for (const char* hint : kHints) {
+                if (path.find(hint) != std::string::npos) {
+                    return true;
+                }
+            }
         }
         return false;
     }
@@ -528,7 +596,7 @@
                 // can be diffed against the server routes without leaking account data.
                 {
                     static std::mutex seenLock;
-                    static std::map<std::string, bool> seen;
+                    static std::map<std::string, long> seen;
                     std::string key = url.substr(0, url.find('?'));
                     const auto scheme = key.find("://");
                     if (scheme != std::string::npos) {
@@ -541,8 +609,17 @@
                     }
                     key = std::to_string(status) + " " + key;
                     std::lock_guard<std::mutex> guard(seenLock);
-                    if (seen.size() < 2000 && seen.emplace(key, true).second) {
-                        Log("[Endpoint] %s", key.c_str());
+                    auto found = seen.find(key);
+                    if (found == seen.end()) {
+                        if (seen.size() < 2000) {
+                            seen.emplace(key, 1);
+                            Log("[Endpoint] %s", key.c_str());
+                        }
+                    } else if (++found->second % 500 == 0) {
+                        // Step 4 proof: name any route still flooding the
+                        // connection pool after poll replay (digits masked,
+                        // query dropped, same key as [Endpoint]).
+                        Log("[Poll] %s count=%ld", key.c_str(), found->second);
                     }
                 }
                 // 20260323.14 caches case detail and run category lists separately.
