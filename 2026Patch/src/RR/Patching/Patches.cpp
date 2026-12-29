@@ -384,6 +384,22 @@
             Log("[Budget] write on %s dropped %zu cached reads", label.c_str(), dropped);
         }
     }
+    // Shared BestHTTP SetHeader(name, value) resolution (verified live in
+    // v1.1.94/Step2 logs: method=1). Fail-open: no method, no header change.
+    static void BudgetSetHeader(void* request, const char* name, const char* value) {
+        static void* setHeader = nullptr;
+        static bool tried = false;
+        if (!tried) {
+            tried = true;
+            setHeader = Themes::Method(objectClass(request), "SetHeader", 2);
+            Log("[Budget] SetHeader method=%d", !!setHeader);
+        }
+        if (!setHeader) {
+            return;
+        }
+        bool ok = false;
+        Themes::Call(setHeader, request, {Themes::Str(name), Themes::Str(value)}, &ok);
+    }
     // Tell the worker edge cache to rebuild the next read after a write, so it
     // cannot answer with the pre-action public copy.
     static void BudgetNoCache(void* request, const std::string& label) {
@@ -393,18 +409,396 @@
         if (label != "rooms" && label != "accounts" && label != "lists") {
             return;
         }
-        static void* setHeader = nullptr;
+        BudgetSetHeader(request, "Cache-Control", "no-cache");
+    }
+    // Step 3 (isolated gzip lane on top of Step 2): ask for gzip on the JSON
+    // service labels only, never img/cdn/binary. The workers already serve
+    // Content-Encoding: gzip when asked (measured 2026-12-29: gameconfigs
+    // 183198 -> 34213 bytes). BestHTTP documents Data as content-decoded, but
+    // that is unverified on this build and raw gzip reaching the JSON parser
+    // is a v1.1.95 startup-crash suspect, so BudgetGzipVerify below checks
+    // every such response body before the game sees it and inflates it
+    // itself if BestHTTP did not. No dedupe, no watchdog, no new threads.
+    static bool BudgetGzipLabel(const std::string& label) {
+        return label == "rooms" || label == "accounts" || label == "lists" || label == "api" ||
+               label == "econ" || label == "clubs" || label == "playersettings" || label == "match";
+    }
+    static void BudgetGzip(void* request, const std::string& label) {
+        if (request && BudgetGzipLabel(label)) {
+            BudgetSetHeader(request, "Accept-Encoding", "gzip");
+        }
+    }
+    // Minimal RFC 1951/1952 inflate, used only when a body still carries the
+    // gzip magic at callback time. Bounded (8 MiB in, 16 MiB out), CRC32 and
+    // ISIZE verified; any doubt returns false and the body is left untouched.
+    struct GzipBits {
+        const unsigned char* data;
+        size_t size;
+        size_t pos = 0;
+        unsigned bitbuf = 0;
+        int bitcnt = 0;
+        bool ok = true;
+        unsigned Bits(int need) {
+            while (bitcnt < need) {
+                if (pos >= size) {
+                    ok = false;
+                    return 0;
+                }
+                bitbuf |= unsigned(data[pos++]) << bitcnt;
+                bitcnt += 8;
+            }
+            const unsigned value = bitbuf & ((1u << need) - 1u);
+            bitbuf >>= need;
+            bitcnt -= need;
+            return value;
+        }
+    };
+    struct GzipHuffman {
+        short counts[16] = {};
+        short symbols[288] = {};
+        bool Build(const unsigned char* lengths, int n) {
+            for (int i = 0; i < n; ++i) {
+                if (lengths[i] > 15) {
+                    return false;
+                }
+                counts[lengths[i]]++;
+            }
+            if (counts[0] == n) {
+                return false;
+            }
+            int left = 1;
+            for (int len = 1; len <= 15; ++len) {
+                left <<= 1;
+                left -= counts[len];
+                if (left < 0) {
+                    return false;
+                }
+            }
+            short offsets[16] = {};
+            for (int len = 1; len < 15; ++len) {
+                offsets[len + 1] = short(offsets[len] + counts[len]);
+            }
+            for (int i = 0; i < n; ++i) {
+                if (lengths[i]) {
+                    symbols[offsets[lengths[i]]++] = short(i);
+                }
+            }
+            return true;
+        }
+        int Decode(GzipBits& bits) const {
+            int code = 0, first = 0, index = 0;
+            for (int len = 1; len <= 15; ++len) {
+                code |= int(bits.Bits(1));
+                if (!bits.ok) {
+                    return -1;
+                }
+                const int count = counts[len];
+                if (code - first < count) {
+                    return symbols[index + (code - first)];
+                }
+                index += count;
+                first = (first + count) << 1;
+                code <<= 1;
+            }
+            return -1;
+        }
+    };
+    static bool GzipInflate(const unsigned char* in, size_t inSize, std::vector<char>& out) {
+        static const short kLenBase[] = {3,  4,  5,  6,  7,  8,  9,  10, 11, 13, 15, 17, 19, 23, 27,
+                                         31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+        static const short kLenExtra[] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
+                                          2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+        static const short kDistBase[] = {1,    2,    3,    4,    5,    7,    9,    13,   17,   25,
+                                          33,   49,   65,   97,   129,  193,  257,  385,  513,  769,
+                                          1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+        static const short kDistExtra[] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6,
+                                           6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+        GzipBits bits{in, inSize};
+        for (;;) {
+            const unsigned last = bits.Bits(1);
+            const unsigned type = bits.Bits(2);
+            if (!bits.ok || type == 3) {
+                return false;
+            }
+            if (type == 0) {
+                bits.bitbuf = 0;
+                bits.bitcnt = 0;
+                if (bits.pos + 4 > inSize) {
+                    return false;
+                }
+                const unsigned len = in[bits.pos] | (unsigned(in[bits.pos + 1]) << 8);
+                const unsigned nlen = in[bits.pos + 2] | (unsigned(in[bits.pos + 3]) << 8);
+                bits.pos += 4;
+                if (len != (nlen ^ 0xFFFFu) || bits.pos + len > inSize ||
+                    out.size() + len > 16u * 1024 * 1024) {
+                    return false;
+                }
+                out.insert(out.end(), in + bits.pos, in + bits.pos + len);
+                bits.pos += len;
+            } else {
+                unsigned char lengths[320] = {};
+                int litCount = 288, distCount = 32;
+                if (type == 1) {
+                    for (int i = 0; i < 144; ++i) lengths[i] = 8;
+                    for (int i = 144; i < 256; ++i) lengths[i] = 9;
+                    for (int i = 256; i < 280; ++i) lengths[i] = 7;
+                    for (int i = 280; i < 288; ++i) lengths[i] = 8;
+                    for (int i = 288; i < 320; ++i) lengths[i] = 5;
+                } else {
+                    litCount = int(bits.Bits(5)) + 257;
+                    distCount = int(bits.Bits(5)) + 1;
+                    const int codeCount = int(bits.Bits(4)) + 4;
+                    if (!bits.ok || litCount > 288 || distCount > 32) {
+                        return false;
+                    }
+                    static const unsigned char kOrder[] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11,
+                                                           4,  12, 3, 13, 2, 14, 1, 15};
+                    unsigned char codeLengths[19] = {};
+                    for (int i = 0; i < codeCount; ++i) {
+                        codeLengths[kOrder[i]] = static_cast<unsigned char>(bits.Bits(3));
+                    }
+                    GzipHuffman codeHuff;
+                    if (!bits.ok || !codeHuff.Build(codeLengths, 19)) {
+                        return false;
+                    }
+                    int i = 0;
+                    while (i < litCount + distCount) {
+                        const int symbol = codeHuff.Decode(bits);
+                        if (symbol < 0) {
+                            return false;
+                        }
+                        if (symbol < 16) {
+                            lengths[i++] = static_cast<unsigned char>(symbol);
+                        } else if (symbol == 16) {
+                            if (i == 0) {
+                                return false;
+                            }
+                            const unsigned char prev = lengths[i - 1];
+                            int repeat = 3 + int(bits.Bits(2));
+                            if (!bits.ok || i + repeat > litCount + distCount) {
+                                return false;
+                            }
+                            while (repeat--) {
+                                lengths[i++] = prev;
+                            }
+                        } else {
+                            int repeat = symbol == 17 ? 3 + int(bits.Bits(3)) : 11 + int(bits.Bits(7));
+                            if (!bits.ok || i + repeat > litCount + distCount) {
+                                return false;
+                            }
+                            while (repeat--) {
+                                lengths[i++] = 0;
+                            }
+                        }
+                    }
+                    if (lengths[256] == 0) {
+                        return false;
+                    }
+                }
+                GzipHuffman litHuff, distHuff;
+                if (!litHuff.Build(lengths, litCount) ||
+                    !distHuff.Build(lengths + litCount, distCount)) {
+                    return false;
+                }
+                for (;;) {
+                    const int symbol = litHuff.Decode(bits);
+                    if (symbol < 0) {
+                        return false;
+                    }
+                    if (symbol < 256) {
+                        if (out.size() >= 16u * 1024 * 1024) {
+                            return false;
+                        }
+                        out.push_back(char(symbol));
+                    } else if (symbol == 256) {
+                        break;
+                    } else {
+                        const int li = symbol - 257;
+                        if (li >= 29) {
+                            return false;
+                        }
+                        const int length = kLenBase[li] + int(bits.Bits(kLenExtra[li]));
+                        const int distSymbol = distHuff.Decode(bits);
+                        if (!bits.ok || distSymbol < 0 || distSymbol >= 30) {
+                            return false;
+                        }
+                        const size_t dist =
+                            size_t(kDistBase[distSymbol]) + bits.Bits(kDistExtra[distSymbol]);
+                        if (!bits.ok || dist > out.size() ||
+                            out.size() + size_t(length) > 16u * 1024 * 1024) {
+                            return false;
+                        }
+                        for (int i = 0; i < length; ++i) {
+                            out.push_back(out[out.size() - dist]);
+                        }
+                    }
+                }
+            }
+            if (last) {
+                return bits.ok;
+            }
+        }
+    }
+    static unsigned GzipCrc32(const char* data, size_t size) {
+        unsigned crc = 0xFFFFFFFFu;
+        for (size_t i = 0; i < size; ++i) {
+            crc ^= static_cast<unsigned char>(data[i]);
+            for (int bit = 0; bit < 8; ++bit) {
+                crc = (crc >> 1) ^ (0xEDB88320u & unsigned(-int(crc & 1)));
+            }
+        }
+        return crc ^ 0xFFFFFFFFu;
+    }
+    // True only for a complete, CRC-verified gzip member (or members).
+    static bool GzipDecode(const unsigned char* in, size_t inSize, std::vector<char>& out) {
+        size_t pos = 0;
+        out.clear();
+        while (pos < inSize) {
+            if (inSize - pos < 18 || in[pos] != 0x1F || in[pos + 1] != 0x8B || in[pos + 2] != 8) {
+                return false;
+            }
+            const unsigned flags = in[pos + 3];
+            if (flags & 0xE0) {
+                return false;
+            }
+            size_t p = pos + 10;
+            if (flags & 4) {
+                if (p + 2 > inSize) {
+                    return false;
+                }
+                p += 2 + (in[p] | (size_t(in[p + 1]) << 8));
+            }
+            if (flags & 8) {
+                while (p < inSize && in[p]) ++p;
+                ++p;
+            }
+            if (flags & 16) {
+                while (p < inSize && in[p]) ++p;
+                ++p;
+            }
+            if (flags & 2) {
+                p += 2;
+            }
+            if (p >= inSize || inSize - p < 8) {
+                return false;
+            }
+            // Trailer is the last 8 bytes of this member; a single member is
+            // what the workers send, so inflate up to inSize-8 and verify.
+            const size_t memberStart = out.size();
+            if (!GzipInflate(in + p, inSize - p - 8, out)) {
+                return false;
+            }
+            const unsigned char* trailer = in + inSize - 8;
+            const unsigned crc = unsigned(trailer[0]) | (unsigned(trailer[1]) << 8) |
+                                 (unsigned(trailer[2]) << 16) | (unsigned(trailer[3]) << 24);
+            const unsigned isize = unsigned(trailer[4]) | (unsigned(trailer[5]) << 8) |
+                                   (unsigned(trailer[6]) << 16) | (unsigned(trailer[7]) << 24);
+            if (GzipCrc32(out.data() + memberStart, out.size() - memberStart) != crc ||
+                (out.size() - memberStart) % 0x100000000ull != isize) {
+                return false;
+            }
+            pos = inSize;
+        }
+        return !out.empty();
+    }
+    // Content-Encoding response header via BestHTTP's own accessor, sampled
+    // for the proof log only. Any doubt reads as "unknown".
+    static std::string BudgetContentEncoding(void* response) {
+        static void* getHeaderValues = nullptr;
         static bool tried = false;
         if (!tried) {
             tried = true;
-            setHeader = Themes::Method(objectClass(request), "SetHeader", 2);
-            Log("[Budget] post-write no-cache header method=%d", !!setHeader);
+            getHeaderValues = Themes::Method(objectClass(response), "GetHeaderValues", 1);
+            Log("[Budget] gzip GetHeaderValues method=%d", !!getHeaderValues);
         }
-        if (!setHeader) {
-            return;
+        if (!getHeaderValues) {
+            return "unknown";
         }
         bool ok = false;
-        Themes::Call(setHeader, request, {Themes::Str("Cache-Control"), Themes::Str("no-cache")}, &ok);
+        void* list = Themes::Call(getHeaderValues, response, {Themes::Str("content-encoding")}, &ok);
+        if (!ok || !list) {
+            return "none";
+        }
+        // List<string>: items +0x10, count +0x18; string length +0x10, UTF-16 +0x14.
+        const int count = *reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(list) + 0x18);
+        auto items = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(list) + 0x10);
+        if (!items || count < 1 || count > 4) {
+            return "none";
+        }
+        auto first = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(items) +
+                                               RR::Offsets::ManagedArray::Data);
+        if (!first) {
+            return "none";
+        }
+        const int length = *reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(first) + 0x10);
+        if (length < 1 || length > 32) {
+            return "unknown";
+        }
+        const auto chars = reinterpret_cast<const wchar_t*>(reinterpret_cast<uintptr_t>(first) + 0x14);
+        std::string value;
+        for (int i = 0; i < length; ++i) {
+            value += chars[i] < 128 ? char(chars[i]) : '?';
+        }
+        return RR::Config::Lower(value);
+    }
+    // Runs in the Callback hook before BudgetCapture and before the game's
+    // own callback: if the body is still raw gzip, replace Data with the
+    // inflated bytes so neither the JSON parser nor the budget cache ever
+    // sees compressed bytes. Plain bodies are only sampled into the proof
+    // log (first per label, then every 100th); failures always log.
+    static void BudgetGzipVerify(void* response, const std::string& label, int status) {
+        if (!response || !BudgetGzipLabel(label)) {
+            return;
+        }
+        auto dataField = reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(response) +
+                                                  RR::Offsets::HTTPResponse::Data);
+        void* data = *dataField;
+        if (!data) {
+            return;
+        }
+        const int length = *reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(data) +
+                                                   RR::Offsets::ManagedArray::Length);
+        if (length <= 0 || length > 8 * 1024 * 1024) {
+            return;
+        }
+        const auto bytes = reinterpret_cast<const unsigned char*>(reinterpret_cast<uintptr_t>(data) +
+                                                                  RR::Offsets::ManagedArray::Data);
+        static std::mutex gzipLogLock;
+        static std::map<std::string, long> gzipSeen;
+        long seen = 0;
+        {
+            std::lock_guard<std::mutex> guard(gzipLogLock);
+            seen = ++gzipSeen[label];
+        }
+        const bool sample = seen == 1 || seen % 100 == 0;
+        if (length < 3 || bytes[0] != 0x1F || bytes[1] != 0x8B || bytes[2] != 8) {
+            if (sample) {
+                Log("[Budget] gzip label=%s status=%d encoding=%s body_bytes=%d decoded=plain",
+                    label.c_str(), status, BudgetContentEncoding(response).c_str(), length);
+            }
+            return;
+        }
+        std::vector<char> decoded;
+        if (!GzipDecode(bytes, size_t(length), decoded) || !byteArrayNew) {
+            Log("[Budget] gzip label=%s status=%d encoding=%s body_bytes=%d decoded=FAILED",
+                label.c_str(), status, BudgetContentEncoding(response).c_str(), length);
+            return;
+        }
+        void* replacement = byteArrayNew(objectClass(data), decoded.size());
+        if (!replacement) {
+            Log("[Budget] gzip label=%s status=%d body_bytes=%d decoded=FAILED alloc", label.c_str(),
+                status, length);
+            return;
+        }
+        memcpy(reinterpret_cast<char*>(replacement) + RR::Offsets::ManagedArray::Data, decoded.data(),
+               decoded.size());
+        *dataField = replacement;
+        writeBarrier(dataField, replacement);
+        *reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(response) +
+                                RR::Offsets::HTTPResponse::DataLength) = int(decoded.size());
+        Log("[Budget] gzip label=%s status=%d encoding=%s wire_bytes=%d decoded_bytes=%zu "
+            "decoded=inflated",
+            label.c_str(), status, BudgetContentEncoding(response).c_str(), length, decoded.size());
     }
     static void* Send(void* request, void* method) {
         // First RecNet request runs on the main thread after IL2CPP init: set up themes once.
@@ -478,6 +872,7 @@
                         // cancelled/collected leader left followers hung forever
                         // (pages stuck loading). Duplicate feeds go to the
                         // worker's edge cache instead.
+                        BudgetGzip(request, timingLabel);
                         BudgetNoCache(request, timingLabel);
                     }
                 }
@@ -541,6 +936,7 @@
                 if (started && duration >= 6000 && status > 0 && status < 400) {
                     ObserveFailover(url, 503);
                 }
+                BudgetGzipVerify(reinterpret_cast<void*>(response), label, status);
                 BudgetCapture(url, reinterpret_cast<void*>(response), status);
                 if (status >= 200 && status < 300 && BudgetMutation(url)) {
                     budgetFreshUntil.store(now + 10000, std::memory_order_relaxed);
