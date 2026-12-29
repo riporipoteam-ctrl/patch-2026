@@ -701,15 +701,56 @@
         }
         return !out.empty();
     }
-    // Content-Encoding response header via BestHTTP's own accessor, sampled
-    // for the proof log only. Any doubt reads as "unknown".
+    // Managed string as lower-case ASCII, bounded; empty on any doubt.
+    // String layout: length +0x10, UTF-16 characters +0x14.
+    static std::string BudgetManagedLower(void* value) {
+        if (!value) {
+            return std::string();
+        }
+        const int length = *reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(value) + 0x10);
+        if (length < 1 || length > 32) {
+            return std::string();
+        }
+        const auto chars = reinterpret_cast<const wchar_t*>(reinterpret_cast<uintptr_t>(value) + 0x14);
+        std::string out;
+        for (int i = 0; i < length; ++i) {
+            out += chars[i] < 128 ? char(chars[i]) : '?';
+        }
+        return RR::Config::Lower(out);
+    }
+    // Content-Encoding response header via BestHTTP's own accessors, sampled
+    // for the proof log only: GetFirstHeaderValue first, GetHeaderValues as
+    // the cross-check/fallback (a null, empty or failed first read still
+    // consults the list accessor before the header is called absent).
     static std::string BudgetContentEncoding(void* response) {
+        static std::mutex resolveLock;
+        static void* getFirstHeaderValue = nullptr;
         static void* getHeaderValues = nullptr;
         static bool tried = false;
-        if (!tried) {
-            tried = true;
-            getHeaderValues = Themes::Method(objectClass(response), "GetHeaderValues", 1);
-            Log("[Budget] gzip GetHeaderValues method=%d", !!getHeaderValues);
+        {
+            std::lock_guard<std::mutex> guard(resolveLock);
+            if (!tried) {
+                tried = true;
+                if (Themes::apiReady) {
+                    void* klass = objectClass(response);
+                    getFirstHeaderValue = Themes::Method(klass, "GetFirstHeaderValue", 1);
+                    getHeaderValues = Themes::Method(klass, "GetHeaderValues", 1);
+                }
+                Log("[Budget] gzip GetFirstHeaderValue method=%d", !!getFirstHeaderValue);
+                Log("[Budget] gzip GetHeaderValues method=%d", !!getHeaderValues);
+            }
+        }
+        if (getFirstHeaderValue) {
+            bool ok = false;
+            void* value =
+                Themes::Call(getFirstHeaderValue, response, {Themes::Str("content-encoding")}, &ok);
+            const std::string encoding = ok ? BudgetManagedLower(value) : std::string();
+            if (!encoding.empty()) {
+                return encoding;
+            }
+            if (ok && !value && !getHeaderValues) {
+                return "none";
+            }
         }
         if (!getHeaderValues) {
             return "unknown";
@@ -719,7 +760,7 @@
         if (!ok || !list) {
             return "none";
         }
-        // List<string>: items +0x10, count +0x18; string length +0x10, UTF-16 +0x14.
+        // List<string>: items +0x10, count +0x18.
         const int count = *reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(list) + 0x18);
         auto items = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(list) + 0x10);
         if (!items || count < 1 || count > 4) {
@@ -730,39 +771,111 @@
         if (!first) {
             return "none";
         }
-        const int length = *reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(first) + 0x10);
-        if (length < 1 || length > 32) {
-            return "unknown";
+        const std::string encoding = BudgetManagedLower(first);
+        return encoding.empty() ? "unknown" : encoding;
+    }
+    // Data/DataLength offsets resolved by name on the live response class:
+    // the hardcoded Data 0x48 (patch-2025 layout) is unverified on 2026 and
+    // the old silent body gate meant a wrong offset produced no proof lines
+    // at all. Property name first, then the auto-property backing field,
+    // then the hardcoded offset; the resolution logs once per class.
+    // BudgetBody/BudgetCapture deliberately keep the old offset in this
+    // lane; capture is a separate fix once the true offset is logged.
+    struct BudgetGzipOffsets {
+        uintptr_t data;
+        uintptr_t dataLength;
+    };
+    static uintptr_t BudgetGzipFieldOffset(void* klass, const char* name, const char* backing,
+                                           uintptr_t fallback, int32_t alignment, const char** source) {
+        if (Themes::apiReady) {
+            const int32_t byName = Themes::FieldOffset(klass, name);
+            if (byName >= 0x10 && byName < 0x400 && byName % alignment == 0) {
+                *source = "name";
+                return uintptr_t(byName);
+            }
+            const int32_t byBacking = Themes::FieldOffset(klass, backing);
+            if (byBacking >= 0x10 && byBacking < 0x400 && byBacking % alignment == 0) {
+                *source = "backing";
+                return uintptr_t(byBacking);
+            }
         }
-        const auto chars = reinterpret_cast<const wchar_t*>(reinterpret_cast<uintptr_t>(first) + 0x14);
-        std::string value;
-        for (int i = 0; i < length; ++i) {
-            value += chars[i] < 128 ? char(chars[i]) : '?';
+        *source = "fallback";
+        return fallback;
+    }
+    static BudgetGzipOffsets BudgetGzipResolveOffsets(void* response) {
+        static std::mutex resolveLock;
+        static void* resolvedClass = nullptr;
+        static BudgetGzipOffsets resolved{RR::Offsets::HTTPResponse::Data,
+                                          RR::Offsets::HTTPResponse::DataLength};
+        void* klass = response ? objectClass(response) : nullptr;
+        if (!klass) {
+            return BudgetGzipOffsets{RR::Offsets::HTTPResponse::Data,
+                                     RR::Offsets::HTTPResponse::DataLength};
         }
-        return RR::Config::Lower(value);
+        std::lock_guard<std::mutex> guard(resolveLock);
+        if (klass == resolvedClass) {
+            return resolved;
+        }
+        const char* dataSource = "fallback";
+        const char* dataLengthSource = "fallback";
+        resolved.data = BudgetGzipFieldOffset(klass, "Data", "<Data>k__BackingField",
+                                              RR::Offsets::HTTPResponse::Data, 8, &dataSource);
+        resolved.dataLength =
+            BudgetGzipFieldOffset(klass, "DataLength", "<DataLength>k__BackingField",
+                                  RR::Offsets::HTTPResponse::DataLength, 4, &dataLengthSource);
+        if (resolved.data == resolved.dataLength) {
+            resolved.dataLength = RR::Offsets::HTTPResponse::DataLength;
+            dataLengthSource = "fallback";
+        }
+        resolvedClass = klass;
+        Log("[Budget] gzip offsets data=0x%llx source=%s datalength=0x%llx source=%s",
+            static_cast<unsigned long long>(resolved.data), dataSource,
+            static_cast<unsigned long long>(resolved.dataLength), dataLengthSource);
+        return resolved;
+    }
+    // Sampled nodata diagnostic only: what the get_Data getter itself
+    // returns (byte count, or null/failed/nomethod), so a field-offset miss
+    // is distinguishable from a genuinely empty body in the proof log.
+    static std::string BudgetGzipGetterState(void* response) {
+        static std::mutex resolveLock;
+        static void* getData = nullptr;
+        static bool tried = false;
+        {
+            std::lock_guard<std::mutex> guard(resolveLock);
+            if (!tried) {
+                tried = true;
+                if (Themes::apiReady) {
+                    getData = Themes::Method(objectClass(response), "get_Data", 0);
+                }
+                Log("[Budget] gzip get_Data method=%d", !!getData);
+            }
+        }
+        if (!getData) {
+            return "nomethod";
+        }
+        bool ok = false;
+        void* data = Themes::Call(getData, response, {}, &ok);
+        if (!ok) {
+            return "failed";
+        }
+        if (!data) {
+            return "null";
+        }
+        const int length = *reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(data) +
+                                                   RR::Offsets::ManagedArray::Length);
+        return std::to_string(length);
     }
     // Runs in the Callback hook before BudgetCapture and before the game's
     // own callback: if the body is still raw gzip, replace Data with the
     // inflated bytes so neither the JSON parser nor the budget cache ever
-    // sees compressed bytes. Plain bodies are only sampled into the proof
-    // log (first per label, then every 100th); failures always log.
+    // sees compressed bytes. Sampling (first per label, then every 100th)
+    // sits above every gate, so a missing response or body still leaves a
+    // decoded=noresponse/nodata proof line instead of silence; inflate
+    // failures always log.
     static void BudgetGzipVerify(void* response, const std::string& label, int status) {
-        if (!response || !BudgetGzipLabel(label)) {
+        if (!BudgetGzipLabel(label)) {
             return;
         }
-        auto dataField = reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(response) +
-                                                  RR::Offsets::HTTPResponse::Data);
-        void* data = *dataField;
-        if (!data) {
-            return;
-        }
-        const int length = *reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(data) +
-                                                   RR::Offsets::ManagedArray::Length);
-        if (length <= 0 || length > 8 * 1024 * 1024) {
-            return;
-        }
-        const auto bytes = reinterpret_cast<const unsigned char*>(reinterpret_cast<uintptr_t>(data) +
-                                                                  RR::Offsets::ManagedArray::Data);
         static std::mutex gzipLogLock;
         static std::map<std::string, long> gzipSeen;
         long seen = 0;
@@ -771,6 +884,30 @@
             seen = ++gzipSeen[label];
         }
         const bool sample = seen == 1 || seen % 100 == 0;
+        if (!response) {
+            if (sample) {
+                Log("[Budget] gzip label=%s status=%d decoded=noresponse", label.c_str(), status);
+            }
+            return;
+        }
+        const BudgetGzipOffsets offsets = BudgetGzipResolveOffsets(response);
+        auto dataField =
+            reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(response) + offsets.data);
+        void* data = *dataField;
+        const int length = data ? *reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(data) +
+                                                          RR::Offsets::ManagedArray::Length)
+                                : -1;
+        if (!data || length <= 0 || length > 8 * 1024 * 1024) {
+            if (sample) {
+                Log("[Budget] gzip label=%s status=%d encoding=%s body_bytes=%d decoded=nodata "
+                    "get_Data=%s",
+                    label.c_str(), status, BudgetContentEncoding(response).c_str(), length,
+                    BudgetGzipGetterState(response).c_str());
+            }
+            return;
+        }
+        const auto bytes = reinterpret_cast<const unsigned char*>(reinterpret_cast<uintptr_t>(data) +
+                                                                  RR::Offsets::ManagedArray::Data);
         if (length < 3 || bytes[0] != 0x1F || bytes[1] != 0x8B || bytes[2] != 8) {
             if (sample) {
                 Log("[Budget] gzip label=%s status=%d encoding=%s body_bytes=%d decoded=plain",
@@ -794,8 +931,8 @@
                decoded.size());
         *dataField = replacement;
         writeBarrier(dataField, replacement);
-        *reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(response) +
-                                RR::Offsets::HTTPResponse::DataLength) = int(decoded.size());
+        *reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(response) + offsets.dataLength) =
+            int(decoded.size());
         Log("[Budget] gzip label=%s status=%d encoding=%s wire_bytes=%d decoded_bytes=%zu "
             "decoded=inflated",
             label.c_str(), status, BudgetContentEncoding(response).c_str(), length, decoded.size());
