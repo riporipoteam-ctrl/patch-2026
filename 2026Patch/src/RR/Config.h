@@ -16,6 +16,7 @@ namespace RR::Config {
         int framesPerSecond = 0;
         bool verbose = false;
         bool suppressDuidMismatch = true;
+        bool discordRichPresence = true;
         int heartbeatMinIntervalSeconds = 120;
     };
 
@@ -94,9 +95,10 @@ namespace RR::Config {
             !ReadFlag(path, L"AllowUnsignedImages", settings.network.allowUnsignedImages) ||
             !ReadFlag(path, L"MidSessionFailover", settings.network.midSessionFailover) ||
             !ReadFlag(path, L"EnableTracing", settings.verbose) ||
-            !ReadFlag(path, L"SuppressDuidMismatch", settings.suppressDuidMismatch)) {
+            !ReadFlag(path, L"SuppressDuidMismatch", settings.suppressDuidMismatch) ||
+            !ReadFlag(path, L"DiscordRichPresence", settings.discordRichPresence)) {
             error = "DisableCertificatePinning, AllowUnsignedImages, MidSessionFailover, EnableTracing and "
-                    "SuppressDuidMismatch must be true or false.";
+                    "SuppressDuidMismatch and DiscordRichPresence must be true or false.";
             return false;
         }
         settings.heartbeatMinIntervalSeconds = static_cast<int>(
