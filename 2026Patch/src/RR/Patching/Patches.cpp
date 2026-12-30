@@ -1,4 +1,5 @@
 #include "PatchesBase.inc"
+#include "DiscordPresence.inc"
 
     // ---- Request-budget cuts (port of plugin RequestBudgetPatch, 4b948d6) ----
     // The 2026 client has no BepInEx plugin, so the same cuts live here at
@@ -1454,6 +1455,9 @@
         auto result = MH_ApplyQueued();
         Log("[Build] hooks enabled status=%d", result);
         const bool hookReady = result == MH_OK;
+        if (hookReady) {
+            DiscordPresence::Start(settings.discordRichPresence);
+        }
         if (hookReady && !tachyonPublicKey.empty()) {
             Log("[Networking] Tachyon public key configured; matchmaking supplies the endpoint");
             Log("[Networking] room transport connects during room join; title-screen Photon:none is expected "

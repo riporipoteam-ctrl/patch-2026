@@ -683,19 +683,23 @@ namespace RR::Patches {
     // The title-screen address getter (9A972F0) reads the room transport and returns
     // "none" before it exists. Do not fabricate an early connection or change its
     // ClientState: Tachyon requires the room DTO/authentication from matchmaking.
+    namespace DiscordPresence { void SetInRoom(bool); }
     static void (*connectedOriginal)(void*, uint64_t, void*) = nullptr;
     static void TransportConnected(void* instance, uint64_t clientId, void* method) {
         connectedOriginal(instance, clientId, method);
         Log("[Networking] Tachyon room transport connected; client=%llu", clientId);
+        DiscordPresence::SetInRoom(true);
     }
     static void (*disconnectedOriginal)(void*, uint64_t, void*) = nullptr;
     static void TransportDisconnected(void* instance, uint64_t clientId, void* method) {
         Log("[Networking] Tachyon room transport disconnected; client=%llu", clientId);
+        DiscordPresence::SetInRoom(false);
         disconnectedOriginal(instance, clientId, method);
     }
     static void (*transportFailureOriginal)(void*, void*) = nullptr;
     static void TransportFailure(void* instance, void* method) {
         Log("[Networking] Tachyon room transport failed");
+        DiscordPresence::SetInRoom(false);
         transportFailureOriginal(instance, method);
     }
 
