@@ -44,6 +44,22 @@
     // Fresh-only, never stale; recognized message/relationship writes drop
     // every short entry via BudgetDropShort. A sampled [Poll] counter in
     // the endpoint inventory names any remaining repeat flood by route.
+    // Step 5 (overnight lane C, prepared only, duo-gated): rerun4/5 proved
+    // capture never fired at Callback time (budget_replayed=0, every sampled
+    // gzip line decoded=nodata get_Data=null) even with the resolved Data
+    // offset, so every TTL above replayed nothing. BudgetCapture now
+    // reports success and Callback retries it ONCE after callbackOriginal
+    // for any budget-cacheable read: if Data materialises when the game
+    // parses, the Watch rows already fetched during login/dorm load are
+    // captured then, and first Watch open replays them instead of starting
+    // the serial row chain cold (prefetch effect, no fabricated requests).
+    // Also: progressionEvents record/event/active TTLs (flood defence; the
+    // server coherent-zero fix already killed the flood for shipped
+    // clients), exact /featuredrooms/current and econ
+    // incentivizedreferrals/progress Watch rows. No dedupe, no watchdog,
+    // no new threads, no held/deferred requests (v1.1.94 hang lesson):
+    // non-critical fan-out is cut by replaying its repeat reads, never by
+    // parking a request. Fail-open everywhere.
     static constexpr int kShortTtlSeconds = 60;
     static constexpr int kStaleGraceSeconds = 180;
     struct BudgetEntry {
@@ -173,6 +189,9 @@
         // Watch / Play list reads: replay only known GET routes. In particular,
         // /rooms/bulk also accepts POST and must always reach the server.
         if (label == "rooms") {
+            if (lower == "/featuredrooms/current") {
+                return kShortTtlSeconds;
+            }
             static const char* const kReadOnlyRooms[] = {
                 "/rooms/hot",
                 "/rooms/base",
@@ -245,6 +264,27 @@
             if (lower == "/api/relationships/v2/get") {
                 return 15;
             }
+            // Progression event reads (Step 5): /active is a static scalar,
+            // event/<id> immutable per id, record/<id> fresh-only 60 s.
+            // Exact digit tails only; xpboosts and neighbours stay live.
+            if (lower == "/api/progressionevents/active") {
+                return 300;
+            }
+            static const char* const kProgressionPrefixes[] = {
+                "/api/progressionevents/record/",
+                "/api/progressionevents/event/",
+            };
+            for (size_t i = 0; i < 2; ++i) {
+                const std::string prefix = kProgressionPrefixes[i];
+                if (lower.rfind(prefix, 0) == 0 && lower.size() > prefix.size() &&
+                    lower.find_first_not_of("0123456789", prefix.size()) ==
+                        std::string::npos) {
+                    return i == 0 ? kShortTtlSeconds : 3600;
+                }
+            }
+        }
+        if (label == "econ" && lower == "/api/incentivizedreferrals/progress") {
+            return kShortTtlSeconds;
         }
         return 0;
     }
@@ -328,14 +368,19 @@
         body.assign(bytes, bytes + length);
         return true;
     }
-    static void BudgetCapture(const std::string& url, void* response, int status) {
+    static bool BudgetCapture(const std::string& url, void* response, int status) {
         const int ttl = BudgetTtl(url);
         if (!ttl || status != 200 || !response) {
-            return;
+            return false;
         }
         std::vector<char> body;
         if (!BudgetBody(response, body)) {
-            return;
+            static std::atomic<long> captureNodata{0};
+            const long n = ++captureNodata;
+            if (n == 1 || n % 100 == 0) {
+                Log("[Budget] capture nodata count=%ld", n);
+            }
+            return false;
         }
         std::lock_guard<std::mutex> guard(budgetLock);
         auto existing = budgetCache.find(url);
@@ -371,6 +416,12 @@
         }
         budgetBytes += entry.body.size();
         budgetCache.emplace(url, std::move(entry));
+        static std::atomic<long> captureOk{0};
+        const long n = ++captureOk;
+        if (n == 1 || n % 100 == 0) {
+            Log("[Budget] capture ok count=%ld", n);
+        }
+        return true;
     }
     // True when the request was answered locally (skip the network).
     static bool BudgetReplay(void* request, const std::string& url) {
@@ -993,6 +1044,9 @@
         // Themes::Start();
         QuitFix::Start();
         TextFix::Start();
+        // 4K share-camera capture (owner order 2026-12-31). After
+        // TextFix::Start so codeSlot is resolved; fail-open inside.
+        Camera4K::Start();
         // Radio (Update 50): default OFF. Start() only reads
         // FLUXREC_ENABLE_RADIO / FLUXREC_DISABLE_RADIO / radio.txt; if
         // enabled it chains into Ultra's pump and installs its own
@@ -1010,13 +1064,20 @@
                 std::string url;
                 if (StringUtf8(uriString(*field, nullptr), url)) {
                     TextFix::OnHttpRequest(url.c_str());
+                    // Full-view sharecamera fetches (explicit width/height
+                    // >=720) get the stored 4K original; tile fetches stay
+                    // byte-identical. See Camera4KLogic::RewritePhotoUrl.
+                    const bool photoRewritten = Camera4K::RewritePhotoUrl(url);
                     // Snapshot the latch and candidacy before rewriting: a
                     // concurrent latch must not split this request between
                     // the primary rewrite and the failover budget rule, and
                     // the rewritten failover URL is no longer a candidate.
                     const bool latched = failedOver.load(std::memory_order_acquire);
                     const bool failoverCandidate = networkConfig.IsFailoverCandidate(url);
-                    const bool rewritten = networkConfig.Rewrite(url, latched);
+                    // photoRewritten must also replace the Uri: an already-
+                    // discovered img host needs no host rewrite, so without
+                    // this the width change would never reach the wire.
+                    const bool rewritten = networkConfig.Rewrite(url, latched) || photoRewritten;
                     if (rewritten) {
                         void* value = stringNew(url.c_str());
                         void* replacement = objectNew(objectClass(*field));
@@ -1085,6 +1146,11 @@
         certificateOriginal(instance, certificate, method);
     }
     static void Callback(void* request, void* method) {
+        // Step 5: a cacheable read whose body was invisible before the
+        // game's callback gets one capture retry after it (see header).
+        std::string pendingCaptureUrl;
+        void* pendingCaptureResponse = nullptr;
+        int pendingCaptureStatus = -1;
         try {
             auto address = reinterpret_cast<uintptr_t>(request);
             if (!request) {
@@ -1123,7 +1189,12 @@
                     ObserveFailover(url, 503);
                 }
                 BudgetGzipVerify(reinterpret_cast<void*>(response), label, status);
-                BudgetCapture(url, reinterpret_cast<void*>(response), status);
+                if (!BudgetCapture(url, reinterpret_cast<void*>(response), status) &&
+                    status == 200 && BudgetTtl(url) > 0) {
+                    pendingCaptureUrl = url;
+                    pendingCaptureResponse = reinterpret_cast<void*>(response);
+                    pendingCaptureStatus = status;
+                }
                 if (status >= 200 && status < 300 && BudgetMutation(url)) {
                     budgetFreshUntil.store(now + 10000, std::memory_order_relaxed);
                     BudgetDropShort(label);
@@ -1182,6 +1253,19 @@
             Log("[Response] diagnostic unavailable");
         }
         callbackOriginal(request, method);
+        if (!pendingCaptureUrl.empty()) {
+            try {
+                const bool ok = BudgetCapture(pendingCaptureUrl, pendingCaptureResponse,
+                                              pendingCaptureStatus);
+                static std::atomic<long> afterCallback{0};
+                const long n = ++afterCallback;
+                if (n == 1 || n % 100 == 0) {
+                    Log("[Budget] capture-after-callback %s count=%ld", ok ? "ok" : "nodata", n);
+                }
+            } catch (...) {
+                Log("[Budget] capture-after-callback failed; request already delivered");
+            }
+        }
     }
     // RecNet.Images.BNYRIKRSADD(byte[], byte[]) is the build's private RSA verifier.
     // Optional compatibility mode for images not signed by the retired service.
