@@ -1,5 +1,6 @@
 #include "PatchesBase.inc"
 #include "DiscordPresence.inc"
+#include "JoinTimeoutLogic.h"
 
     // ---- Request-budget cuts (port of plugin RequestBudgetPatch, 4b948d6) ----
     // The 2026 client has no BepInEx plugin, so the same cuts live here at
@@ -570,6 +571,60 @@
         }
         BudgetSetHeader(request, "Cache-Control", "no-cache");
     }
+    // Step 6 (laptop join data-timeout lane, duo-gated): on a slow laptop
+    // the join fan-out (~70 endpoints after matchmake, duo digest
+    // 2026-12-31) collapses the main thread to ~5-6 fps, so room-critical
+    // requests queue behind non-critical ones in BestHTTP's per-server
+    // slots and can hit their stock timeout before a slot frees. Raise
+    // (never lower) Timeout/ConnectTimeout ceilings on join-critical
+    // requests only, resolved by name like SetHeader and fail-open on any
+    // doubt. No dedupe, no watchdog, no held/deferred requests: the
+    // request is forwarded immediately either way. TimeSpan is an int64
+    // tick count; runtimeInvoke takes a pointer to the value type, the
+    // same pattern Radio.inc uses for UnityWebRequest set_timeout.
+    static std::atomic<ULONGLONG> joinWindowUntil{0};
+    static void JoinRaiseOne(void* request, const char* getter, const char* setter,
+                             int64_t targetSeconds, const char* label) {
+        static void* methods[4] = {};
+        static bool tried[4] = {};
+        const int slot = label[0] == 'T' ? 0 : 2;
+        if (!tried[slot]) {
+            tried[slot] = true;
+            tried[slot + 1] = true;
+            methods[slot] = Themes::Method(objectClass(request), getter, 0);
+            methods[slot + 1] = Themes::Method(objectClass(request), setter, 1);
+            Log("[Join] %s get=%d set=%d", label, !!methods[slot], !!methods[slot + 1]);
+        }
+        if (!methods[slot] || !methods[slot + 1]) {
+            return;
+        }
+        bool ok = false;
+        void* boxed = Themes::Call(methods[slot], request, {}, &ok);
+        if (!ok || !boxed) {
+            return;
+        }
+        const int64_t current = Themes::Unbox<int64_t>(boxed, 0);
+        const int64_t raised = JoinTimeoutLogic::RaisedTimeoutTicks(current, targetSeconds);
+        if (!raised) {
+            return;
+        }
+        int64_t value = raised;
+        ok = false;
+        Themes::Call(methods[slot + 1], request, {&value}, &ok);
+        static std::atomic<long> raiseCount{0};
+        const long n = ++raiseCount;
+        if (n <= 20 || n % 100 == 0) {
+            Log("[Join] %s raised %llds->%llds ok=%d count=%ld", label,
+                static_cast<long long>(current / JoinTimeoutLogic::kTicksPerSecond),
+                static_cast<long long>(targetSeconds), ok ? 1 : 0, n);
+        }
+    }
+    static void JoinRaiseTimeouts(void* request) {
+        JoinRaiseOne(request, "get_Timeout", "set_Timeout",
+                     JoinTimeoutLogic::kTimeoutTargetSeconds, "Timeout");
+        JoinRaiseOne(request, "get_ConnectTimeout", "set_ConnectTimeout",
+                     JoinTimeoutLogic::kConnectTimeoutTargetSeconds, "ConnectTimeout");
+    }
     // Step 3 (isolated gzip lane on top of Step 2): ask for gzip on the JSON
     // service labels only, never img/cdn/binary. The workers already serve
     // Content-Encoding: gzip when asked (measured 2026-12-29: gameconfigs
@@ -1121,6 +1176,20 @@
                         // worker's edge cache instead.
                         BudgetGzip(request, timingLabel);
                         BudgetNoCache(request, timingLabel);
+                        // Step 6: join-critical timeout ceilings + join
+                        // window marker for [Timing] in-flight evidence.
+                        {
+                            const std::string joinPath =
+                                RR::Config::Lower(BudgetPath(url, parsed));
+                            if (JoinTimeoutLogic::IsJoinStart(timingLabel, joinPath)) {
+                                joinWindowUntil.store(GetTickCount64() + 45000,
+                                                      std::memory_order_relaxed);
+                                Log("[Join] matchmake start; 45s join window");
+                            }
+                            if (JoinTimeoutLogic::IsJoinCritical(timingLabel, joinPath)) {
+                                JoinRaiseTimeouts(request);
+                            }
+                        }
                     }
                 }
             }
@@ -1166,6 +1235,7 @@
                 LogVerbose("[Response] status=%d", status);
                 const ULONGLONG now = GetTickCount64();
                 ULONGLONG started = 0;
+                size_t inflight = 0;
                 {
                     std::lock_guard<std::mutex> guard(budgetLock);
                     auto timing = requestStart.find(request);
@@ -1173,13 +1243,19 @@
                         started = timing->second;
                         requestStart.erase(timing);
                     }
+                    inflight = requestStart.size();
                 }
                 RR::Config::Url timingUrl;
                 const std::string label =
                     RR::Config::ParseUrl(url, timingUrl) ? FirstLabel(timingUrl.host) : std::string("?");
                 const ULONGLONG duration = started ? now - started : 0;
                 if (started && (duration >= 800 || verboseLogging)) {
-                    Log("[Timing] %s status=%d ms=%llu", label.c_str(), status, duration);
+                    // Step 6: inflight = timed requests still outstanding
+                    // at this callback (BestHTTP slot-saturation evidence);
+                    // join=1 inside the 45s matchmake window.
+                    Log("[Timing] %s status=%d ms=%llu inflight=%zu join=%d", label.c_str(),
+                        status, duration, inflight,
+                        now < joinWindowUntil.load(std::memory_order_relaxed) ? 1 : 0);
                 }
                 ObserveFailover(url, status);
                 // v1.1.94: a Cloudflare route that hangs and eventually answers
