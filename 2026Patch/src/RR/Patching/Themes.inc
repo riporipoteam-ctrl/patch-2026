@@ -1585,6 +1585,11 @@ namespace QuitFix {
 
 #include "UiRuntime.inc"
 
+// 4K share-camera capture: included after UiRuntime/Ultra so it can reuse
+// the Themes helpers, HookMethod/codeSlot and UiRuntime::Disabled.
+// Camera4K::Start is called from Patches::Send after TextFix::Start.
+#include "Camera4K.inc"
+
 // Radio (Update 50, default OFF): included after UiRuntime/Ultra so it can
 // reuse the Themes helpers, HookMethod/codeSlot, and UiRuntime rooting.
 // Radio::Start is called from Patches::Send after TextFix::Start.
